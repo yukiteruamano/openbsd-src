@@ -1,7 +1,6 @@
 ./sys
 ./usr/bin/addr2line
 ./usr/bin/c++filt
-./usr/bin/cpp
 ./usr/bin/ctfdump
 ./usr/bin/flex
 ./usr/bin/flex++
@@ -63,8 +62,10 @@
 ./usr/include/crypto/cryptosoft.h
 ./usr/include/crypto/curve25519.h
 ./usr/include/crypto/des_locl.h
+./usr/include/crypto/ec_p256_m31.h
 ./usr/include/crypto/gmac.h
 ./usr/include/crypto/hmac.h
+./usr/include/crypto/i31.h
 ./usr/include/crypto/idgen.h
 ./usr/include/crypto/key_wrap.h
 ./usr/include/crypto/md5.h
@@ -908,6 +909,7 @@
 ./usr/include/fido/eddsa.h
 ./usr/include/fido/err.h
 ./usr/include/fido/es256.h
+./usr/include/fido/es384.h
 ./usr/include/fido/param.h
 ./usr/include/fido/rs256.h
 ./usr/include/fido/types.h
@@ -980,7 +982,6 @@
 ./usr/include/net/art.h
 ./usr/include/net/bfd.h
 ./usr/include/net/bpf.h
-./usr/include/net/bpfdesc.h
 ./usr/include/net/ethertypes.h
 ./usr/include/net/fq_codel.h
 ./usr/include/net/frame.h
@@ -1149,6 +1150,7 @@
 ./usr/include/openssl/lhash.h
 ./usr/include/openssl/md4.h
 ./usr/include/openssl/md5.h
+./usr/include/openssl/mldsa.h
 ./usr/include/openssl/mlkem.h
 ./usr/include/openssl/modes.h
 ./usr/include/openssl/obj_mac.h
@@ -1262,7 +1264,6 @@
 ./usr/include/scsi/cd.h
 ./usr/include/scsi/iscsi.h
 ./usr/include/scsi/mpathvar.h
-./usr/include/scsi/safte.h
 ./usr/include/scsi/scsi_all.h
 ./usr/include/scsi/scsi_changer.h
 ./usr/include/scsi/scsi_debug.h
@@ -2101,6 +2102,7 @@
 ./usr/share/man/man3/SSL_CTX_set_min_proto_version.3
 ./usr/share/man/man3/SSL_CTX_set_mode.3
 ./usr/share/man/man3/SSL_CTX_set_msg_callback.3
+./usr/share/man/man3/SSL_CTX_set_num_tickets.3
 ./usr/share/man/man3/SSL_CTX_set_options.3
 ./usr/share/man/man3/SSL_CTX_set_quiet_shutdown.3
 ./usr/share/man/man3/SSL_CTX_set_read_ahead.3
@@ -2494,11 +2496,13 @@
 ./usr/share/man/man3/erf.3
 ./usr/share/man/man3/err.3
 ./usr/share/man/man3/es256_pk_new.3
+./usr/share/man/man3/es384_pk_new.3
 ./usr/share/man/man3/ether_aton.3
 ./usr/share/man/man3/evbuffer_new.3
 ./usr/share/man/man3/event.3
 ./usr/share/man/man3/evp.3
 ./usr/share/man/man3/execv.3
+./usr/share/man/man3/execvp.3
 ./usr/share/man/man3/exit.3
 ./usr/share/man/man3/exp.3
 ./usr/share/man/man3/fabs.3
@@ -2531,6 +2535,7 @@
 ./usr/share/man/man3/fido_credman_metadata_new.3
 ./usr/share/man/man3/fido_dev_enable_entattest.3
 ./usr/share/man/man3/fido_dev_get_assert.3
+./usr/share/man/man3/fido_dev_get_puat.3
 ./usr/share/man/man3/fido_dev_get_touch_begin.3
 ./usr/share/man/man3/fido_dev_info_manifest.3
 ./usr/share/man/man3/fido_dev_largeblob_get.3
@@ -2633,6 +2638,7 @@
 ./usr/share/man/man3/getdomainname.3
 ./usr/share/man/man3/getdtablesize.3
 ./usr/share/man/man3/getenv.3
+./usr/share/man/man3/getexecpath.3
 ./usr/share/man/man3/getfsent.3
 ./usr/share/man/man3/getgrent.3
 ./usr/share/man/man3/getgrouplist.3
@@ -2734,9 +2740,6 @@
 ./usr/share/man/man3/logb.3
 ./usr/share/man/man3/login.3
 ./usr/share/man/man3/login_cap.3
-./usr/share/man/man3/login_fbtab.3
-./usr/share/man/man3/loongson/cacheflush.3
-./usr/share/man/man3/loongson/get_fpc_csr.3
 ./usr/share/man/man3/lrint.3
 ./usr/share/man/man3/lround.3
 ./usr/share/man/man3/lsearch.3

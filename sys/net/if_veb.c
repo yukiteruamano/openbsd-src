@@ -1,4 +1,4 @@
-/*	$OpenBSD: if_veb.c,v 1.71 2026/03/23 10:31:56 jsg Exp $ */
+/*	$OpenBSD: if_veb.c,v 1.78 2026/11/15 09:18:33 dlg Exp $ */
 
 /*
  * Copyright (c) 2021 David Gwynne <dlg@openbsd.org>
@@ -413,6 +413,12 @@ static int	vport_iff(struct vport_softc *);
 static struct if_clone vport_cloner =
     IF_CLONE_INITIALIZER("vport", vport_clone_create, vport_clone_destroy);
 
+static inline int
+if_is_vport(struct ifnet *ifp)
+{
+	return (ifp->if_drvid == &vport_cloner);
+}
+
 void
 vebattach(int count)
 {
@@ -809,7 +815,7 @@ veb_pf(struct ifnet *ifp0, int dir, struct mbuf *m, struct netstack *ns)
 	 * pf direction on vport interfaces is reversed compared to
 	 * other veb ports.
 	 */
-	if (ifp0->if_enqueue == vport_enqueue)
+	if (if_is_vport(ifp0))
 		return (m);
 
 	eh = mtod(m, struct ether_header *);
@@ -840,7 +846,7 @@ veb_pf(struct ifnet *ifp0, int dir, struct mbuf *m, struct netstack *ns)
 	if (m == NULL)
 		return (NULL);
 
-	if (dir == PF_IN && ISSET(m->m_pkthdr.pf.flags, PF_TAG_DIVERTED)) {
+	if (dir == PF_IN && ISSET(m->m_pkthdr.pf.flags, PF_FLAG_DIVERTED)) {
 		pf_mbuf_unlink_state_key(m);
 		pf_mbuf_unlink_inpcb(m);
 		if_input_proto(ifp0, m, fam->ip_input, ns);
@@ -1759,7 +1765,7 @@ veb_add_port(struct veb_softc *sc, const struct ifbreq *req, unsigned int span)
 		goto put;
 	}
 
-	isvport = (ifp0->if_enqueue == vport_enqueue);
+	isvport = if_is_vport(ifp0);
 
 	error = ether_brport_isset(ifp0);
 	if (error != 0)
@@ -1986,7 +1992,7 @@ veb_port_set_pvid(struct veb_softc *sc, const struct ifbreq *ifbr)
 		return (ESRCH);
 
 	if ((pvid < EVL_VLID_MIN || pvid > EVL_VLID_MAX) &&
-	    p->p_ifp0->if_enqueue == vport_enqueue) {
+	    if_is_vport(p->p_ifp0)) {
 		error = EOPNOTSUPP;
 		goto put;
 	}
@@ -2030,7 +2036,7 @@ veb_get_vid_map(struct veb_softc *sc, struct ifbrvidmap *ifbrvm)
 	}
 	smr_read_leave();
 
-	if (p->p_ifp0->if_enqueue == vport_enqueue && !anybits)
+	if (if_is_vport(p->p_ifp0) && !anybits)
 		error = ENOENT;
 
 	veb_port_put(sc, p);
@@ -2226,6 +2232,9 @@ veb_vid_inuse(struct veb_softc *sc, uint16_t vid)
 	/* must be holding sc->sc_rule_lock */
 
 	pm = SMR_PTR_GET_LOCKED(&sc->sc_ports);
+	if (pm == NULL)
+		return (0);
+
 	ps = veb_ports_array(pm);
 	for (i = 0; i < pm->m_count; i++) {
 		struct veb_port *p = ps[i];
@@ -2305,7 +2314,7 @@ veb_add_pvlan(struct veb_softc *sc, const struct ifbrpvlan *ifbrpv)
 
 		ovp = RBT_INSERT(veb_pvlan_vp, &sc->sc_pvlans_vp, v);
 		if (ovp != NULL) {
-			panic("%s: %s %p pvlans and pvlans_vp inconsistency\n",
+			panic("%s: %s %p pvlans and pvlans_vp inconsistency",
 			    __func__, sc->sc_if.if_xname, sc);
 		}
 
@@ -2327,7 +2336,7 @@ veb_add_pvlan(struct veb_softc *sc, const struct ifbrpvlan *ifbrpv)
 
 		vp = RBT_FIND(veb_pvlan_vp, &sc->sc_pvlans_vp, v);
 		if (vp == NULL) {
-			panic("%s: %s %p pvlans and pvlans_vp inconsistency\n",
+			panic("%s: %s %p pvlans and pvlans_vp inconsistency",
 			    __func__, sc->sc_if.if_xname, sc);
 		}
 
@@ -2349,7 +2358,7 @@ veb_add_pvlan(struct veb_softc *sc, const struct ifbrpvlan *ifbrpv)
 
 		ovs = RBT_INSERT(veb_pvlan_vs, &sc->sc_pvlans_vs, v);
 		if (ovs != NULL) {
-			panic("%s: %s %p pvlans and pvlans_vs inconsistency\n",
+			panic("%s: %s %p pvlans and pvlans_vs inconsistency",
 			    __func__, sc->sc_if.if_xname, sc);
 		}
 
@@ -2437,7 +2446,7 @@ veb_del_pvlan(struct veb_softc *sc, const struct ifbrpvlan *ifbrpv)
 
 		pve = VEB_PVLAN_T_PRIMARY | v->v_primary;
 		if (sc->sc_pvlans[v->v_primary] != pve) {
-			panic("%s: %s %p pvlans and pvlans_vp inconsistency\n",
+			panic("%s: %s %p pvlans and pvlans_vp inconsistency",
 			    __func__, sc->sc_if.if_xname, sc);
 		}
 
@@ -2469,7 +2478,7 @@ veb_del_pvlan(struct veb_softc *sc, const struct ifbrpvlan *ifbrpv)
 		}
 
 		if (sc->sc_pvlans[v->v_secondary] != pve) {
-			panic("%s: %s %p pvlans and pvlans_vs inconsistency\n",
+			panic("%s: %s %p pvlans and pvlans_vs inconsistency",
 			    __func__, sc->sc_if.if_xname, sc);
 		}
 
@@ -2816,6 +2825,7 @@ veb_rule_list_get(struct veb_softc *sc, struct ifbrlconf *ifbrl)
 	    M_WAITOK|M_CANFAIL|M_ZERO);
 	if (ifbrs == NULL) {
 		rw_exit(&sc->sc_rule_lock);
+		error = ENOMEM;
 		goto port_put;
 	}
 	len = p->p_nvrl * sizeof(*ifbrs);
@@ -3518,6 +3528,7 @@ vport_clone_create(struct if_clone *ifc, int unit)
 	snprintf(ifp->if_xname, IFNAMSIZ, "%s%d", ifc->ifc_name, unit);
 
 	ifp->if_softc = sc;
+	ifp->if_drvid = &vport_cloner;
 	ifp->if_type = IFT_ETHER;
 	ifp->if_hardmtu = ETHER_MAX_HARDMTU_LEN;
 	ifp->if_ioctl = vport_ioctl;

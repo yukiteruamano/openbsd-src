@@ -1,4 +1,4 @@
-/* $OpenBSD: cmd-list-clients.c,v 1.42 2026/02/27 08:25:12 nicm Exp $ */
+/* $OpenBSD: cmd-list-clients.c,v 1.45 2026/11/21 12:52:38 nicm Exp $ */
 
 /*
  * Copyright (c) 2007 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -39,10 +39,12 @@ static enum cmd_retval	cmd_list_clients_exec(struct cmd *, struct cmdq_item *);
 
 const struct cmd_entry cmd_list_clients_entry = {
 	.name = "list-clients",
+	.description = "List connected clients.",
 	.alias = "lsc",
 
 	.args = { "F:f:O:rt:", 0, 0, NULL },
-	.usage = "[-F format] [-f filter] [-O order]" CMD_TARGET_SESSION_USAGE,
+	.usage = "[-r] [-F format] [-f filter] [-O order] "
+		 CMD_TARGET_SESSION_USAGE,
 
 	.target = { 't', CMD_FIND_SESSION, 0 },
 
@@ -103,6 +105,7 @@ cmd_list_clients_exec(struct cmd *self, struct cmdq_item *item)
 
 		format_free(ft);
 	}
+	free(l);
 
 	return (CMD_RETURN_NORMAL);
 }

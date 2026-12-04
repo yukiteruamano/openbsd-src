@@ -1,4 +1,4 @@
-/*	$OpenBSD: tcp_input.c,v 1.468 2026/04/21 18:36:13 claudio Exp $	*/
+/*	$OpenBSD: tcp_input.c,v 1.474 2026/11/27 10:21:30 bluhm Exp $	*/
 /*	$NetBSD: tcp_input.c,v 1.23 1996/02/13 23:43:44 christos Exp $	*/
 
 /*
@@ -183,7 +183,8 @@ struct syn_cache *syn_cache_lookup(const struct sockaddr *,
 /*
  * Insert segment ti into reassembly queue of tcp with
  * control block tp.  Return TH_FIN if reassembly now includes
- * a segment with FIN.  The macro form does the common case inline
+ * a segment with FIN, or -1 if the input segment was discarded due
+ * to memory pressure.  The macro form does the common case inline
  * (segment is the next to be received on an established connection,
  * and the queue is empty), avoiding linkage into and removal
  * from the queue and repetition of various conversions.
@@ -194,7 +195,19 @@ struct syn_cache *syn_cache_lookup(const struct sockaddr *,
 int
 tcp_reass(struct tcpcb *tp, struct tcphdr *th, struct mbuf *m, int *tlen)
 {
+	struct socket *so = tp->t_inpcb->inp_socket;
 	struct tcpqent *p, *q, *nq, *tiqe;
+	u_int qlimit;
+
+	/* Room for a full window of segments of at least 1 KB. */
+	qlimit = max(TCP_REASS_MAXQLEN, READ_ONCE(so->so_rcv.sb_hiwat) / 1024);
+
+	/* Bound the linear search through a per-connection queue. */
+	if (tp->t_segqlen >= qlimit && th->th_seq != tp->rcv_nxt) {
+		tcpstat_inc(tcps_rcvreassfull);
+		m_freem(m);
+		return (-1);
+	}
 
 	/*
 	 * Allocate a new queue entry, before we throw away any data.
@@ -202,18 +215,22 @@ tcp_reass(struct tcpcb *tp, struct tcphdr *th, struct mbuf *m, int *tlen)
 	 */
 	tiqe = pool_get(&tcpqe_pool, PR_NOWAIT);
 	if (tiqe == NULL) {
+		/* Any SACK report for data we are about to discard is stale. */
+		if (tp->sack_enable && tp->rcv_numsacks)
+			tcp_clean_sackreport(tp);
 		tiqe = TAILQ_LAST(&tp->t_segq, tcpqehead);
 		if (tiqe != NULL && th->th_seq == tp->rcv_nxt) {
 			/* Reuse last entry since new segment fills a hole */
 			m_freem(tiqe->tcpqe_m);
 			TAILQ_REMOVE(&tp->t_segq, tiqe, tcpqe_q);
+			tp->t_segqlen--;
 		}
 		if (tiqe == NULL || th->th_seq != tp->rcv_nxt) {
 			/* Flush segment queue for this connection */
 			tcp_freeq(tp);
 			tcpstat_inc(tcps_rcvmemdrop);
 			m_freem(m);
-			return (0);
+			return (-1);
 		}
 	}
 
@@ -271,6 +288,7 @@ tcp_reass(struct tcpcb *tp, struct tcphdr *th, struct mbuf *m, int *tlen)
 		nq = TAILQ_NEXT(q, tcpqe_q);
 		m_freem(q->tcpqe_m);
 		TAILQ_REMOVE(&tp->t_segq, q, tcpqe_q);
+		tp->t_segqlen--;
 		pool_put(&tcpqe_pool, q);
 	}
 
@@ -283,6 +301,7 @@ tcp_reass(struct tcpcb *tp, struct tcphdr *th, struct mbuf *m, int *tlen)
 	} else {
 		TAILQ_INSERT_AFTER(&tp->t_segq, p, tiqe, tcpqe_q);
 	}
+	tp->t_segqlen++;
 
 	if (th->th_seq != tp->rcv_nxt)
 		return (0);
@@ -314,6 +333,7 @@ tcp_flush_queue(struct tcpcb *tp)
 
 		nq = TAILQ_NEXT(q, tcpqe_q);
 		TAILQ_REMOVE(&tp->t_segq, q, tcpqe_q);
+		tp->t_segqlen--;
 		if (so->so_rcv.sb_state & SS_CANTRCVMORE)
 			m_freem(q->tcpqe_m);
 		else {
@@ -1797,7 +1817,7 @@ trimthenstep6:
 
 					soisdisconnected(so);
 					maxidle = TCPTV_KEEPCNT *
-					    atomic_load_int(&tcp_keepidle);
+					    atomic_load_int(&tcp_keepintvl);
 					TCP_TIMER_ARM(tp, TCPT_2MSL, maxidle);
 				}
 				tp->t_state = TCPS_FIN_WAIT_2;
@@ -1942,6 +1962,7 @@ dodata:							/* XXX */
 	    TCPS_HAVERCVDFIN(tp->t_state) == 0) {
 		tcp_seq laststart = th->th_seq;
 		tcp_seq lastend = th->th_seq + tlen;
+		int reass_failed = 0;
 
 		if (th->th_seq == tp->rcv_nxt && TAILQ_EMPTY(&tp->t_segq) &&
 		    tp->t_state == TCPS_ESTABLISHED) {
@@ -1961,9 +1982,13 @@ dodata:							/* XXX */
 		} else {
 			m_adj(m, hdroptlen);
 			tiflags = tcp_reass(tp, th, m, &tlen);
+			if (tiflags == -1) {
+				tiflags = 0;
+				reass_failed = 1;
+			}
 			tp->t_flags |= TF_ACKNOW;
 		}
-		if (tp->sack_enable)
+		if (tp->sack_enable && !reass_failed)
 			tcp_update_sack_list(tp, laststart, lastend);
 
 		/*
@@ -2888,7 +2913,7 @@ tcp_mss(struct tcpcb *tp, int offer)
 	if (offer > 0)
 		tp->t_peermss = offer;
 	if (tp->t_peermss)
-		mss = imin(mss, max(tp->t_peermss, 216));
+		mss = imin(mss, max(tp->t_peermss, TCP_MINMSS));
 
 	/* sanity - at least max opt. space */
 	mss = imax(mss, 64);
@@ -3360,6 +3385,11 @@ syn_cache_timer(void *arg)
 	uint64_t now;
 	int lastref, do_ecn = 0;
 
+	/*
+	 * Routes in rt_timer are only protected by exclusive netlock.  Grab
+	 * shared netlock here to avoid that syn_cache_put() frees a route.
+	 */
+	NET_LOCK_SHARED();
 	mtx_enter(&syn_cache_mtx);
 	inp = in_pcbref(sc->sc_inplisten);
 	if (inp == NULL)
@@ -3388,7 +3418,6 @@ syn_cache_timer(void *arg)
 		refcnt_take(&sc->sc_refcnt);
 	mtx_leave(&syn_cache_mtx);
 
-	NET_LOCK_SHARED();
 	so = in_pcbsolock(inp);
 	if (so != NULL) {
 		now = tcp_now();
@@ -3399,10 +3428,10 @@ syn_cache_timer(void *arg)
 		tcpstat_inc(tcps_sc_retransmitted);
 	}
 	in_pcbsounlock(inp, so);
-	NET_UNLOCK_SHARED();
 
 	in_pcbunref(inp);
 	syn_cache_put(sc);
+	NET_UNLOCK_SHARED();
 	return;
 
  dropit:
@@ -3416,6 +3445,7 @@ syn_cache_timer(void *arg)
  freeit:
 	mtx_leave(&syn_cache_mtx);
 	syn_cache_put(sc);
+	NET_UNLOCK_SHARED();
 }
 
 /*
@@ -3590,7 +3620,7 @@ syn_cache_get(struct sockaddr *src, struct sockaddr *dst, struct tcphdr *th,
 	/* inherit rtable from listening socket */
 	rtableid = sc->sc_rtableid;
 #if NPF > 0
-	if (m->m_pkthdr.pf.flags & PF_TAG_DIVERTED) {
+	if (m->m_pkthdr.pf.flags & PF_FLAG_DIVERTED) {
 		struct pf_divert *divert;
 
 		divert = pf_find_divert(m);

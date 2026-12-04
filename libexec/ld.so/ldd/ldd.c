@@ -1,4 +1,4 @@
-/*	$OpenBSD: ldd.c,v 1.26 2023/08/15 13:50:53 deraadt Exp $	*/
+/*	$OpenBSD: ldd.c,v 1.29 2026/10/17 22:00:17 deraadt Exp $	*/
 /*
  * Copyright (c) 2001 Artur Grabowski <art@openbsd.org>
  * All rights reserved.
@@ -159,8 +159,6 @@ doit(char *name)
 		}
 	free(phdr);
 
-	printf("%s:\n", name);
-	fflush(stdout);
 	switch (fork()) {
 	case -1:
 		err(1, "fork");
@@ -169,25 +167,23 @@ doit(char *name)
 			if (pledge("stdio rpath prot_exec", NULL) == -1)
 				err(1, "pledge");
 			if (realpath(name, buf) == NULL) {
-				printf("realpath(%s): %s", name,
-				    strerror(errno));
-				fflush(stdout);
+				dprintf(STDERR_FILENO, "realpath(%s): %s",
+				    name, strerror(errno));
 				_exit(1);
 			}
 			dlhandle = dlopen(buf, RTLD_TRACE);
 			if (dlhandle == NULL) {
-				printf("%s\n", dlerror());
-				fflush(stdout);
+				dprintf(STDERR_FILENO, "%s\n", dlerror());
 				_exit(1);
 			}
 			_exit(0);
 		}
 
-		if (pledge("stdio rpath exec", "stdio rpath") == -1)
+		if (pledge("stdio rpath exec", NULL) == -1)
 			err(1, "pledge");
 		if (i == ehdr.e_phnum) {
-			printf("not a dynamic executable\n");
-			fflush(stdout);
+			dprintf(STDERR_FILENO,
+			    "%s: not a dynamic executable\n", name);
 			_exit(0);
 		}
 		execl(name, name, (char *)NULL);

@@ -1,4 +1,4 @@
-.TH "nsd.conf" "5" "Mar 19, 2026" "NLnet Labs" "nsd 4.14.2"
+.TH "nsd.conf" "5" "okt 21, 2026" "NLnet Labs" "nsd 4.15.4"
 .\" Copyright (c) 2001\-2024, NLnet Labs. All rights reserved.
 .\" See LICENSE for the license.
 .SH "NAME"
@@ -213,6 +213,9 @@ Add the specified nsid to the EDNS section of the answer when queried
 with an NSID EDNS enabled packet.  As a sequence of hex characters or
 with ascii_ prefix and then an ascii string.  Same as command-line option
 .BR \-I .
+.TP
+.B report\-channel:\fR <domain name>
+Adds an Report\-Channel option with this name to the EDNS section of responses.
 .TP
 .B logfile:\fR <filename>
 Log messages to the logfile. The default is to log to stderr and
@@ -632,6 +635,18 @@ times, additional port numbers can be used for proxy protocol service. The
 interface definitions that use this port number expect PROXYv2 proxy protocol
 traffic, for UDP, TCP and for TLS service.
 .TP
+.B allow\-proxy:\fR <IP netblock>
+The allowed proxy senders, that can send PROXYv2 traffic. Without an
+allow\-proxy option any IP address is allowed. It can be given multiple times
+to allow multiple netblocks, or with /32 or /128 specific addresses can be
+listed.
+.TP
+.B udp\-padding\-port:\fR <number>
+UDP requests received over this port containing an EDNS0 padding option will,
+unlike ordinary UDP requests, be answered with a padded response. The option
+may be given more than once.
+Listening to the port needs to be configured separately with a \fBip\-address\fR or \fBinterface\fR option.
+.TP
 .B xdp\-interface:\fR <string>
 The interface to use XDP with. This enables the use of AF_XDP sockets for UDP
 queries. Default is "", disabled. (EXPERIMENTAL)
@@ -690,14 +705,21 @@ can help with drivers with broken AF_XDP support. Default is no.
 .TP
 .B metrics\-enable:\fR <yes or no>
 Enable the prometheus metrics HTTP endpoint. It exposes the same statistics as
-the \fInsd\-control\fR(8) stats_noreset command, but with metric names
+the \fInsd\-control stats_noreset\fR command, but with metric names
 following the prometheus specification. (Requires libevent2)
 
-To generate per zone metrics, specify the \fBzonestats\fR option on the desired
-zones.
-
-Beware, that when using \fInsd\-control\fR(8) stats (instead of stats_noreset),
-the statistics will be reset for the HTTP metrics endpoint as well.
+To generate metrics per zone (or more accurately, per zonestats group),
+specify the \fBzonestats\fR option on the desired zones. This will expose the
+zonestats metrics with the zonestats name as a label called "zone", for
+example with \fBzonestats: examplezone\fR:
+.sp
+.nf
+	nsd_zonestats_queries_total{zone="examplezone"}
+.fi
+.sp
+Beware, that when using \fInsd\-control stats\fR (instead of \fInsd\-control
+stats_noreset\fR), the statistics will be reset for the HTTP metrics endpoint
+as well.
 .TP
 .B metrics\-interface:\fR <ip4 or ip6 | interface name>
 NSD will bind to the listed addresses or interfaces to serve the prometheus
@@ -884,8 +906,10 @@ The zone options such as
 .BR verifier\-feed\-zone ,
 .BR verifier\-timeout ,
 .BR catalog ,
+.BR catalog\-group\-pattern ,
+.BR catalog\-member\-pattern , 
 and
-.B catalog\-member\-pattern
+.B report\-channel
 can be given.  They are applied to the patterns and zones that include
 this pattern.
 .SS "Zone Options"
@@ -1035,7 +1059,7 @@ SAN (Subject Alternative Name) DNS entry or CN (Common Name) entry equal to
 .BR auth-domain-name
 of the defined
 .BR tls-auth .
-The certificate validify is also verified with
+The certificate validity is also verified with
 .BR tls-cert-bundle .
 If authentication of the secondary, based on the specified tls-auth authentication
 information, fails the XFR zone transfer will be refused. If the connection is performed
@@ -1155,11 +1179,26 @@ to not use a specific timeout. Default is verifier\-timeout from
 If set to \fIconsumer\fR, catalog zone processing is enabled for the zone.
 Only a single zone may be configured as a catalog consumer zone. When more than
 one catalog consumer zone is configured, none of them will be processed.
+.sp
+Note that administrative control over what zones are served shifts completely
+from the consumer to the producer of the catalog zone content. To prevent
+unintended provisioning of zones, a consumer SHOULD scope the set of admissible
+member zones by any means deemed suitable (see Section 7 of RFC 9432).
+Therefore, if the catalog consumer zone comes from a different party it is
+highly RECOMMENDED to verify the zone for errors and other impermissible
+configuration.  For example to prevent the zone to accidentally delete all the
+members, or for verifying that the provided member zones are legitimate. The
+\fBverifier\fR option may be useful to automate this.
+.sp
 Member zones of the catalog will use the pattern specified by the group
 property, or if a group property is missing or invalid, the pattern specified
 by the \fBcatalog\-member\-pattern\fR option is used. Group properties are valid
 if there is only a single value matching the name of a for member zones valid
-pattern.
+pattern. The patterns that are allowed for a catalog consumer may be restricted
+by providing one or more \fBcatalog\-group\-pattern\fR option. Only the patterns
+listed by a \fBcatalog\-group\-pattern\fR option are allowed. Without the any
+\fBcatalog\-group\-pattern\fR option, all patterns are allowed to be used with
+the group property.
 .sp
 A zone with the option set to \fIproducer\fR, can be used to produce a
 catalog zone.  Member zones for catalog producer zones can be added with
@@ -1190,6 +1229,12 @@ transfers over TLS to further protect the catalog against eavesdroppers.
 If this option is provided for a catalog consumer zone, members of that catalog
 that have a missing or an invalid group property will be added using pattern 
 <pattern\-name>.
+.TP
+.B catalog\-group\-pattern:\fR <pattern\-name>
+If one or more \fBcatalog\-group\-pattern\fR options are provided for a catalog
+consumer zone, only group properties with these values will be considered.
+The default behaviour, without the \fBcatalog\-group\-pattern\fR option is to
+accept all values for group properties for which a pattern exists.
 .TP
 .B catalog\-producer\-zone:\fR <zone\-name>
 This option can only be used in a pattern. Adding a zone using

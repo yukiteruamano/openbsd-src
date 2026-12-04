@@ -1,4 +1,4 @@
-/*	$OpenBSD: ikev2.c,v 1.398 2026/05/05 09:23:06 deraadt Exp $	*/
+/*	$OpenBSD: ikev2.c,v 1.405 2026/11/09 12:31:36 hshoexer Exp $	*/
 
 /*
  * Copyright (c) 2019 Tobias Heider <tobias.heider@stusta.de>
@@ -26,6 +26,7 @@
 #include <netinet/ip_ipsp.h>
 #include <arpa/inet.h>
 
+#include <poll.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <syslog.h>
@@ -50,6 +51,7 @@
 #include "version.h"
 
 void	 ikev2_info(struct iked *, struct imsg *, int);
+void	 ikev2_shutdown_ikev1(struct iked *);
 void	 ikev2_info_sa(struct iked *, struct imsg *, int, const char *,
 	    struct iked_sa *);
 void	 ikev2_info_csa(struct iked *, struct imsg *, int, const char *,
@@ -64,6 +66,7 @@ void	 ikev2_run(struct privsep *, struct privsep_proc *, void *);
 void	 ikev2_shutdown(void);
 int	 ikev2_dispatch_parent(int, struct privsep_proc *, struct imsg *);
 int	 ikev2_dispatch_cert(int, struct privsep_proc *, struct imsg *);
+int	 ikev2_dispatch_ikev1(int, struct privsep_proc *, struct imsg *);
 int	 ikev2_dispatch_control(int, struct privsep_proc *, struct imsg *);
 
 struct iked_sa *
@@ -197,7 +200,8 @@ void	ikev2_ctl_show_stats(struct iked *, struct imsg *);
 static struct privsep_proc procs[] = {
 	{ "parent",	PROC_PARENT,	ikev2_dispatch_parent },
 	{ "certstore",	PROC_CERT,	ikev2_dispatch_cert },
-	{ "control",	PROC_CONTROL,	ikev2_dispatch_control }
+	{ "control",	PROC_CONTROL,	ikev2_dispatch_control },
+	{ "ikev1",	PROC_IKEV1,	ikev2_dispatch_ikev1 }
 };
 
 void
@@ -221,11 +225,52 @@ ikev2_run(struct privsep *ps, struct privsep_proc *p, void *arg)
 		fatal("pledge");
 }
 
+/*
+ * On shutdown the ikev1 process deletes its SAs and sends DELETE
+ * notifications through us.  The parent closes all pipes at once, so we
+ * would normally be gone before they arrive: keep reading the ikev1 pipe
+ * until ikev1 closes it, bounded in case ikev1 hangs.
+ */
+void
+ikev2_shutdown_ikev1(struct iked *env)
+{
+	struct imsgev	*iev;
+	struct imsgbuf	*ibuf;
+	struct imsg	 imsg;
+	struct pollfd	 pfd;
+	ssize_t		 n;
+
+	if ((iev = proc_iev(&env->sc_ps, PROC_IKEV1, 0)) == NULL ||
+	    (ibuf = &iev->ibuf)->fd == -1)
+		return;
+
+	pfd.fd = ibuf->fd;
+	pfd.events = POLLIN;
+	for (;;) {
+		for (;;) {
+			if ((n = imsgbuf_get(ibuf, &imsg)) == -1)
+				return;
+			if (n == 0)
+				break;
+			if (imsg_get_type(&imsg) == IMSG_IKE_MESSAGE)
+				ikev1_send(env, &imsg);
+			imsg_free(&imsg);
+		}
+		if (poll(&pfd, 1, 1000) <= 0) {
+			log_debug("%s: giving up waiting for ikev1", __func__);
+			return;
+		}
+		if (imsgbuf_read(ibuf) != 1)	/* EOF or error */
+			return;
+	}
+}
+
 void
 ikev2_shutdown(void)
 {
 	struct iked		*env = iked_env;
 
+	ikev2_shutdown_ikev1(env);
 	ibuf_free(env->sc_certreq);
 	env->sc_certreq = NULL;
 	config_doreset(env, RESET_ALL);
@@ -329,6 +374,8 @@ ikev2_dispatch_cert(int fd, struct privsep_proc *p, struct imsg *imsg)
 	uint8_t			*ptr;
 	size_t			 len;
 	struct iked_id		*id = NULL;
+	struct iked_static_id	 peerid;
+	size_t			 peerlen;
 	int			 ignore = 0;
 	int			 i;
 
@@ -357,6 +404,33 @@ ikev2_dispatch_cert(int fd, struct privsep_proc *p, struct imsg *imsg)
 		    &sh, &type, &ptr, &len)) == NULL ||
 		    sa->sa_state < IKEV2_STATE_EAP)
 			break;
+
+		if (sa->sa_state >= IKEV2_STATE_CLOSING) {
+			log_debug("%s: verdict for a closing SA, ignoring",
+			    __func__);
+			break;
+		}
+		if (len < sizeof(peerid)) {
+			log_debug("%s: verdict without identity", __func__);
+			break;
+		}
+		memcpy(&peerid, ptr, sizeof(peerid));
+		len -= sizeof(peerid);
+		ptr += sizeof(peerid);
+
+		peerlen = ibuf_length(IKESA_DSTID(sa)->id_buf);
+		if (peerid.id_type != IKESA_DSTID(sa)->id_type ||
+		    peerid.id_length != peerlen ||
+		    peerlen > sizeof(peerid.id_data) ||
+		    memcmp(peerid.id_data,
+		    ibuf_data(IKESA_DSTID(sa)->id_buf), peerlen) != 0) {
+			log_info("%s: verdict is for a different identity",
+			    SPI_SA(sa, __func__));
+			ikev2_ike_sa_setreason(sa,
+			    "verdict for a different identity");
+			sa_free(env, sa);
+			break;
+		}
 
 		if (sh.sh_initiator)
 			id = &sa->sa_rcert;
@@ -517,6 +591,21 @@ ikev2_dispatch_cert(int fd, struct privsep_proc *p, struct imsg *imsg)
 	}
 
 	return (0);
+}
+
+int
+ikev2_dispatch_ikev1(int fd, struct privsep_proc *p, struct imsg *imsg)
+{
+	struct iked		*env = iked_env;
+
+	switch (imsg->hdr.type) {
+	case IMSG_IKE_MESSAGE:
+		return (ikev1_send(env, imsg));
+	default:
+		break;
+	}
+
+	return (-1);
 }
 
 int
@@ -858,6 +947,7 @@ ikev2_auth_verify(struct iked *env, struct iked_sa *sa)
 	struct iked_auth	 ikeauth;
 	struct ibuf		*authmsg;
 	int			 ret;
+	size_t			 msklen;
 
 	memcpy(&ikeauth, &sa->sa_policy->pol_auth,
 	    sizeof(ikeauth));
@@ -871,10 +961,17 @@ ikev2_auth_verify(struct iked *env, struct iked_sa *sa)
 		ikeauth.auth_method = IKEV2_AUTH_SHARED_KEY_MIC;
 
 		/* Copy session key as PSK */
-		memcpy(ikeauth.auth_data,
-		    ibuf_data(sa->sa_eapmsk),
-		    ibuf_size(sa->sa_eapmsk));
-		ikeauth.auth_length = ibuf_size(sa->sa_eapmsk);
+		msklen = ibuf_size(sa->sa_eapmsk);
+		if (msklen > sizeof(ikeauth.auth_data) ||
+		    msklen > 255) {
+			log_warnx("%s: unexpected eap size %zu",
+			    SPI_SA(sa, __func__), msklen);
+			ikev2_send_auth_failed(env, sa);
+			explicit_bzero(&ikeauth, sizeof(ikeauth));
+			return (-1);
+		}
+		memcpy(ikeauth.auth_data, ibuf_data(sa->sa_eapmsk), msklen);
+		ikeauth.auth_length = msklen;
 	}
 
 	if (ikev2_ike_auth_compatible(sa,
@@ -966,6 +1063,17 @@ ikev2_ike_auth_recv(struct iked *env, struct iked_sa *sa,
 		id = &sa->sa_rid;
 	else
 		id = &sa->sa_iid;
+
+	/* peer's identity is fixed for the life of the SA */
+	if (id->id_type && msg->msg_peerid.id_type &&
+	    (id->id_type != msg->msg_peerid.id_type ||
+	    ibuf_length(id->id_buf) != ibuf_length(msg->msg_peerid.id_buf) ||
+	    memcmp(ibuf_data(id->id_buf), ibuf_data(msg->msg_peerid.id_buf),
+	    ibuf_length(id->id_buf)) != 0)) {
+		log_info("%s: peer changed its identity", SPI_SA(sa, __func__));
+		ikev2_send_auth_failed(env, sa);
+		return (-1);
+	}
 
 	/* try to relookup the policy based on the peerid */
 	if (msg->msg_peerid.id_type && !sa->sa_hdr.sh_initiator) {
@@ -3085,7 +3193,7 @@ ikev2_handle_delete(struct iked *env, struct iked_message *msg,
 	FILE			*spif;
 	char			*spibuf = NULL;
 	uint64_t		*localspi = NULL;
-	uint64_t		 spi64, spi = 0;
+	uint64_t		 spi = 0;
 	uint32_t		 spi32;
 	uint8_t			*buf;
 	size_t			 found = 0;
@@ -3104,7 +3212,6 @@ ikev2_handle_delete(struct iked *env, struct iked_message *msg,
 
 	switch (sz) {
 	case 4:
-	case 8:
 		break;
 	case 0:
 		if (msg->msg_del_protoid != IKEV2_SAPROTO_IKE) {
@@ -3116,6 +3223,11 @@ ikev2_handle_delete(struct iked *env, struct iked_message *msg,
 		goto done;
 	default:
 		log_info("%s: error: invalid SPI size", __func__);
+		goto done;
+	}
+
+	if (msg->msg_del_buf == NULL) {
+		log_debug("%s: invalid delete payload", __func__);
 		goto done;
 	}
 
@@ -3136,16 +3248,8 @@ ikev2_handle_delete(struct iked *env, struct iked_message *msg,
 
 	buf = ibuf_data(msg->msg_del_buf);
 	for (i = 0; i < cnt; i++) {
-		switch (sz) {
-		case 4:
-			memcpy(&spi32, buf + (i * sz), sizeof(spi32));
-			spi = betoh32(spi32);
-			break;
-		case 8:
-			memcpy(&spi64, buf + (i * sz), sizeof(spi64));
-			spi = betoh64(spi64);
-			break;
-		}
+		memcpy(&spi32, buf + (i * sz), sizeof(spi32));
+		spi = betoh32(spi32);
 
 		log_debug("%s: spi %s", __func__, print_spi(spi, sz));
 
@@ -3197,20 +3301,11 @@ ikev2_handle_delete(struct iked *env, struct iked_message *msg,
 		for (i = 0; i < cnt; i++) {
 			if (localspi[i] == 0)	/* happens if found < cnt */
 				continue;
-			switch (sz) {
-			case 4:
-				spi32 = htobe32(localspi[i]);
-				if (ibuf_add(resp, &spi32, sizeof(spi32)) != 0)
-					goto done;
-				ret += sizeof(spi32);
-				break;
-			case 8:
-				spi64 = htobe64(localspi[i]);
-				if (ibuf_add(resp, &spi64, sizeof(spi64)) != 0)
-					goto done;
-				ret += sizeof(spi64);
-				break;
-			}
+
+			spi32 = htobe32(localspi[i]);
+			if (ibuf_add(resp, &spi32, sizeof(spi32)) != 0)
+				goto done;
+			ret += sizeof(spi32);
 		}
 		fflush(spif);
 		if (!ferror(spif)) {
@@ -3823,6 +3918,12 @@ ikev2_resp_ike_eap_mschap(struct iked *env, struct iked_sa *sa,
 		eap->eam_identity = NULL;
 		return (eap_challenge_request(env, sa, eap->eam_id));
 	case EAP_STATE_MSCHAPV2_CHALLENGE:
+		if (sa->sa_eap.id_buf == NULL ||
+		    ibuf_size(sa->sa_eap.id_buf) != MSCHAPV2_CHALLENGE_SZ) {
+			log_info("%s: invalid EAP challenge",
+			    SPI_SA(sa, __func__));
+			return (-1);
+		}
 		if (eap->eam_user) {
 			name = eap->eam_user;
 		} else if (sa->sa_eapid) {
@@ -4970,6 +5071,13 @@ ikev2_resp_create_child_sa(struct iked *env, struct iked_message *msg)
 		/* IKE SA rekeying */
 		spi = &msg->msg_prop->prop_peerspi;
 
+		if (spi->spi == 0 ||
+		    sa_lookup(env, spi->spi, 0, 0) != NULL) {
+			log_info("%s: new IKE SA exists %s",
+			    SPI_SA(sa, __func__), print_spi(spi->spi, 8));
+			return (ret);
+		}
+
 		if ((nsa = sa_new(env, spi->spi, 0, 0,
 		    msg->msg_policy)) == NULL) {
 			log_debug("%s: failed to get new SA", __func__);
@@ -4978,7 +5086,7 @@ ikev2_resp_create_child_sa(struct iked *env, struct iked_message *msg)
 
 		if (ikev2_sa_responder(env, nsa, sa, msg)) {
 			log_debug("%s: failed to get IKE SA keys", __func__);
-			return (ret);
+			goto done;
 		}
 
 		sa_state(env, nsa, IKEV2_STATE_AUTH_SUCCESS);
@@ -5047,8 +5155,6 @@ ikev2_resp_create_child_sa(struct iked *env, struct iked_message *msg)
 				msg->msg_error = IKEV2_N_CHILD_SA_NOT_FOUND;
 				goto fail;
 			}
-			csa->csa_rekey = 1;
-			csa->csa_peersa->csa_rekey = 1;
 		}
 
 		/* Update initiator's nonce */
@@ -5084,6 +5190,11 @@ ikev2_resp_create_child_sa(struct iked *env, struct iked_message *msg)
 				sa->sa_simult = ibuf_dup(kex->kex_inonce);
 			else
 				sa->sa_simult = ibuf_dup(nonce);
+		}
+
+		if (rekeying && csa) {
+			csa->csa_rekey = 1;
+			csa->csa_peersa->csa_rekey = 1;
 		}
 	}
 
@@ -5174,6 +5285,15 @@ ikev2_resp_create_child_sa(struct iked *env, struct iked_message *msg)
 		ret = ikev2_childsa_enable(env, sa);
 
  done:
+	if (ret && nsa != NULL && nsa != sa) {
+		ikev2_ike_sa_setreason(nsa, "invalid SA for rekey");
+		sa_free(env, nsa);
+	}
+	if (ret && rekeying && csa) {
+		/* rekeying failed, unmark */
+		csa->csa_rekey = 0;
+		csa->csa_peersa->csa_rekey = 0;
+	}
 	if (ret && protoid != IKEV2_SAPROTO_IKE)
 		ikev2_childsa_delete(env, sa, 0, 0, NULL, 1);
 	ibuf_free(e);
@@ -7699,9 +7819,11 @@ ikev2_info(struct iked *env, struct imsg *imsg, int dolog)
 	}
 	if (dolog)
 		return;
-	/* Send empty reply to indicate end of information. */
-	proc_compose_imsg(&env->sc_ps, PROC_CONTROL, -1, IMSG_CTL_SHOW_SA,
-	    imsg->hdr.peerid, -1, NULL, 0);
+	/*
+	 * The ikev1 process appends its SAs and sends the empty reply
+	 * that ends the listing.
+	 */
+	proc_forward_imsg(&env->sc_ps, imsg, PROC_IKEV1);
 }
 
 const char *

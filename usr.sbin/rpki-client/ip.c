@@ -1,4 +1,4 @@
-/*	$OpenBSD: ip.c,v 1.40 2026/05/09 01:42:30 tb Exp $ */
+/*	$OpenBSD: ip.c,v 1.42 2026/12/01 14:34:15 tb Exp $ */
 /*
  * Copyright (c) 2019 Kristaps Dzonsons <kristaps@bsd.lv>
  *
@@ -329,23 +329,6 @@ ip_cert_compose_ranges(struct cert_ip *p)
 	return memcmp(p->min, p->max, sz) <= 0;
 }
 
-/*
- * Given the ROA's acceptable prefix, compute the minimum and maximum
- * address accepted by the prefix.
- */
-void
-ip_roa_compose_ranges(struct roa_ip *p)
-{
-	size_t sz = PREFIX_SIZE(p->addr.prefixlen);
-
-	memset(p->min, 0x0, sizeof(p->min));
-	memcpy(p->min, p->addr.addr, sz);
-	memset(p->max, 0xff, sizeof(p->max));
-	memcpy(p->max, p->addr.addr, sz);
-	if (sz > 0 && p->addr.prefixlen % 8 != 0)
-		p->max[sz - 1] |= (1 << (8 - p->addr.prefixlen % 8)) - 1;
-}
-
 void
 ip_warn(const char *fn, const char *msg, const struct cert_ip *ip)
 {
@@ -521,6 +504,11 @@ sbgp_parse_ipaddrblocks(const char *fn, const IPAddrBlocks *addrs,
 
 		switch (afi) {
 		case AFI_IPV4:
+			if (ipv6_seen) {
+				warnx("%s: RFC 3779 section 2.2.3.3: "
+				    "IPv6 must not precede IPv4", fn);
+				goto out;
+			}
 			if (ipv4_seen++ > 0) {
 				warnx("%s: RFC 6487 section 4.8.10: "
 				    "IPv4 appears twice", fn);

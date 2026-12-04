@@ -1,4 +1,4 @@
-#	$OpenBSD: percent.sh,v 1.23 2026/04/02 07:52:15 djm Exp $
+#	$OpenBSD: percent.sh,v 1.25 2026/10/30 08:43:39 djm Exp $
 #	Placed in the Public Domain.
 
 tid="percent expansions"
@@ -28,6 +28,22 @@ trial()
 		${SSH} -F $OBJ/ssh_proxy -o $opt="echo '$arg' >$OBJ/actual" \
 		    somehost true
 		got=`cat $OBJ/actual`
+		;;
+	proxycommand)
+		case "$arg" in
+		*(%C|%i|%L|%l|%u|%d)*)
+			# Not supported, skip
+			got="$expect"
+			;;
+		*)
+			# extract original proxycommand
+			pc=`${SSH} -F $OBJ/ssh_proxy -G somehost | \
+			    awk '$1=="proxycommand"' | sed 's/proxycommand //'`
+			${SSH} -o"proxycommand sh -c 'echo $arg >$OBJ/actual;$pc'" \
+			    -F $OBJ/ssh_proxy somehost true
+			got=`cat $OBJ/actual`
+			;;
+		esac
 		;;
 	user|user-l|user-at)
 		if [ "$arg" = '%r' ] || [ "$arg" = '%C' ]; then
@@ -89,12 +105,12 @@ trial()
 	fi
 }
 
-for i in matchexec localcommand remotecommand controlpath identityagent \
-    forwardagent localforward remoteforward revokedhostkeys \
+for i in matchexec localcommand proxycommand remotecommand controlpath \
+    identityagent forwardagent localforward remoteforward revokedhostkeys \
     user setenv userknownhostsfile; do
 	verbose $tid $i percent
 	case "$i" in
-	localcommand|userknownhostsfile)
+	localcommand|proxycommand|userknownhostsfile)
 		# Any test that's going to actually make a connection needs
 		# to use the real username.
 		REMUSER=$USER ;;
@@ -106,7 +122,8 @@ for i in matchexec localcommand remotecommand controlpath identityagent \
 	fi
 	# Matches implementation in readconf.c:ssh_connection_hash()
 	if [ ! -z "${OPENSSL_BIN}" ]; then
-		HASH=`printf "${HOSTNAME}127.0.0.1${PORT}${REMUSER}" |
+		HASH=`printf '%s\\0%s\\0%s\\0%s\\0%s\\0' \\
+		    "${HOSTNAME}" 127.0.0.1 "${PORT}" "${REMUSER}" "" |
 		    $OPENSSL_BIN sha1 | cut -f2 -d' '`
 		trial $i '%C' $HASH
 	fi
@@ -134,6 +151,17 @@ for i in matchexec localcommand remotecommand controlpath identityagent \
 		trial $i "$in" "$out"
 	fi
 done
+
+# %C must differ between destinations whose fields merely concatenate to the
+# same string, e.g. host 127.0.0.1 port 2222 vs. host 127.0.0.12 port 222.
+verbose $tid controlpath hash unique
+a=`${SSH} -F $OBJ/ssh_proxy -oControlPath=%C -oHostname=127.0.0.1 -p 2222 -G \
+    remuser@somehost | awk '$1=="controlpath"{print $2}'`
+b=`${SSH} -F $OBJ/ssh_proxy -oControlPath=%C -oHostname=127.0.0.12 -p 222 -G \
+    remuser@somehost | awk '$1=="controlpath"{print $2}'`
+if [ -z "$a" ] || [ "$a" = "$b" ]; then
+	fail "controlpath %C not unique: '$a' vs '$b'"
+fi
 
 # Subset of above since we don't expand shell-style variables on anything that
 # runs a command because the shell will expand those.

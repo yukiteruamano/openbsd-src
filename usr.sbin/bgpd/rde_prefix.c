@@ -1,4 +1,4 @@
-/*	$OpenBSD: rde_prefix.c,v 1.63 2026/05/21 13:28:17 claudio Exp $ */
+/*	$OpenBSD: rde_prefix.c,v 1.65 2026/12/03 13:58:14 claudio Exp $ */
 
 /*
  * Copyright (c) 2003, 2004 Claudio Jeker <claudio@openbsd.org>
@@ -244,7 +244,7 @@ pt_getflowspec(struct pt_entry *pte, uint8_t **flow)
 }
 
 /*
- * Fill out a pt_entry for lookup, on failure return an object initalized
+ * Fill out a pt_entry for lookup, on failure return an object initialized
  * with 0xff. pt_add must reject such objects (by checking pte->aid).
  */
 struct pt_entry *
@@ -662,6 +662,8 @@ pt_alloc(struct pt_entry *op, size_t len)
 static void
 pt_free(struct pt_entry *pte)
 {
+	adjout_prefix_free(pte);
+
 	rdemem.pt_cnt[pte->aid]--;
 	rdemem.pt_size[pte->aid] -= pte->len;
 	free(pte);

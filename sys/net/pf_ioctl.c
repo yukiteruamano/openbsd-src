@@ -1,4 +1,4 @@
-/*	$OpenBSD: pf_ioctl.c,v 1.431 2026/04/23 01:33:01 jsg Exp $ */
+/*	$OpenBSD: pf_ioctl.c,v 1.441 2026/12/02 12:10:46 sashan Exp $ */
 
 /*
  * Copyright (c) 2001 Daniel Hartmeier
@@ -109,8 +109,6 @@ int			 pf_validate_range(u_int8_t, u_int16_t[2], int);
 int			 pf_rule_copyin(struct pf_rule *, struct pf_rule *);
 int			 pf_rule_checkaf(struct pf_rule *);
 u_int16_t		 pf_qname2qid(char *, int);
-void			 pf_qid2qname(u_int16_t, char *);
-void			 pf_qid_unref(u_int16_t);
 int			 pf_states_clr(struct pfioc_state_kill *);
 int			 pf_states_get(struct pfioc_states *);
 
@@ -247,8 +245,6 @@ pfattach(int num)
 		pf_pool_limits[PF_LIMIT_TABLE_ENTRIES].limit =
 		    PFR_KENTRY_HIWAT_SMALL;
 
-	RB_INIT(&tree_src_tracking);
-	RB_INIT(&pf_anchors);
 	pf_init_ruleset(&pf_main_ruleset);
 	TAILQ_INIT(&pf_queues[0]);
 	TAILQ_INIT(&pf_queues[1]);
@@ -348,6 +344,9 @@ pf_rule_free(struct pf_rule *rule)
 {
 	if (rule == NULL)
 		return;
+
+	pf_tag_unref(rule->tag);
+	pf_tag_unref(rule->match_tag);
 
 	pfi_kif_free(rule->kif);
 	pfi_kif_free(rule->rcv_kif);
@@ -550,18 +549,6 @@ u_int16_t
 pf_qname2qid(char *qname, int create)
 {
 	return (tagname2tag(&pf_qids, qname, create));
-}
-
-void
-pf_qid2qname(u_int16_t qid, char *p)
-{
-	tag2tagname(&pf_qids, qid, p);
-}
-
-void
-pf_qid_unref(u_int16_t qid)
-{
-	tag_unref(&pf_qids, (u_int16_t)qid);
 }
 
 int
@@ -984,7 +971,9 @@ pf_statelim_add(const struct pfioc_statelim *ioc)
 {
 	struct pf_statelim	*pfstlim;
 	int			 error;
-	size_t			 namelen;
+
+	if (strnlen(ioc->name, sizeof(ioc->name)) >= sizeof(ioc->name))
+		return (ENAMETOOLONG);
 
 	if (ioc->id < PF_STATELIM_ID_MIN ||
 	    ioc->id > PF_STATELIM_ID_MAX)
@@ -997,21 +986,12 @@ pf_statelim_add(const struct pfioc_statelim *ioc)
 	if ((ioc->rate.limit == 0) != (ioc->rate.seconds == 0))
 		return (EINVAL);
 
-	namelen = strnlen(ioc->name, sizeof(ioc->name));
-	/* is the name from userland nul terminated? */
-	if (namelen == sizeof(ioc->name))
-		return (EINVAL);
-
 	pfstlim = pool_get(&pf_statelim_pl, PR_WAITOK|PR_ZERO);
 	if (pfstlim == NULL)
 		return (ENOMEM);
 
 	pfstlim->pfstlim_id = ioc->id;
-	if (strlcpy(pfstlim->pfstlim_nm, ioc->name,
-	    sizeof(pfstlim->pfstlim_nm)) >= sizeof(pfstlim->pfstlim_nm)) {
-		error = EINVAL;
-		goto free;
-	}
+	strlcpy(pfstlim->pfstlim_nm, ioc->name, sizeof(pfstlim->pfstlim_nm));
 	pfstlim->pfstlim_limit = ioc->limit;
 	pfstlim->pfstlim_rate.limit = ioc->rate.limit;
 	pfstlim->pfstlim_rate.seconds = ioc->rate.seconds;
@@ -1059,7 +1039,6 @@ pf_statelim_add(const struct pfioc_statelim *ioc)
 unlock:
 	PF_UNLOCK();
 	NET_UNLOCK();
-free:
 	pool_put(&pf_statelim_pl, pfstlim);
 
 	return (error);
@@ -1427,9 +1406,14 @@ pf_sourcelim_add(const struct pfioc_sourcelim *ioc)
 {
 	struct pf_sourcelim	*pfsrlim;
 	int			 error;
-	size_t			 namelen, tablelen;
 	unsigned int		 prefix;
 	size_t			 i;
+
+	if (strnlen(ioc->name, sizeof(ioc->name)) >= sizeof(ioc->name))
+		return (ENAMETOOLONG);
+	if (strnlen(ioc->overload_tblname, sizeof(ioc->overload_tblname)) >=
+	    sizeof(ioc->overload_tblname))
+		return (ENAMETOOLONG);
 
 	if (ioc->id < PF_SOURCELIM_ID_MIN ||
 	    ioc->id > PF_SOURCELIM_ID_MAX)
@@ -1449,17 +1433,7 @@ pf_sourcelim_add(const struct pfioc_sourcelim *ioc)
 	if (ioc->inet6_prefix > 128)
 		return (EINVAL);
 
-	namelen = strnlen(ioc->name, sizeof(ioc->name));
-	/* is the name from userland nul terminated? */
-	if (namelen == sizeof(ioc->name))
-		return (EINVAL);
-
-	tablelen = strnlen(ioc->overload_tblname,
-	    sizeof(ioc->overload_tblname));
-	/* is the name from userland nul terminated? */
-	if (tablelen == sizeof(ioc->overload_tblname))
-		return (EINVAL);
-	if (tablelen != 0) {
+	if (ioc->overload_tblname[0]) {
 		if (ioc->overload_hwm == 0)
 			return (EINVAL);
 
@@ -1478,20 +1452,11 @@ pf_sourcelim_add(const struct pfioc_sourcelim *ioc)
 	pfsrlim->pfsrlim_ipv6_prefix = ioc->inet6_prefix;
 	pfsrlim->pfsrlim_rate.limit = ioc->rate.limit;
 	pfsrlim->pfsrlim_rate.seconds = ioc->rate.seconds;
-	if (strlcpy(pfsrlim->pfsrlim_overload.name, ioc->overload_tblname,
-	    sizeof(pfsrlim->pfsrlim_overload.name)) >=
-	    sizeof(pfsrlim->pfsrlim_overload.name)) {
-		error = EINVAL;
-		goto free;
-	}
+	strlcpy(pfsrlim->pfsrlim_overload.name, ioc->overload_tblname,
+	    sizeof(pfsrlim->pfsrlim_overload.name));
 	pfsrlim->pfsrlim_overload.hwm = ioc->overload_hwm;
 	pfsrlim->pfsrlim_overload.lwm = ioc->overload_lwm;
-	memcpy(pfsrlim->pfsrlim_nm, ioc->name, namelen);
-	if (strlcpy(pfsrlim->pfsrlim_nm, ioc->name,
-	    sizeof(pfsrlim->pfsrlim_nm)) >= sizeof(pfsrlim->pfsrlim_nm)) {
-		error = EINVAL;
-		goto free;
-	}
+	strlcpy(pfsrlim->pfsrlim_nm, ioc->name, sizeof pfsrlim->pfsrlim_nm);
 
 	if (pfsrlim->pfsrlim_rate.limit) {
 		uint64_t bucket = pfsrlim->pfsrlim_rate.seconds * 1000000000ULL;
@@ -1500,8 +1465,9 @@ pf_sourcelim_add(const struct pfioc_sourcelim *ioc)
 		pfsrlim->pfsrlim_rate_bucket = bucket;
 	}
 
-	pfsrlim->pfsrlim_ipv4_mask.v4.s_addr =
-	    htonl(0xffffffff << (32 - pfsrlim->pfsrlim_ipv4_prefix));
+	if (pfsrlim->pfsrlim_ipv4_prefix > 0)
+		pfsrlim->pfsrlim_ipv4_mask.v4.s_addr =
+		    htonl(0xffffffff << (32 - pfsrlim->pfsrlim_ipv4_prefix));
 
 	prefix = pfsrlim->pfsrlim_ipv6_prefix;
 	for (i = 0; i < nitems(pfsrlim->pfsrlim_ipv6_mask.addr32); i++) {
@@ -1565,7 +1531,6 @@ unlock:
 		pfr_detach_table(pfsrlim->pfsrlim_overload.table);
 	PF_UNLOCK();
 	NET_UNLOCK();
-free:
 	pool_put(&pf_sourcelim_pl, pfsrlim);
 
 	return (error);
@@ -1688,6 +1653,8 @@ pf_source_get(struct pfioc_source *ioc,
 	size_t used = 0, len = ioc->entrieslen;
 	int error = 0;
 
+	if (strnlen(ioc->name, sizeof(ioc->name)) >= sizeof(ioc->name))
+		return (ENAMETOOLONG);
 	if (ioc->entry_size != sizeof(e))
 		return (EINVAL);
 	if (len < sizeof(e))
@@ -1780,6 +1747,9 @@ pf_source_clr(struct pfioc_source_kill *ioc)
 	int error = 0;
 	unsigned int gen;
 
+	if (strnlen(ioc->name, sizeof(ioc->name)) >= sizeof(ioc->name))
+		return (ENAMETOOLONG);
+
 	if (ioc->rmstates) {
 		/* XXX userland wants the states removed too */
 		return (EOPNOTSUPP);
@@ -1844,6 +1814,13 @@ pf_states_clr(struct pfioc_state_kill *psk)
 	struct pf_state		*head, *tail;
 	u_int			 killed = 0;
 	int			 error;
+
+	if (strnlen(psk->psk_ifname, sizeof(psk->psk_ifname)) >=
+	    sizeof(psk->psk_ifname))
+		return ENAMETOOLONG;
+	if (strnlen(psk->psk_label, sizeof(psk->psk_label)) >=
+	    sizeof(psk->psk_label))
+		return ENAMETOOLONG;
 
 	NET_LOCK();
 
@@ -1958,62 +1935,6 @@ int
 pfioctl(dev_t dev, u_long cmd, caddr_t addr, int flags, struct proc *p)
 {
 	int			 error = 0;
-
-	/* XXX keep in sync with switch() below */
-	if (securelevel > 1)
-		switch (cmd) {
-		case DIOCGETRULES:
-		case DIOCGETRULE:
-		case DIOCGETSTATE:
-		case DIOCSETSTATUSIF:
-		case DIOCGETSTATUS:
-		case DIOCCLRSTATUS:
-		case DIOCNATLOOK:
-		case DIOCSETDEBUG:
-		case DIOCGETSTATES:
-		case DIOCGETTIMEOUT:
-		case DIOCGETLIMIT:
-		case DIOCGETSTATELIM:
-		case DIOCGETNSTATELIM:
-		case DIOCGETSOURCELIM:
-		case DIOCGETNSOURCELIM:
-		case DIOCGETSOURCE:
-		case DIOCGETNSOURCE:
-		case DIOCGETRULESETS:
-		case DIOCGETRULESET:
-		case DIOCGETQUEUES:
-		case DIOCGETQUEUE:
-		case DIOCGETQSTATS:
-		case DIOCRGETTABLES:
-		case DIOCRGETTSTATS:
-		case DIOCRCLRTSTATS:
-		case DIOCRCLRADDRS:
-		case DIOCRADDADDRS:
-		case DIOCRDELADDRS:
-		case DIOCRSETADDRS:
-		case DIOCRGETADDRS:
-		case DIOCRGETASTATS:
-		case DIOCRCLRASTATS:
-		case DIOCRTSTADDRS:
-		case DIOCOSFPGET:
-		case DIOCGETSRCNODES:
-		case DIOCCLRSRCNODES:
-		case DIOCIGETIFACES:
-		case DIOCSETIFFLAG:
-		case DIOCCLRIFFLAG:
-		case DIOCGETSYNFLWATS:
-			break;
-		case DIOCRCLRTABLES:
-		case DIOCRADDTABLES:
-		case DIOCRDELTABLES:
-		case DIOCRSETTFLAGS:
-			if (((struct pfioc_table *)addr)->pfrio_flags &
-			    PFR_FLAG_DUMMY)
-				break; /* dummy operation ok */
-			return (EPERM);
-		default:
-			return (EPERM);
-		}
 
 	if (!(flags & FWRITE))
 		switch (cmd) {
@@ -2202,6 +2123,16 @@ pfioctl(dev_t dev, u_long cmd, caddr_t addr, int flags, struct proc *p)
 		struct pfioc_queue	*q = (struct pfioc_queue *)addr;
 		struct pf_queuespec	*qs;
 
+		if (strnlen(q->queue.qname, sizeof(q->queue.qname)) >=
+		    sizeof(q->queue.qname) ||
+		    strnlen(q->queue.parent, sizeof(q->queue.parent)) >=
+		    sizeof(q->queue.parent) ||
+		    strnlen(q->queue.ifname, sizeof(q->queue.ifname)) >=
+		    sizeof(q->queue.ifname)) {
+			error = ENAMETOOLONG;
+			goto fail;
+		}
+
 		qs = pool_get(&pf_queue_pl, PR_WAITOK|PR_LIMITFAIL|PR_ZERO);
 		if (qs == NULL) {
 			error = ENOMEM;
@@ -2293,6 +2224,14 @@ pfioctl(dev_t dev, u_long cmd, caddr_t addr, int flags, struct proc *p)
 		struct pf_ruleset	*ruleset;
 		struct pf_rule		*rule, *tail;
 
+		if (strnlen(pr->anchor, sizeof(pr->anchor)) >=
+		    sizeof(pr->anchor) ||
+		    strnlen(pr->anchor_call, sizeof(pr->anchor_call)) >=
+		    sizeof(pr->anchor_call)) {
+			error = ENAMETOOLONG;
+			goto fail;
+		}			
+
 		rule = pool_get(&pf_rule_pl, PR_WAITOK|PR_LIMITFAIL|PR_ZERO);
 		if (rule == NULL) {
 			error = ENOMEM;
@@ -2333,7 +2272,6 @@ pfioctl(dev_t dev, u_long cmd, caddr_t addr, int flags, struct proc *p)
 
 		NET_LOCK();
 		PF_LOCK();
-		pr->anchor[sizeof(pr->anchor) - 1] = '\0';
 		ruleset = pf_find_ruleset(pr->anchor);
 		if (ruleset == NULL) {
 			error = EINVAL;
@@ -2407,14 +2345,19 @@ pfioctl(dev_t dev, u_long cmd, caddr_t addr, int flags, struct proc *p)
 		struct pf_trans		*t;
 		u_int32_t		 ruleset_version;
 
-		NET_LOCK();
+		if (strnlen(pr->anchor, sizeof(pr->anchor)) >=
+		    sizeof(pr->anchor)) {
+			/* anchor_call[PATH_MAX] is not used here */
+			error = ENAMETOOLONG;
+			goto fail;
+		}
+		NET_LOCK_SHARED();
 		PF_LOCK();
-		pr->anchor[sizeof(pr->anchor) - 1] = '\0';
 		ruleset = pf_find_ruleset(pr->anchor);
 		if (ruleset == NULL) {
 			error = EINVAL;
 			PF_UNLOCK();
-			NET_UNLOCK();
+			NET_UNLOCK_SHARED();
 			goto fail;
 		}
 		rule = TAILQ_LAST(ruleset->rules.active.ptr, pf_rulequeue);
@@ -2426,7 +2369,7 @@ pfioctl(dev_t dev, u_long cmd, caddr_t addr, int flags, struct proc *p)
 		pf_anchor_take(ruleset->anchor);
 		rule = TAILQ_FIRST(ruleset->rules.active.ptr);
 		PF_UNLOCK();
-		NET_UNLOCK();
+		NET_UNLOCK_SHARED();
 
 		t = pf_open_trans(minor(dev));
 		if (t == NULL) {
@@ -2444,7 +2387,7 @@ pfioctl(dev_t dev, u_long cmd, caddr_t addr, int flags, struct proc *p)
 		struct pf_ruleset	*ruleset;
 		struct pf_rule		*rule;
 		struct pf_trans		*t;
-		int			 i;
+		int			 i, clear;
 
 		t = pf_find_trans(minor(dev), pr->ticket);
 		if (t == NULL) {
@@ -2457,22 +2400,23 @@ pfioctl(dev_t dev, u_long cmd, caddr_t addr, int flags, struct proc *p)
 			goto fail;
 		}
 
-		NET_LOCK();
+		/* only clearing the counters modifies the rule */
+		clear = (pr->action == PF_GET_CLR_CNTR);
+		if (clear)
+			NET_LOCK();
+		else
+			NET_LOCK_SHARED();
 		PF_LOCK();
 		KASSERT(t->pftgr_anchor != NULL);
 		ruleset = &t->pftgr_anchor->ruleset;
 		if (t->pftgr_version != ruleset->rules.active.version) {
 			error = EBUSY;
-			PF_UNLOCK();
-			NET_UNLOCK();
-			goto fail;
+			goto getrule_unlock;
 		}
 		rule = t->pftgr_rule;
 		if (rule == NULL) {
 			error = ENOENT;
-			PF_UNLOCK();
-			NET_UNLOCK();
-			goto fail;
+			goto getrule_unlock;
 		}
 		memcpy(&pr->rule, rule, sizeof(struct pf_rule));
 		memset(&pr->rule.entries, 0, sizeof(pr->rule.entries));
@@ -2486,9 +2430,7 @@ pfioctl(dev_t dev, u_long cmd, caddr_t addr, int flags, struct proc *p)
 		pr->rule.pktrate.limit /= PF_THRESHOLD_MULT;
 		if (pf_anchor_copyout(ruleset, rule, pr)) {
 			error = EBUSY;
-			PF_UNLOCK();
-			NET_UNLOCK();
-			goto fail;
+			goto getrule_unlock;
 		}
 		pf_addr_copyout(&pr->rule.src.addr);
 		pf_addr_copyout(&pr->rule.dst.addr);
@@ -2502,7 +2444,7 @@ pfioctl(dev_t dev, u_long cmd, caddr_t addr, int flags, struct proc *p)
 				pr->rule.skip[i].nr =
 				    rule->skip[i].ptr->nr;
 
-		if (pr->action == PF_GET_CLR_CNTR) {
+		if (clear) {
 			rule->evaluations = 0;
 			rule->packets[0] = rule->packets[1] = 0;
 			rule->bytes[0] = rule->bytes[1] = 0;
@@ -2510,8 +2452,12 @@ pfioctl(dev_t dev, u_long cmd, caddr_t addr, int flags, struct proc *p)
 		}
 		pr->nr = rule->nr;
 		t->pftgr_rule = TAILQ_NEXT(rule, entries);
+getrule_unlock:
 		PF_UNLOCK();
-		NET_UNLOCK();
+		if (clear)
+			NET_UNLOCK();
+		else
+			NET_UNLOCK_SHARED();
 		break;
 	}
 
@@ -2520,6 +2466,14 @@ pfioctl(dev_t dev, u_long cmd, caddr_t addr, int flags, struct proc *p)
 		struct pf_ruleset	*ruleset;
 		struct pf_rule		*oldrule = NULL, *newrule = NULL;
 		u_int32_t		 nr = 0;
+
+		if (strnlen(pcr->anchor, sizeof(pcr->anchor)) >=
+		    sizeof(pcr->anchor) ||
+		    strnlen(pcr->anchor_call, sizeof(pcr->anchor_call)) >=
+		    sizeof(pcr->anchor_call)) {
+			error = ENAMETOOLONG;
+			goto fail;
+		}
 
 		if (pcr->action < PF_CHANGE_ADD_HEAD ||
 		    pcr->action > PF_CHANGE_GET_TICKET) {
@@ -2707,6 +2661,13 @@ pfioctl(dev_t dev, u_long cmd, caddr_t addr, int flags, struct proc *p)
 		const int		 dirs[] = { PF_IN, PF_OUT };
 		int			 sidx, didx;
 
+		if (strnlen(psk->psk_ifname, sizeof(psk->psk_ifname)) >=
+		    sizeof(psk->psk_ifname) ||
+		    strnlen(psk->psk_label, sizeof(psk->psk_label)) >=
+		    sizeof(psk->psk_label)) {
+			error = ENAMETOOLONG;
+			break;
+		}
 		if (psk->psk_pfcmp.id) {
 			if (psk->psk_pfcmp.creatorid == 0)
 				psk->psk_pfcmp.creatorid = pf_status.hostid;
@@ -2883,11 +2844,17 @@ pfioctl(dev_t dev, u_long cmd, caddr_t addr, int flags, struct proc *p)
 		break;
 
 	case DIOCGETSTATUS:
-		pf_status_read((struct pf_status *)addr);
+		error = pf_status_read((struct pf_status *)addr);
 		break;
 
 	case DIOCSETSTATUSIF: {
 		struct pfioc_iface	*pi = (struct pfioc_iface *)addr;
+
+		if (strnlen(pi->pfiio_name, sizeof(pi->pfiio_name)) >=
+		    sizeof(pi->pfiio_name)) {
+			error = ENAMETOOLONG;
+			goto fail;
+		}
 
 		NET_LOCK();
 		PF_LOCK();
@@ -2906,6 +2873,12 @@ pfioctl(dev_t dev, u_long cmd, caddr_t addr, int flags, struct proc *p)
 
 	case DIOCCLRSTATUS: {
 		struct pfioc_iface	*pi = (struct pfioc_iface *)addr;
+
+		if (strnlen(pi->pfiio_name, sizeof(pi->pfiio_name)) >=
+		    sizeof(pi->pfiio_name)) {
+			error = ENAMETOOLONG;
+			goto fail;
+		}
 
 		NET_LOCK();
 		PF_LOCK();
@@ -2959,8 +2932,7 @@ pfioctl(dev_t dev, u_long cmd, caddr_t addr, int flags, struct proc *p)
 		    PF_AZERO(&pnl->daddr, pnl->af) ||
 		    ((pnl->proto == IPPROTO_TCP ||
 		    pnl->proto == IPPROTO_UDP) &&
-		    (!pnl->dport || !pnl->sport)) ||
-		    pnl->rdomain > RT_TABLEID_MAX)
+		    (!pnl->dport || !pnl->sport)))
 			error = EINVAL;
 		else {
 			key.af = pnl->af;
@@ -3091,8 +3063,12 @@ pfioctl(dev_t dev, u_long cmd, caddr_t addr, int flags, struct proc *p)
 		struct pf_ruleset	*ruleset;
 		struct pf_anchor	*anchor;
 
+		if (strnlen(pr->path, sizeof(pr->path)) >= sizeof(pr->path)) {
+			error = ENAMETOOLONG;
+			goto fail;
+		}
+
 		PF_LOCK();
-		pr->path[sizeof(pr->path) - 1] = '\0';
 		if ((ruleset = pf_find_ruleset(pr->path)) == NULL) {
 			error = EINVAL;
 			PF_UNLOCK();
@@ -3119,14 +3095,18 @@ pfioctl(dev_t dev, u_long cmd, caddr_t addr, int flags, struct proc *p)
 		struct pf_anchor	*anchor;
 		u_int32_t		 nr = 0;
 
+		if (strnlen(pr->path, sizeof(pr->path)) >= sizeof(pr->path) ||
+		    strnlen(pr->name, sizeof(pr->name)) >= sizeof(pr->name)) {
+			error = ENAMETOOLONG;
+			goto fail;
+		}
+
 		PF_LOCK();
-		pr->path[sizeof(pr->path) - 1] = '\0';
 		if ((ruleset = pf_find_ruleset(pr->path)) == NULL) {
 			error = EINVAL;
 			PF_UNLOCK();
 			goto fail;
 		}
-		pr->name[0] = '\0';
 		if (ruleset == &pf_main_ruleset) {
 			/* XXX kludge for pf_main_ruleset */
 			RB_FOREACH(anchor, pf_anchor_global, &pf_anchors)
@@ -3861,6 +3841,11 @@ pfioctl(dev_t dev, u_long cmd, caddr_t addr, int flags, struct proc *p)
 		struct pfi_kif		*kif_buf;
 		int			 apfiio_size = io->pfiio_size;
 
+		if (strnlen(io->pfiio_name, sizeof(io->pfiio_name)) >=
+		    sizeof(io->pfiio_name)) {
+			error = ENAMETOOLONG;
+			goto fail;
+		}
 		if (io->pfiio_esize != sizeof(struct pfi_kif)) {
 			error = ENODEV;
 			goto fail;
@@ -3887,8 +3872,9 @@ pfioctl(dev_t dev, u_long cmd, caddr_t addr, int flags, struct proc *p)
 	case DIOCSETIFFLAG: {
 		struct pfioc_iface *io = (struct pfioc_iface *)addr;
 
-		if (io == NULL) {
-			error = EINVAL;
+		if (strnlen(io->pfiio_name, sizeof(io->pfiio_name)) >=
+		    sizeof(io->pfiio_name)) {
+			error = ENAMETOOLONG;
 			goto fail;
 		}
 
@@ -3901,8 +3887,9 @@ pfioctl(dev_t dev, u_long cmd, caddr_t addr, int flags, struct proc *p)
 	case DIOCCLRIFFLAG: {
 		struct pfioc_iface *io = (struct pfioc_iface *)addr;
 
-		if (io == NULL) {
-			error = EINVAL;
+		if (strnlen(io->pfiio_name, sizeof(io->pfiio_name)) >=
+		    sizeof(io->pfiio_name)) {
+			error = ENAMETOOLONG;
 			goto fail;
 		}
 
@@ -3938,11 +3925,11 @@ pfioctl(dev_t dev, u_long cmd, caddr_t addr, int flags, struct proc *p)
 	case DIOCGETSYNFLWATS: {
 		struct pfioc_synflwats *io = (struct pfioc_synflwats *)addr;
 
-		NET_LOCK();
+		NET_LOCK_SHARED();
 		PF_LOCK();
 		error = pf_syncookies_getwats(io);
 		PF_UNLOCK();
-		NET_UNLOCK();
+		NET_UNLOCK_SHARED();
 		break;
 	}
 
@@ -4040,6 +4027,31 @@ pf_rule_copyin(struct pf_rule *from, struct pf_rule *to)
 
 	/* XXX union skip[] */
 
+	if (strnlen(from->label, sizeof(from->label)) >=
+	    sizeof(from->label))
+		return ENAMETOOLONG;
+	if (strnlen(from->ifname, sizeof(from->ifname)) >=
+	    sizeof(from->ifname))
+		return ENAMETOOLONG;
+	if (strnlen(from->rcv_ifname, sizeof(from->rcv_ifname)) >=
+	    sizeof(from->rcv_ifname))
+		return ENAMETOOLONG;
+	if (strnlen(from->qname, sizeof(from->qname)) >=
+	    sizeof(from->qname))
+		return ENAMETOOLONG;
+	if (strnlen(from->pqname, sizeof(from->pqname)) >=
+	    sizeof(from->pqname))
+		return ENAMETOOLONG;
+	if (strnlen(from->tagname, sizeof(from->tagname)) >=
+	    sizeof(from->tagname))
+		return ENAMETOOLONG;
+	if (strnlen(from->match_tagname, sizeof(from->match_tagname)) >=
+	    sizeof(from->match_tagname))
+		return ENAMETOOLONG;
+	if (strnlen(from->overload_tblname, sizeof(from->overload_tblname)) >=
+	    sizeof(from->overload_tblname))
+		return ENAMETOOLONG;
+
 	strlcpy(to->label, from->label, sizeof(to->label));
 	strlcpy(to->ifname, from->ifname, sizeof(to->ifname));
 	strlcpy(to->rcv_ifname, from->rcv_ifname, sizeof(to->rcv_ifname));
@@ -4076,8 +4088,7 @@ pf_rule_copyin(struct pf_rule *from, struct pf_rule *to)
 	if (to->rtableid >= 0 && !rtable_exists(to->rtableid))
 		return (EBUSY);
 	to->onrdomain = from->onrdomain;
-	if (to->onrdomain != -1 && (to->onrdomain < 0 ||
-	    to->onrdomain > RT_TABLEID_MAX))
+	if (to->onrdomain != -1 && to->onrdomain < 0)
 		return (EINVAL);
 
 	for (i = 0; i < PFTM_MAX; i++)
@@ -4194,9 +4205,11 @@ int
 pf_sysctl(void *oldp, size_t *oldlenp, void *newp, size_t newlen)
 {
 	struct pf_status	pfs;
+	int error;
 
-	pf_status_read(&pfs);
-
+	error = pf_status_read(&pfs);
+	if (error)
+		return (ENOENT);
 	return sysctl_rdstruct(oldp, oldlenp, newp, &pfs, sizeof(pfs));
 }
 

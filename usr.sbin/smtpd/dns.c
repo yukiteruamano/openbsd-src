@@ -1,4 +1,4 @@
-/*	$OpenBSD: dns.c,v 1.92 2023/11/16 10:23:21 op Exp $	*/
+/*	$OpenBSD: dns.c,v 1.94 2026/11/08 14:04:49 op Exp $	*/
 
 /*
  * Copyright (c) 2008 Gilles Chehade <gilles@poolp.org>
@@ -40,7 +40,7 @@ struct dns_session {
 	struct mproc		*p;
 	uint64_t		 reqid;
 	int			 type;
-	char			 name[HOST_NAME_MAX+1];
+	char			 name[_POSIX_HOST_NAME_MAX+1];
 	size_t			 mxfound;
 	int			 error;
 	int			 refcount;
@@ -256,7 +256,8 @@ dns_dispatch_mx(struct asr_result *ar, void *arg)
 
 	found = 0;
 	for (; h.ancount; h.ancount--) {
-		unpack_rr(&pack, &rr);
+		if (unpack_rr(&pack, &rr) == -1)
+			break;
 		if (rr.rr_type != T_MX)
 			continue;
 
@@ -314,7 +315,8 @@ dns_dispatch_mx_preference(struct asr_result *ar, void *arg)
 		unpack_header(&pack, &h);
 		unpack_query(&pack, &q);
 		for (; h.ancount; h.ancount--) {
-			unpack_rr(&pack, &rr);
+			if (unpack_rr(&pack, &rr) == -1)
+				break;
 			if (rr.rr_type != T_MX)
 				continue;
 			print_dname(rr.rr.mx.exchange, buf, sizeof(buf));
@@ -342,7 +344,7 @@ dns_lookup_host(struct dns_session *s, const char *host, int preference)
 {
 	struct dns_lookup	*lookup;
 	struct addrinfo		 hints;
-	char			 hostcopy[HOST_NAME_MAX+1];
+	char			 hostcopy[_POSIX_HOST_NAME_MAX+1];
 	char			*p;
 	void			*as;
 

@@ -1,4 +1,4 @@
-/* $OpenBSD: tmux.c,v 1.218 2026/06/15 21:41:39 nicm Exp $ */
+/* $OpenBSD: tmux.c,v 1.225 2026/09/25 13:44:49 nicm Exp $ */
 
 /*
  * Copyright (c) 2007 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -165,8 +165,8 @@ expand_paths(const char *s, char ***paths, u_int *n, int no_realpath)
 			path = expanded;
 		else {
 			if (realpath(expanded, resolved) == NULL) {
-				log_debug("%s: realpath(\"%s\") failed: %s", __func__,
-			  expanded, strerror(errno));
+				log_debug("%s: realpath(\"%s\") failed: %s",
+				    __func__, expanded, strerror(errno));
 				free(expanded);
 				continue;
 			}
@@ -188,10 +188,33 @@ expand_paths(const char *s, char ***paths, u_int *n, int no_realpath)
 	free(copy);
 }
 
+static int
+check_socket_path(const char *path, char **cause)
+{
+	char	*copy, *next, *tmp;
+
+	if (*path != '/') {
+		xasprintf(cause, "socket directory %s is not an absolute path",
+		    path);
+		return (0);
+	}
+	copy = tmp = xstrdup(path);
+	while ((next = strsep(&tmp, "/")) != NULL) {
+		if (strcmp(next, "..") == 0) {
+			xasprintf(cause, "socket directory %s contains ..",
+			    path);
+			free(copy);
+			return (0);
+		}
+	}
+	free(copy);
+	return (1);
+}
+
 static char *
 make_label(const char *label, char **cause)
 {
-	char		**paths, *path, *base;
+	char		**paths, *path = NULL, *base, resolved[PATH_MAX];
 	u_int		  i, n;
 	struct stat	  sb;
 	uid_t		  uid;
@@ -201,15 +224,34 @@ make_label(const char *label, char **cause)
 		label = "default";
 	uid = getuid();
 
-	expand_paths(TMUX_SOCK, &paths, &n, 0);
-	if (n == 0) {
-		xasprintf(cause, "no suitable socket path");
-		return (NULL);
+	/*
+	 * An unset variable has already been dropped and an empty one is
+	 * skipped, but anything else must be an existing absolute path with no
+	 * ".." or it is an error.
+	 */
+	expand_paths(TMUX_SOCK, &paths, &n, 1);
+	for (i = 0; i < n; i++) {
+		if (*paths[i] == '\0')
+			continue;
+		if (!check_socket_path(paths[i], cause))
+			break;
+		if (realpath(paths[i], resolved) == NULL) {
+			xasprintf(cause,
+			    "couldn't resolve socket directory %s (%s)",
+			    paths[i], strerror(errno));
+			break;
+		}
+		path = xstrdup(resolved);
+		break;
 	}
-	path = paths[0]; /* can only have one socket! */
-	for (i = 1; i < n; i++)
+	for (i = 0; i < n; i++)
 		free(paths[i]);
 	free(paths);
+	if (path == NULL) {
+		if (*cause == NULL)
+			xasprintf(cause, "no suitable socket path");
+		return (NULL);
+	}
 
 	xasprintf(&base, "%s/tmux-%ld", path, (long)uid);
 	free(path);
@@ -287,15 +329,15 @@ get_timer(void)
 }
 
 char *
-clean_name(const char *name, const char* forbid)
+clean_name(const char *name, int untrusted)
 {
 	char	*copy, *cp, *new_name;
 
-	if (*name == '\0' || !utf8_isvalid(name))
+	if (!utf8_isvalid(name))
 		return (NULL);
 	copy = xstrdup(name);
 	for (cp = copy; *cp != '\0'; cp++) {
-		if (strchr(forbid, *cp) != NULL)
+		if (untrusted && cp[0] == '#' && cp[1] == '(')
 			*cp = '_';
 	}
 	utf8_stravis(&new_name, copy, VIS_OCTAL|VIS_CSTYLE|VIS_TAB|VIS_NL);
@@ -303,22 +345,11 @@ clean_name(const char *name, const char* forbid)
 	return (new_name);
 }
 
-/*
- * Check a name given by a command: reject it if it is empty, not valid UTF-8,
- * or contains a forbidden character. Other characters that clean_name would
- * change (for example with utf8_stravis) are allowed and fixed silently.
- */
 int
-check_name(const char *name, const char *forbid)
+check_name(const char *name)
 {
-	const char	*cp;
-
-	if (*name == '\0' || !utf8_isvalid(name))
+	if (!utf8_isvalid(name))
 		return (0);
-	for (cp = name; *cp != '\0'; cp++) {
-		if (strchr(forbid, *cp) != NULL)
-			return (0);
-	}
 	return (1);
 }
 
@@ -371,7 +402,7 @@ find_home(void)
 	if (home == NULL || *home == '\0') {
 		pw = getpwuid(getuid());
 		if (pw != NULL)
-			home = pw->pw_dir;
+			home = xstrdup(pw->pw_dir);
 		else
 			home = NULL;
 	}
@@ -429,7 +460,7 @@ main(int argc, char **argv)
 	while ((opt = getopt(argc, argv, "2c:CDdf:hlL:NqS:T:uUvV")) != -1) {
 		switch (opt) {
 		case '2':
-			tty_add_features(&feat, "256", ":,");
+			tty_parse_features("256", ":,", &feat, NULL);
 			break;
 		case 'c':
 			shell_command = optarg;
@@ -477,7 +508,7 @@ main(int argc, char **argv)
 			path = xstrdup(optarg);
 			break;
 		case 'T':
-			tty_add_features(&feat, optarg, ":,");
+			tty_parse_features(optarg, ":,", &feat, NULL);
 			break;
 		case 'u':
 			flags |= CLIENT_UTF8;

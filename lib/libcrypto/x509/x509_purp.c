@@ -1,4 +1,4 @@
-/* $OpenBSD: x509_purp.c,v 1.45 2026/05/08 04:28:28 tb Exp $ */
+/* $OpenBSD: x509_purp.c,v 1.49 2026/11/07 08:55:48 beck Exp $ */
 /* Written by Dr Stephen N Henson (steve@openssl.org) for the OpenSSL
  * project 2001.
  */
@@ -283,7 +283,6 @@ X509_supported_extension(X509_EXTENSION *ext)
 	case NID_inhibit_any_policy:
 	case NID_key_usage:
 	case NID_name_constraints:
-	case NID_netscape_cert_type:
 	case NID_policy_constraints:
 	case NID_policy_mappings:
 #ifndef OPENSSL_NO_RFC3779
@@ -301,9 +300,6 @@ LCRYPTO_ALIAS(X509_supported_extension);
 static void
 setup_dp(X509 *x, DIST_POINT *dp)
 {
-	X509_NAME *iname = NULL;
-	int i;
-
 	if (dp->reasons) {
 		if (dp->reasons->length > 0)
 			dp->dp_reasons = dp->reasons->data[0];
@@ -312,19 +308,6 @@ setup_dp(X509 *x, DIST_POINT *dp)
 		dp->dp_reasons &= CRLDP_ALL_REASONS;
 	} else
 		dp->dp_reasons = CRLDP_ALL_REASONS;
-	if (!dp->distpoint || (dp->distpoint->type != 1))
-		return;
-	for (i = 0; i < sk_GENERAL_NAME_num(dp->CRLissuer); i++) {
-		GENERAL_NAME *gen = sk_GENERAL_NAME_value(dp->CRLissuer, i);
-		if (gen->type == GEN_DIRNAME) {
-			iname = gen->d.directoryName;
-			break;
-		}
-	}
-	if (!iname)
-		iname = X509_get_issuer_name(x);
-
-	DIST_POINT_set_dpname(dp->distpoint, iname);
 }
 
 static void
@@ -388,7 +371,6 @@ x509v3_cache_extensions_internal(X509 *x)
 {
 	BASIC_CONSTRAINTS *bs;
 	ASN1_BIT_STRING *usage;
-	ASN1_BIT_STRING *ns;
 	EXTENDED_KEY_USAGE *extusage;
 	X509_EXTENSION *ex;
 	long version;
@@ -408,7 +390,7 @@ x509v3_cache_extensions_internal(X509 *x)
 		x->ex_flags |= EXFLAG_INVALID;
 
 	version = X509_get_version(x);
-	if (version < 0 || version > 2)
+	if (version != 2)
 		x->ex_flags |= EXFLAG_INVALID;
 	if (version == 0) {
 		x->ex_flags |= EXFLAG_V1;
@@ -497,17 +479,6 @@ x509v3_cache_extensions_internal(X509 *x)
 			}
 		}
 		sk_ASN1_OBJECT_pop_free(extusage, ASN1_OBJECT_free);
-	} else if (i != -1) {
-		x->ex_flags |= EXFLAG_INVALID;
-	}
-
-	if ((ns = X509_get_ext_d2i(x, NID_netscape_cert_type, &i, NULL))) {
-		if (ns->length > 0)
-			x->ex_nscert = ns->data[0];
-		else
-			x->ex_nscert = 0;
-		x->ex_flags |= EXFLAG_NSCERT;
-		ASN1_BIT_STRING_free(ns);
 	} else if (i != -1) {
 		x->ex_flags |= EXFLAG_INVALID;
 	}
@@ -624,7 +595,8 @@ check_ca(const X509 *x)
 int
 X509_check_ca(X509 *x)
 {
-	x509v3_cache_extensions(x);
+	if (!x509v3_cache_extensions(x))
+		return 0;
 
 	return check_ca(x);
 }

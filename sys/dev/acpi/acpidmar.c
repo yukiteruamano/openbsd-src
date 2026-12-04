@@ -1,4 +1,4 @@
-/* $OpenBSD: acpidmar.c,v 1.15 2026/03/27 03:56:15 hshoexer Exp $ */
+/* $OpenBSD: acpidmar.c,v 1.21 2026/11/25 02:45:30 chris Exp $ */
 /*
  * Copyright (c) 2015 Jordan Hargrave <jordan_hargrave@hotmail.com>
  *
@@ -21,6 +21,7 @@
 #include <sys/device.h>
 #include <sys/malloc.h>
 #include <sys/queue.h>
+#include <sys/extent.h>
 #include <sys/types.h>
 #include <sys/mbuf.h>
 #include <sys/proc.h>
@@ -146,6 +147,18 @@ struct domain {
 	TAILQ_ENTRY(domain)	link;
 };
 
+struct ppbwin_entry {
+	TAILQ_ENTRY(ppbwin_entry) link;
+	int			segment;
+	uint16_t		sid;			/* bridge BDF (sid) */
+	uint8_t			sec;			/* secondary bus */
+	uint8_t			sub;			/* subordinate bus */
+	bus_addr_t		mem_base;
+	bus_size_t		mem_size;
+	bus_addr_t		pmem_base;
+	bus_size_t		pmem_size;
+};
+
 #define DOM_DEBUG 0x1
 #define DOM_NOMAP 0x2
 
@@ -215,6 +228,8 @@ struct iommu_softc {
 	uint64_t		cap;
 	uint64_t		ecap;
 	uint32_t		gcmd;
+	uint32_t		saved_gcmd;
+	uint32_t		saved_fectl;
 
 	int			mgaw;
 	int			agaw;
@@ -284,6 +299,7 @@ struct acpidmar_softc {
 	TAILQ_HEAD(,atsr_softc)	sc_atsrs;
 
 	TAILQ_HEAD(,ivmd_entry) sc_ivmds;
+	TAILQ_HEAD(,ppbwin_entry) sc_ppbwins;
 };
 
 int		acpidmar_activate(struct device *, int);
@@ -405,7 +421,8 @@ static paddr_t	dmar_dmamem_mmap(bus_dma_tag_t, bus_dma_segment_t *, int, off_t,
     int, int);
 
 struct dmar_map_cookie {
-	int	dm_orig_flags;
+	struct extent_region 	*dm_er;
+	int			dm_orig_flags;
 };
 
 static inline int
@@ -706,7 +723,7 @@ domain_unload_map(struct domain *dom, bus_dmamap_t dmam)
 	struct iommu_softc	*iommu;
 	paddr_t			base, end, idx;
 	psize_t			alen;
-	int			i;
+	int			i, error;
 
 	iommu = dom->iommu;
 	if (iommu_bad(iommu)) {
@@ -752,13 +769,10 @@ domain_unload_map(struct domain *dom, bus_dmamap_t dmam)
 		}
 
 		mtx_enter(&dom->exlck);
-		if (extent_free(dom->iovamap, base, alen, EX_NOWAIT)) {
-			mtx_leave(&dom->exlck);
-			printf("%s: extent_free %.16llx %x failed\n",
-			    dom->exname, (uint64_t)base, (uint32_t)alen);
-			continue;
-		}
+		error = extent_free(dom->iovamap, base, alen, EX_NOWAIT);
 		mtx_leave(&dom->exlck);
+
+		KASSERT(error == 0);
 	}
 }
 
@@ -767,6 +781,7 @@ int
 domain_load_map(struct domain *dom, bus_dmamap_t map, int flags, int pteflag,
     const char *fn)
 {
+	struct dmar_map_cookie *mc = map->_dm_cookie;
 	bus_dma_segment_t	*seg;
 	bus_size_t		align, boundary;
 	struct iommu_softc	*iommu;
@@ -821,28 +836,21 @@ domain_load_map(struct domain *dom, bus_dmamap_t map, int flags, int pteflag,
 			}
 
 			mtx_enter(&dom->exlck);
-			if (extent_alloc_subregion(dom->iovamap, sgstart,
-			    sgend, alen, align, 0, boundary,
-			    EX_NOWAIT, &res)) {
-				mtx_leave(&dom->exlck);
-				error = ENOMEM;
-				goto fail;
-			}
-			if (res == (u_long)-1) {
-				mtx_leave(&dom->exlck);
-				error = EIO;
-				goto fail;
-			}
+			error = extent_alloc_subregion_with_descr(dom->iovamap,
+			    sgstart, sgend, alen, align, 0, boundary,
+			    EX_NOWAIT, &mc->dm_er[i], &res);
 			mtx_leave(&dom->exlck);
+			if (error)
+				goto fail;
+
+			if (debugme(dom)) {
+				printf("  LOADMAP: %.16llx %x => %.16llx\n",
+				    (uint64_t)seg->ds_addr,
+				    (uint32_t)seg->ds_len, (uint64_t)res);
+			}
 
 			/* Reassign DMA address */
 			seg->ds_addr = res | (seg->ds_addr & VTD_PAGE_MASK);
-		}
-
-		if (debugme(dom)) {
-			printf("  LOADMAP: %.16llx %x => %.16llx\n",
-			    (uint64_t)seg->ds_addr, (uint32_t)seg->ds_len,
-			    (uint64_t)res);
 		}
 
 		mapped_nsegs = i + 1;
@@ -888,26 +896,32 @@ static int
 dmar_dmamap_create(bus_dma_tag_t tag, bus_size_t size, int nsegments,
     bus_size_t maxsegsz, bus_size_t boundary, int flags, bus_dmamap_t *dmamp)
 {
-	struct dmar_map_cookie	*mc;
-	bus_dmamap_t			dmam;
-	int				rc;
+	struct dmar_map_cookie *mc;
+	bus_dmamap_t dmam;
+	int error;
 
-	rc = _bus_dmamap_create(tag, size, nsegments, maxsegsz, boundary,
-	    flags | BUS_DMA_64BIT, dmamp);
-	if (rc)
-		return (rc);
+	error = _bus_dmamap_create(tag, size, nsegments, maxsegsz, boundary,
+	    flags | BUS_DMA_64BIT, &dmam);
+	if (error)
+		return (error);
 
-	dmam = *dmamp;
 	mc = malloc(sizeof(*mc), M_DEVBUF,
 	    (flags & BUS_DMA_NOWAIT) ? M_NOWAIT : M_WAITOK);
 	if (mc == NULL) {
 		_bus_dmamap_destroy(tag, dmam);
-		*dmamp = NULL;
+		return (ENOMEM);
+	}
+	mc->dm_er = mallocarray(dmam->_dm_segcnt, sizeof(*mc->dm_er),
+	    M_DEVBUF, (flags & BUS_DMA_NOWAIT) ? M_NOWAIT : M_WAITOK);
+	if (mc->dm_er == NULL) {
+		free(mc, M_DEVBUF, sizeof(*mc));
+		_bus_dmamap_destroy(tag, dmam);
 		return (ENOMEM);
 	}
 	mc->dm_orig_flags = flags & ~(BUS_DMA_WAITOK | BUS_DMA_NOWAIT);
-	dmam->_dm_cookie = mc;
 
+	dmam->_dm_cookie = mc;
+	*dmamp = dmam;
 	dmar_dumpseg(tag, dmam->dm_nsegs, dmam->dm_segs, __FUNCTION__);
 	return (0);
 }
@@ -915,13 +929,11 @@ dmar_dmamap_create(bus_dma_tag_t tag, bus_size_t size, int nsegments,
 static void
 dmar_dmamap_destroy(bus_dma_tag_t tag, bus_dmamap_t dmam)
 {
-	struct dmar_map_cookie	*mc = dmam->_dm_cookie;
+	struct dmar_map_cookie *mc = dmam->_dm_cookie;
 
-	dmar_dumpseg(tag, dmam->dm_nsegs, dmam->dm_segs, __FUNCTION__);
-	if (mc != NULL) {
-		free(mc, M_DEVBUF, sizeof(*mc));
-		dmam->_dm_cookie = NULL;
-	}
+	dmar_dmamap_unload(tag, dmam);
+	free(mc->dm_er, M_DEVBUF, dmam->_dm_segcnt * sizeof(*mc->dm_er));
+	free(mc, M_DEVBUF, sizeof(*mc));
 	_bus_dmamap_destroy(tag, dmam);
 }
 
@@ -1159,7 +1171,7 @@ iommu_alloc_hwdte(struct acpidmar_softc *sc, size_t size, paddr_t *paddr)
 		printf("hwdte_create fails\n");
 		return NULL;
 	}
-	rc = _bus_dmamem_alloc(dmat, size, 4, 0, &seg, 1,
+	rc = _bus_dmamem_alloc(dmat, size, VTD_PAGE_SIZE, 0, &seg, 1,
 	    &nsegs, BUS_DMA_NOWAIT | BUS_DMA_ZERO);
 	if (rc != 0) {
 		printf("hwdte alloc fails\n");
@@ -1212,7 +1224,8 @@ void
 iommu_issue_qi(struct iommu_softc *iommu, struct qi_entry *qi)
 {
 	uint64_t h, t;
-	int tail, next;
+	int tail, next, last;
+	uint32_t sts;
 	int n;
 
 	if (iommu->qi == NULL)
@@ -1224,42 +1237,54 @@ iommu_issue_qi(struct iommu_softc *iommu, struct qi_entry *qi)
 
 	tail = iommu->qi_tail;
 	next = (tail + 1) % IOMMU_QI_ENTRIES;
+	last = (next + (qi != NULL)) % IOMMU_QI_ENTRIES;
 
-	/* Avoid filling the queue: wait if next == head */
+	/* Reserve space for the command, if any, and a WAIT descriptor */
 	h = iommu_read_8(iommu, DMAR_IQH_REG) & IOMMU_QI_MASK;
-	if (((uint64_t)next * sizeof(struct qi_entry)) == h) {
+	if (next * sizeof(struct qi_entry) == h ||
+	    last * sizeof(struct qi_entry) == h) {
 		for (n = 0; n < 1000; n++) {
 			delay(10);
 			h = iommu_read_8(iommu, DMAR_IQH_REG) & IOMMU_QI_MASK;
-			if (((uint64_t)next * sizeof(struct qi_entry)) != h)
+			if (next * sizeof(struct qi_entry) != h &&
+			    last * sizeof(struct qi_entry) != h)
 				break;
 		}
 	}
 
-	if (((uint64_t)next * sizeof(struct qi_entry)) == h) {
+	if (next * sizeof(struct qi_entry) == h ||
+	    last * sizeof(struct qi_entry) == h) {
 		printf("iommu%d: QI queue full\n", iommu->id);
 		mtx_leave(&iommu->reg_lock);
 		return;
 	}
 
-	iommu->qi[tail] = *qi;
+	/* Poll IWC with interrupt delivery masked */
+	iommu_write_4(iommu, DMAR_IECTL_REG, IECTL_IM);
+	iommu_write_4(iommu, DMAR_ICS_REG, ICS_IWC);
+	if (qi != NULL) {
+		iommu->qi[tail] = *qi;
+		iommu_flush_cache(iommu, &iommu->qi[tail], sizeof(*qi));
+		tail = next;
+	}
+	iommu->qi[tail].lo = QI_WAIT | QI_WAIT_IF | QI_WAIT_FN;
+	iommu->qi[tail].hi = 0;
 	iommu_flush_cache(iommu, &iommu->qi[tail], sizeof(*qi));
 
-	iommu->qi_tail = next;
-	t = (uint64_t)next * sizeof(struct qi_entry);
+	iommu->qi_tail = last;
+	t = (uint64_t)last * sizeof(struct qi_entry);
 	iommu_write_8(iommu, DMAR_IQT_REG, t);
 
-	/* Wait for the descriptor to be processed */
-	for (n = 0; n < 1000; n++) {
-		h = iommu_read_8(iommu, DMAR_IQH_REG) & IOMMU_QI_MASK;
-		if (h == t)
+	for (n = 0; n < 10000; n++) {
+		sts = iommu_read_4(iommu, DMAR_ICS_REG);
+		if (sts & ICS_IWC)
 			break;
 		delay(10);
 	}
-	if (h != t)
-		printf("iommu%d: QI timeout (h=%llx t=%llx)\n",
-		    iommu->id, (unsigned long long)h,
-		    (unsigned long long)t);
+	if (!(sts & ICS_IWC))
+		printf("iommu%d: QI completion timeout (FSTS=%x)\n",
+		    iommu->id, iommu_read_4(iommu, DMAR_FSTS_REG));
+	iommu_write_4(iommu, DMAR_ICS_REG, ICS_IWC);
 
 	mtx_leave(&iommu->reg_lock);
 }
@@ -1337,7 +1362,7 @@ iommu_flush_write_buffer(struct iommu_softc *iommu)
 	iommu_write_4(iommu, DMAR_GCMD_REG, iommu->gcmd | GCMD_WBF);
 	for (i = 0; i < 5; i++) {
 		sts = iommu_read_4(iommu, DMAR_GSTS_REG);
-		if (sts & GSTS_WBFS)
+		if ((sts & GSTS_WBFS) == 0)
 			break;
 		delay(10000);
 	}
@@ -1345,7 +1370,8 @@ iommu_flush_write_buffer(struct iommu_softc *iommu)
 	mtx_leave(&iommu->reg_lock);
 
 	if (i == 5) {
-		printf("write buffer flush fails\n");
+		printf("iommu%d: write buffer flush timeout (GSTS=%x)\n",
+		    iommu->id, sts);
 	}
 }
 
@@ -1611,8 +1637,7 @@ iommu_flush_tlb_segs(struct iommu_softc *iommu, int did,
 			if (n >= 1000) {
 				printf("iommu%d: QI queue full (range flush)\n",
 				    iommu->id);
-				/* Bypass QI to avoid recursion on a saturated ring */
-				iommu_flush_tlb_reg(iommu, IOTLB_DOMAIN, did);
+				/* Register invalidation requires QI off */
 				return;
 			}
 			delay(10);
@@ -1646,20 +1671,8 @@ iommu_flush_tlb_segs(struct iommu_softc *iommu, int did,
 		t = (uint64_t)tail * sizeof(struct qi_entry);
 		iommu_write_8(iommu, DMAR_IQT_REG, t);
 
-		/* Wait for all queued invalidations to be processed */
-		for (n = 0; n < 1000; n++) {
-			h = iommu_read_8(iommu, DMAR_IQH_REG) & IOMMU_QI_MASK;
-			if (h == t)
-				break;
-			delay(10);
-		}
-		if (h != t) {
-			printf("iommu%d: QI timeout (range h=%llx t=%llx)\n",
-			    iommu->id, (unsigned long long)h,
-			    (unsigned long long)t);
-		}
-
 		mtx_leave(&iommu->reg_lock);
+		iommu_issue_qi(iommu, NULL);
 		return;
 	}
 
@@ -1789,6 +1802,8 @@ iommu_enable_qi(struct iommu_softc *iommu, int enable)
 			mtx_leave(&iommu->reg_lock);
 		}
 	} else {
+		if (iommu->gcmd & GCMD_QIE)
+			iommu_issue_qi(iommu, NULL);
 		iommu->gcmd &= ~GCMD_QIE;
 
 		mtx_enter(&iommu->reg_lock);
@@ -1836,7 +1851,7 @@ iommu_enable_translation(struct iommu_softc *iommu, int enable)
 		mtx_leave(&iommu->reg_lock);
 		DPRINTF(2, "iommu%d: translation enable loops=%d\n", iommu->id, n);
 
-		if (n >= 5) {
+		if ((sts & GSTS_TES) == 0) {
 			printf("error.. unable to initialize iommu %d\n",
 			    iommu->id);
 			iommu->flags |= IOMMU_FLAGS_BAD;
@@ -1864,6 +1879,9 @@ iommu_enable_translation(struct iommu_softc *iommu, int enable)
 		} while (n++ < 5 && (sts & GSTS_TES));
 		mtx_leave(&iommu->reg_lock);
 		DPRINTF(2, "iommu%d: translation disable loops=%d\n", iommu->id, n);
+		if (sts & GSTS_TES)
+			printf("iommu%d: disable translation timeout "
+			    "(GSTS=%x)\n", iommu->id, sts);
 	}
 
 	return (0);
@@ -2096,7 +2114,7 @@ domain_create(struct iommu_softc *iommu, int did)
 	/* Setup DMA */
 	dom->dmat._cookie = dom;
 	dom->dmat._dmamap_create = dmar_dmamap_create;		/* nop */
-	dom->dmat._dmamap_destroy = dmar_dmamap_destroy;	/* nop */
+	dom->dmat._dmamap_destroy = dmar_dmamap_destroy;	/* um */
 	dom->dmat._dmamap_load = dmar_dmamap_load;		/* lm */
 	dom->dmat._dmamap_load_mbuf = dmar_dmamap_load_mbuf;	/* lm */
 	dom->dmat._dmamap_load_uio = dmar_dmamap_load_uio;	/* lm */
@@ -2244,6 +2262,133 @@ domain_lookup(struct acpidmar_softc *sc, int segment, int sid)
 	domain_add_device(dom, sid);
 
 	return dom;
+}
+
+static struct ppbwin_entry *
+acpidmar_ppbwin_topmost(struct acpidmar_softc *sc, int segment, int bus)
+{
+	struct ppbwin_entry *pw, *best = NULL;
+
+	TAILQ_FOREACH(pw, &sc->sc_ppbwins, link) {
+		if (pw->segment != segment)
+			continue;
+		if (bus < pw->sec || bus > pw->sub)
+			continue;
+		if (best == NULL || pw->sec < best->sec ||
+		    (pw->sec == best->sec && pw->sub > best->sub))
+			best = pw;
+	}
+
+	return best;
+}
+
+struct ppbwin_entry *
+acpidmar_ppbwin_lookup(struct acpidmar_softc *sc, int segment, uint16_t sid)
+{
+	struct ppbwin_entry *pw;
+
+	TAILQ_FOREACH(pw, &sc->sc_ppbwins, link) {
+		if (pw->segment == segment && pw->sid == sid)
+			return pw;
+	}
+	return NULL;
+}
+
+void
+acpidmar_ppbwin_record(struct acpidmar_softc *sc, pci_chipset_tag_t pc,
+    struct pci_attach_args *pa, int segment, uint16_t sid)
+{
+	struct ppbwin_entry *pw;
+	pcireg_t blr;
+	bus_addr_t base, limit;
+	bus_size_t size;
+	uint8_t sec, sub;
+
+	/*
+	 * Record PCI-PCI bridge forwarding windows keyed by ACPI segment.
+	 * IOMMU domains for devices in segment can then exclude those
+	 * windows from DVA allocation.
+	 */
+	blr = pci_conf_read(pc, pa->pa_tag, PPB_REG_BUSINFO);
+	sec = PPB_BUSINFO_SECONDARY(blr);
+	sub = PPB_BUSINFO_SUBORDINATE(blr);
+	if (sub < sec || sub == 0)
+		return;
+
+	pw = acpidmar_ppbwin_lookup(sc, segment, sid);
+	if (pw == NULL) {
+		pw = malloc(sizeof(*pw), M_DEVBUF, M_ZERO | M_WAITOK);
+		pw->segment = segment;
+		pw->sid = sid;
+		TAILQ_INSERT_TAIL(&sc->sc_ppbwins, pw, link);
+	}
+	pw->sec = sec;
+	pw->sub = sub;
+
+	/* Non-prefetchable memory window */
+	blr = pci_conf_read(pc, pa->pa_tag, PPB_REG_MEM);
+	base = (bus_addr_t)((blr & 0x0000fff0) << 16);
+	limit = (bus_addr_t)((blr & 0xfff00000) | 0x000fffff);
+	if (limit > base)
+		size = (bus_size_t)(limit - base + 1);
+	else
+		size = 0;
+	pw->mem_base = base;
+	pw->mem_size = size;
+
+	/* Prefetchable memory window */
+	blr = pci_conf_read(pc, pa->pa_tag, PPB_REG_PREFMEM);
+	base = (bus_addr_t)((blr & 0x0000fff0) << 16);
+	limit = (bus_addr_t)((blr & 0xfff00000) | 0x000fffff);
+#ifdef __LP64__
+	/*
+	 * Only include the high 32-bit registers when the bridge indicates
+	 * a 64-bit prefetchable window.
+	 */
+	if ((blr & 0x000f000f) == 0x00010001) {
+		pcireg_t hi;
+
+		hi = pci_conf_read(pc, pa->pa_tag, PPB_REG_PREFBASE_HI32);
+		base |= ((uint64_t)hi << 32);
+		hi = pci_conf_read(pc, pa->pa_tag, PPB_REG_PREFLIM_HI32);
+		limit |= ((uint64_t)hi << 32);
+	}
+#endif
+	if (limit > base)
+		size = (bus_size_t)(limit - base + 1);
+	else
+		size = 0;
+	pw->pmem_base = base;
+	pw->pmem_size = size;
+}
+
+void
+acpidmar_ppbwin_reserve(struct acpidmar_softc *sc, struct domain *dom,
+    int segment, int bus)
+{
+	struct ppbwin_entry *pw;
+	bus_addr_t start;
+	bus_size_t size;
+
+	pw = acpidmar_ppbwin_topmost(sc, segment, bus);
+	if (pw == NULL)
+		return;
+
+	/* Reserve non-prefetchable bridge window */
+	if (pw->mem_size != 0) {
+		start = pw->mem_base;
+		size = pw->mem_size;
+		extent_alloc_region(dom->iovamap, start, size,
+                    EX_WAITOK | EX_CONFLICTOK);
+	}
+
+	/* Reserve prefetchable bridge window */
+	if (pw->pmem_size != 0) {
+		start = pw->pmem_base;
+		size = pw->pmem_size;
+		extent_alloc_region(dom->iovamap, start, size,
+                    EX_WAITOK | EX_CONFLICTOK);
+	}
 }
 
 /* Map Guest Pages into IOMMU */
@@ -2397,14 +2542,18 @@ acpidmar_pci_attach(struct acpidmar_softc *sc, int segment, int sid, int mapctx)
 void
 acpidmar_pci_hook(pci_chipset_tag_t pc, struct pci_attach_args *pa)
 {
-	int		bus, dev, fun, sid, rc;
+	int		bus, dev, fun, sid;
+	int		segment;
 	struct domain	*dom;
-	pcireg_t	reg;
+	pcireg_t	reg, bhlc;
+	int		hdrtype;
 
 	if (!acpidmar_sc) {
 		/* No DMAR, ignore */
 		return;
 	}
+
+	acpidmar_sc->sc_pc = pc;
 
 	/* Add device to our list if valid */
 	pci_decompose_tag(pc, pa->pa_tag, &bus, &dev, &fun);
@@ -2414,10 +2563,22 @@ acpidmar_pci_hook(pci_chipset_tag_t pc, struct pci_attach_args *pa)
 
 	reg = pci_conf_read(pc, pa->pa_tag, PCI_CLASS_REG);
 
+	segment = acpipci_domain_to_seg(pa->pa_domain);
+	KASSERT(segment >= 0);
+
+	/* Record PCI-PCI bridge forwarding windows */
+	bhlc = pci_conf_read(pc, pa->pa_tag, PCI_BHLC_REG);
+	hdrtype = PCI_HDRTYPE_TYPE(bhlc);	/* header > class/subclass */
+	if (hdrtype == 0x01)
+		acpidmar_ppbwin_record(acpidmar_sc, pc, pa, segment, sid);
+
 	/* Add device to domain */
-	dom = acpidmar_pci_attach(acpidmar_sc, pa->pa_domain, sid, 0);
+	dom = acpidmar_pci_attach(acpidmar_sc, segment, sid, 0);
 	if (dom == NULL)
 		return;
+
+	/* Reserve upstream PCI-PCI bridge windows from this domain */
+	acpidmar_ppbwin_reserve(acpidmar_sc, dom, segment, bus);
 
 	if (PCI_CLASS(reg) == PCI_CLASS_DISPLAY &&
 	    PCI_SUBCLASS(reg) == PCI_SUBCLASS_DISPLAY_VGA) {
@@ -2427,16 +2588,12 @@ acpidmar_pci_hook(pci_chipset_tag_t pc, struct pci_attach_args *pa)
 	    PCI_SUBCLASS(reg) == PCI_SUBCLASS_BRIDGE_ISA) {
 		/* For ISA Bridges, map 0-16Mb as 1:1 */
 		printf("dmar: %.4x:%.2x:%.2x.%x mapping ISA\n",
-		    pa->pa_domain, bus, dev, fun);
+		    segment, bus, dev, fun);
 		domain_map_pthru(dom, 0x00, 16*1024*1024);
 
 		/* Keep the identity mapped IOVA range out of the allocator */
-		rc = extent_alloc_region(dom->iovamap, 0,
-		    16*1024*1024, EX_WAITOK | EX_CONFLICTOK);
-		if (rc) {
-			printf("%s: reserve ISA IOVA region failed (%d)\n",
-			    dom->exname, rc);
-		}
+		extent_alloc_region(dom->iovamap, 0, 16*1024*1024,
+		    EX_WAITOK | EX_CONFLICTOK);
 	}
 
 	/*
@@ -2598,7 +2755,7 @@ acpidmar_init(struct acpidmar_softc *sc, struct acpi_dmar *dmar)
 	struct domain		*dom;
 	struct dmar_devlist	*dl;
 	union acpidmar_entry	*de;
-	int			off, sid, rc;
+	int			off, sid;
 
 	domain_map_page = domain_map_page_intel;
 	printf(": hardware width: %d, intr_remap:%d x2apic_opt_out:%d\n",
@@ -2611,6 +2768,7 @@ acpidmar_init(struct acpidmar_softc *sc, struct acpi_dmar *dmar)
 	TAILQ_INIT(&sc->sc_drhds);
 	TAILQ_INIT(&sc->sc_rmrrs);
 	TAILQ_INIT(&sc->sc_atsrs);
+	TAILQ_INIT(&sc->sc_ppbwins);
 
 	off = sizeof(*dmar);
 	while (off < dmar->hdr.length) {
@@ -2660,13 +2818,8 @@ acpidmar_init(struct acpidmar_softc *sc, struct acpi_dmar *dmar)
 
 				/* Keep the identity mapped region out of the IOVA allocator */
 				len = rmrr->end - rmrr->start;
-				rc = extent_alloc_region(dom->iovamap,
-				    rmrr->start, len,
+				extent_alloc_region(dom->iovamap, rmrr->start, len,
 				    EX_WAITOK | EX_CONFLICTOK);
-				if (rc) {
-					printf("%s: rmrr extent reserve failed (%d)\n",
-					    dom_bdf(dom), rc);
-				}
 			}
 		}
 	}
@@ -2744,7 +2897,7 @@ ivhd_showpage(struct iommu_softc *iommu, int sid, paddr_t paddr)
 	if (show > 10)
 		return;
 	show++;
-	dom = acpidmar_pci_attach(acpidmar_sc, 0, sid, 0);
+	dom = acpidmar_pci_attach(acpidmar_sc, iommu->segment, sid, 0);
 	if (!dom)
 		return;
 	printf("DTE: %.8x %.8x %.8x %.8x %.8x %.8x %.8x %.8x\n",
@@ -3449,6 +3602,7 @@ acpiivrs_init(struct acpidmar_softc *sc, struct acpi_ivrs *ivrs)
 	TAILQ_INIT(&sc->sc_drhds);
 	TAILQ_INIT(&sc->sc_rmrrs);
 	TAILQ_INIT(&sc->sc_atsrs);
+	TAILQ_INIT(&sc->sc_ppbwins);
 
 	DPRINTF(0,"======== IVRS\n");
 	off = sizeof(*ivrs);
@@ -3492,8 +3646,9 @@ acpidmar_activate(struct device *self, int act)
 {
 	struct acpidmar_softc *sc = (struct acpidmar_softc *)self;
 	struct iommu_softc *iommu;
+	uint32_t sts;
 
-	printf("called acpidmar_activate %d %p\n", act, sc);
+	DPRINTF(1, "acpidmar_activate %d\n", act);
 
 	if (sc == NULL) {
 		return (0);
@@ -3507,18 +3662,57 @@ acpidmar_activate(struct device *self, int act)
 				acpiivhd_activate(iommu, act);
 				continue;
 			}
+			if (iommu_bad(iommu) ||
+			    !(iommu->flags & IOMMU_FLAGS_SUSPEND))
+				continue;
+			iommu_write_4(iommu, DMAR_FECTL_REG, FECTL_IM);
+			/* Firmware may have retained the engine state */
+			sts = iommu_read_4(iommu, DMAR_GSTS_REG);
+			iommu->gcmd = sts & (GCMD_TE | GCMD_QIE | GCMD_IRE);
+			if (sts & GSTS_QIES) {
+				if ((iommu_read_8(iommu, DMAR_IQA_REG) &
+				    ~0xfffULL) != iommu->qip) {
+					printf("iommu%d: resume: "
+					    "unexpected live QI queue\n",
+					    iommu->id);
+					continue;
+				}
+				iommu_enable_qi(iommu, 0);
+			}
+			iommu_enable_translation(iommu, 0);
+			sts = iommu_read_4(iommu, DMAR_GSTS_REG);
+			if (sts & (GSTS_TES | GSTS_QIES)) {
+				printf("iommu%d: resume: engines still enabled "
+				    "(GSTS=%x)\n", iommu->id, sts);
+				continue;
+			}
 			iommu_flush_write_buffer(iommu);
 			iommu_set_rtaddr(iommu, iommu->rtaddr);
+			if (iommu->saved_gcmd & GCMD_QIE) {
+				iommu->qi_head = iommu->qi_tail = 0;
+				iommu_write_8(iommu, DMAR_IQT_REG, 0);
+				iommu_write_8(iommu, DMAR_IQA_REG,
+				    (iommu->qip & ~0xfffULL) | IQA_QS_256);
+				iommu_enable_qi(iommu, 1);
+				sts = iommu_read_4(iommu, DMAR_GSTS_REG);
+				if (!(sts & GSTS_QIES)) {
+					printf("iommu%d: QI restart failed\n",
+					    iommu->id);
+					continue;
+				}
+			}
 			iommu_write_4(iommu, DMAR_FEDATA_REG, iommu->fedata);
 			iommu_write_4(iommu, DMAR_FEADDR_REG, iommu->feaddr);
 			iommu_write_4(iommu, DMAR_FEUADDR_REG,
 			    iommu->feaddr >> 32);
-			if ((iommu->flags & (IOMMU_FLAGS_BAD|IOMMU_FLAGS_SUSPEND)) ==
-			    IOMMU_FLAGS_SUSPEND) {
-				printf("enable wakeup translation\n");
-				iommu_enable_translation(iommu, 1);
-			}
-			iommu_showcfg(iommu, -1);
+			iommu_flush_ctx(iommu, CTX_GLOBAL, 0, 0, 0);
+			iommu_flush_tlb(iommu, IOTLB_GLOBAL, 0);
+			if ((iommu->saved_gcmd & GCMD_TE) &&
+			    iommu_enable_translation(iommu, 1) != 0)
+				continue;
+			iommu_write_4(iommu, DMAR_FECTL_REG,
+			    iommu->saved_fectl);
+			iommu->flags &= ~IOMMU_FLAGS_SUSPEND;
 		}
 		break;
 	case DVACT_SUSPEND:
@@ -3530,9 +3724,34 @@ acpidmar_activate(struct device *self, int act)
 				acpiivhd_activate(iommu, act);
 				continue;
 			}
+			/* Keep translation running until the POWERDOWN pass */
+		}
+		break;
+	case DVACT_POWERDOWN:
+		if (acpi_softc->sc_state != ACPI_STATE_S3)
+			break;
+		TAILQ_FOREACH(iommu, &sc->sc_drhds, link) {
+			if (iommu_bad(iommu))
+				continue;
+			if (iommu->dte) {
+				acpiivhd_activate(iommu, act);
+				continue;
+			}
+			sts = iommu_read_4(iommu, DMAR_GSTS_REG);
+			iommu->saved_gcmd = sts & (GCMD_TE | GCMD_QIE);
+			iommu->saved_fectl =
+			    iommu_read_4(iommu, DMAR_FECTL_REG) & FECTL_IM;
 			iommu->flags |= IOMMU_FLAGS_SUSPEND;
+			iommu_write_4(iommu, DMAR_FECTL_REG, FECTL_IM);
+			iommu_flush_ctx(iommu, CTX_GLOBAL, 0, 0, 0);
+			iommu_flush_tlb(iommu, IOTLB_GLOBAL, 0);
+			iommu_enable_qi(iommu, 0);
+			if (iommu_read_4(iommu, DMAR_GSTS_REG) & GSTS_QIES) {
+				printf("iommu%d: suspend: QI still enabled\n",
+				    iommu->id);
+				continue;
+			}
 			iommu_enable_translation(iommu, 0);
-			iommu_showcfg(iommu, -1);
 		}
 		break;
 	}

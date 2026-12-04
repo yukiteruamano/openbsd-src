@@ -1,4 +1,4 @@
-/*	$OpenBSD: filemode.c,v 1.83 2026/06/17 08:47:28 tb Exp $ */
+/*	$OpenBSD: filemode.c,v 1.98 2026/11/26 09:01:52 tb Exp $ */
 /*
  * Copyright (c) 2019 Claudio Jeker <claudio@openbsd.org>
  * Copyright (c) 2019 Kristaps Dzonsons <kristaps@bsd.lv>
@@ -16,9 +16,9 @@
  * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 
+#include <sys/types.h>
 #include <sys/queue.h>
 #include <sys/tree.h>
-#include <sys/types.h>
 
 #include <assert.h>
 #include <err.h>
@@ -32,7 +32,6 @@
 #include <imsg.h>
 
 #include <openssl/asn1.h>
-#include <openssl/cms.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
@@ -100,7 +99,7 @@ static void
 parse_load_crl(char *uri)
 {
 	struct crl *crl;
-	char *f;
+	char *f, *file;
 	size_t flen;
 
 	if (uri == NULL)
@@ -109,17 +108,22 @@ parse_load_crl(char *uri)
 		warnx("bad CRL distribution point URI %s", uri);
 		return;
 	}
-	uri += RSYNC_PROTO_LEN;
+	file = uri + RSYNC_PROTO_LEN;
 
-	f = load_file(uri, &flen);
+	f = load_file(file, &flen);
 	if (f == NULL) {
-		warn("parse file %s", uri);
+		warn("parse file %s", file);
 		return;
 	}
 
-	crl = crl_parse(uri, f, flen);
-	if (crl != NULL && !crl_insert(&crls, crl))
-		crl_free(crl);
+	crl = crl_parse(file, f, flen);
+	if (crl != NULL) {
+		assert(crl->mftcrldp == NULL);
+		if ((crl->mftcrldp = strdup(uri)) == NULL)
+			err(1, NULL);
+		if (!crl_insert(&crls, crl))
+			crl_free(crl);
+	}
 
 	free(f);
 }
@@ -163,7 +167,7 @@ parse_load_cert(char *uri)
 		goto done;
 	}
 	/* try to load the CRL of this cert */
-	parse_load_crl(cert->crl);
+	parse_load_crl(cert->crldp);
 
 	return cert;
 
@@ -219,14 +223,13 @@ parse_load_certchain(char *uri)
 		uri = filestack[i - 1];
 
 		crl = crl_get(&crls, a);
-		if (!valid_x509(uri, ctx, cert->x509, a, crl, &errstr) ||
-		    !valid_cert(uri, a, cert)) {
+		if (!valid_cert(uri, ctx, cert, a, crl, &errstr)) {
 			if (errstr != NULL)
 				warnx("%s: %s", uri, errstr);
 			goto fail;
 		}
 		cert->talid = a->cert->talid;
-		a = auth_insert(uri, &auths, cert, a);
+		a = auth_insert(uri, &auths, cert, a, crl);
 		uripath_add(uri, cert);
 		stack[i - 1] = NULL;
 	}
@@ -266,7 +269,7 @@ parse_load_ta(struct tal *tal)
 		goto out;
 
 	cert->talid = tal->id;
-	auth_insert(file, &auths, cert, NULL);
+	auth_insert(file, &auths, cert, NULL, NULL);
 	for (i = 0; i < tal->num_uris; i++) {
 		if (strncasecmp(tal->uri[i], RSYNC_PROTO, RSYNC_PROTO_LEN) != 0)
 			continue;
@@ -319,8 +322,9 @@ print_signature_path(const char *crl, const char *aia, const struct auth *a)
 		printf("                          %s\n", aia);
 
 	for (; a != NULL; a = a->issuer) {
-		if (a->cert->crl != NULL)
-			printf("                          %s\n", a->cert->crl);
+		if (a->cert->crldp != NULL)
+			printf("                          %s\n",
+			    a->cert->crldp);
 		if (a->issuer != NULL)
 			printf("                          %s\n",
 			    a->issuer->cert->mft);
@@ -335,50 +339,14 @@ print_signature_path(const char *crl, const char *aia, const struct auth *a)
 static enum rtype
 rtype_from_der(const char *fn, const unsigned char *der, size_t len)
 {
-	CMS_ContentInfo		*cms = NULL;
 	X509			*x509 = NULL;
 	X509_CRL		*crl = NULL;
 	const unsigned char	*p;
 	enum rtype		 rtype = RTYPE_INVALID;
 
 	/* Does der parse as a CMS ContentInfo? Is it a known signed object? */
-	p = der;
-	if ((cms = d2i_CMS_ContentInfo(NULL, &p, len)) != NULL) {
-		const ASN1_OBJECT *obj;
-
-		if ((obj = CMS_get0_type(cms)) != NULL) {
-			if (OBJ_cmp(obj, ccr_oid) == 0) {
-				rtype = RTYPE_CCR;
-				goto out;
-			}
-		}
-
-		if (CMS_get0_SignerInfos(cms) == NULL) {
-			warnx("%s: CMS object not signedData", fn);
-			goto out;
-		}
-
-		if ((obj = CMS_get0_eContentType(cms)) == NULL) {
-			warnx("%s: RFC 6488, section 2.1.3.1: eContentType: "
-			    "OID object is NULL", fn);
-			goto out;
-		}
-
-		if (OBJ_cmp(obj, aspa_oid) == 0)
-			rtype = RTYPE_ASPA;
-		else if (OBJ_cmp(obj, mft_oid) == 0)
-			rtype = RTYPE_MFT;
-		else if (OBJ_cmp(obj, roa_oid) == 0)
-			rtype = RTYPE_ROA;
-		else if (OBJ_cmp(obj, rsc_oid) == 0)
-			rtype = RTYPE_RSC;
-		else if (OBJ_cmp(obj, spl_oid) == 0)
-			rtype = RTYPE_SPL;
-		else if (OBJ_cmp(obj, tak_oid) == 0)
-			rtype = RTYPE_TAK;
-
+	if ((rtype = cms_rtype_from_der(fn, der, len)) != RTYPE_INVALID)
 		goto out;
-	}
 
 	/* Does der parse as a certificate? */
 	p = der;
@@ -401,7 +369,6 @@ rtype_from_der(const char *fn, const unsigned char *der, size_t len)
 	 */
 
  out:
-	CMS_ContentInfo_free(cms);
 	X509_free(x509);
 	X509_CRL_free(crl);
 
@@ -430,7 +397,7 @@ proc_parser_file(char *file, unsigned char *in_buf, size_t len)
 	time_t *notbefore = NULL, *expires = NULL, *notafter = NULL;
 	time_t now;
 	struct auth *a = NULL;
-	struct crl *c;
+	struct crl *c = NULL;
 	const char *errstr = NULL, *valid;
 	int status = 0;
 	char filehash[SHA256_DIGEST_LENGTH];
@@ -481,8 +448,7 @@ proc_parser_file(char *file, unsigned char *in_buf, size_t len)
 	if (!EVP_Digest(buf, len, filehash, NULL, EVP_sha256(), NULL))
 		errx(1, "EVP_Digest failed in %s", __func__);
 
-	if (base64_encode(filehash, sizeof(filehash), &hash) == -1)
-		errx(1, "base64_encode failed in %s", __func__);
+	base64_encode(filehash, sizeof(filehash), &hash);
 
 	if (outformats & FORMAT_JSON) {
 		json_do_string("file", file);
@@ -500,7 +466,7 @@ proc_parser_file(char *file, unsigned char *in_buf, size_t len)
 
 	switch (type) {
 	case RTYPE_ASPA:
-		aspa = aspa_parse(&cert, file, -1, buf, len);
+		aspa = signed_object_parse(&cert, file, type, -1, buf, len);
 		if (aspa == NULL)
 			break;
 		aia = cert->aia;
@@ -531,7 +497,7 @@ proc_parser_file(char *file, unsigned char *in_buf, size_t len)
 		crl_print(crl);
 		break;
 	case RTYPE_MFT:
-		mft = mft_parse(&cert, file, -1, buf, len);
+		mft = signed_object_parse(&cert, file, type, -1, buf, len);
 		if (mft == NULL)
 			break;
 		aia = cert->aia;
@@ -540,7 +506,7 @@ proc_parser_file(char *file, unsigned char *in_buf, size_t len)
 		notafter = &mft->nextupdate;
 		break;
 	case RTYPE_ROA:
-		roa = roa_parse(&cert, file, -1, buf, len);
+		roa = signed_object_parse(&cert, file, type, -1, buf, len);
 		if (roa == NULL)
 			break;
 		aia = cert->aia;
@@ -549,7 +515,7 @@ proc_parser_file(char *file, unsigned char *in_buf, size_t len)
 		notafter = &cert->notafter;
 		break;
 	case RTYPE_RSC:
-		rsc = rsc_parse(&cert, file, -1, buf, len);
+		rsc = signed_object_parse(&cert, file, type, -1, buf, len);
 		if (rsc == NULL)
 			break;
 		aia = cert->aia;
@@ -558,7 +524,7 @@ proc_parser_file(char *file, unsigned char *in_buf, size_t len)
 		notafter = &cert->notafter;
 		break;
 	case RTYPE_SPL:
-		spl = spl_parse(&cert, file, -1, buf, len);
+		spl = signed_object_parse(&cert, file, type, -1, buf, len);
 		if (spl == NULL)
 			break;
 		aia = cert->aia;
@@ -567,7 +533,7 @@ proc_parser_file(char *file, unsigned char *in_buf, size_t len)
 		notafter = &cert->notafter;
 		break;
 	case RTYPE_TAK:
-		tak = tak_parse(&cert, file, -1, buf, len);
+		tak = signed_object_parse(&cert, file, type, -1, buf, len);
 		if (tak == NULL)
 			break;
 		aia = cert->aia;
@@ -587,11 +553,11 @@ proc_parser_file(char *file, unsigned char *in_buf, size_t len)
 	}
 
 	if (aia != NULL) {
-		parse_load_crl(cert->crl);
+		parse_load_crl(cert->crldp);
 		a = parse_load_certchain(aia);
 		c = crl_get(&crls, a);
 
-		if ((status = valid_x509(file, ctx, cert->x509, a, c, &errstr))) {
+		if ((status = valid_cert(file, ctx, cert, a, c, &errstr))) {
 			switch (type) {
 			case RTYPE_ASPA:
 				status = aspa->valid;
@@ -609,8 +575,12 @@ proc_parser_file(char *file, unsigned char *in_buf, size_t len)
 			}
 		}
 		if (status) {
+			int cvs;
+
 			cert->talid = a->cert->talid;
-			constraints_validate(file, cert);
+			cvs = constraints_validate(file, cert);
+			if (cert->purpose == CERT_PURPOSE_BGPSEC_ROUTER)
+				status = cvs;
 		}
 	} else if (is_ta) {
 		expires = NULL;
@@ -637,7 +607,7 @@ proc_parser_file(char *file, unsigned char *in_buf, size_t len)
 
 	if (expires != NULL) {
 		if ((status && aia != NULL) || is_ta)
-			*expires = x509_find_expires(*notafter, a, &crls);
+			*expires = x509_find_expires(*notafter, a, c);
 
 		switch (type) {
 		case RTYPE_ASPA:
@@ -696,7 +666,7 @@ proc_parser_file(char *file, unsigned char *in_buf, size_t len)
 		printf("\n");
 
 		if (aia != NULL && status) {
-			print_signature_path(cert->crl, aia, a);
+			print_signature_path(cert->crldp, aia, a);
 			if (expires != NULL)
 				printf("Signature path expires:   %s\n",
 				    time2str(*expires));
@@ -729,6 +699,7 @@ proc_parser_file(char *file, unsigned char *in_buf, size_t len)
 	mft_free(mft);
 	roa_free(roa);
 	rsc_free(rsc);
+	spl_free(spl);
 	tak_free(tak);
 	tal_free(tal);
 }
@@ -739,39 +710,39 @@ proc_parser_file(char *file, unsigned char *in_buf, size_t len)
 static void
 parse_file(struct entityq *q, struct msgbuf *msgq)
 {
-	struct entity	*entp;
+	struct entity	*ent;
 	struct ibuf	*b;
 	struct tal	*tal;
 	time_t		 dummy = 0;
 
-	while ((entp = TAILQ_FIRST(q)) != NULL) {
-		TAILQ_REMOVE(q, entp, entries);
+	while ((ent = TAILQ_FIRST(q)) != NULL) {
+		TAILQ_REMOVE(q, ent, entries);
 
-		switch (entp->type) {
+		switch (ent->type) {
 		case RTYPE_FILE:
-			proc_parser_file(entp->file, entp->data, entp->datasz);
+			proc_parser_file(ent->file, ent->data, ent->datasz);
 			break;
 		case RTYPE_TAL:
-			if ((tal = tal_parse(entp->file, entp->data,
-			    entp->datasz)) == NULL)
+			if ((tal = tal_parse(ent->file, ent->data,
+			    ent->datasz)) == NULL)
 				errx(1, "%s: could not parse tal file",
-				    entp->file);
-			tal->id = entp->talid;
+				    ent->file);
+			tal->id = ent->talid;
 			talobj[tal->id] = tal;
 			parse_load_ta(tal);
 			break;
 		default:
-			errx(1, "unhandled entity type %d", entp->type);
+			errx(1, "unhandled entity type %d", ent->type);
 		}
 
 		b = io_new_buffer();
-		io_simple_buffer(b, &entp->type, sizeof(entp->type));
-		io_simple_buffer(b, &entp->repoid, sizeof(entp->repoid));
-		io_simple_buffer(b, &entp->talid, sizeof(entp->talid));
-		io_str_buffer(b, entp->file);
+		io_simple_buffer(b, &ent->type, sizeof(ent->type));
+		io_simple_buffer(b, &ent->repoid, sizeof(ent->repoid));
+		io_simple_buffer(b, &ent->talid, sizeof(ent->talid));
+		io_str_buffer(b, ent->file);
 		io_simple_buffer(b, &dummy, sizeof(dummy));
 		io_close_buffer(msgq, b);
-		entity_free(entp);
+		entity_free(ent);
 	}
 }
 
@@ -788,7 +759,7 @@ proc_filemode(int fd)
 	struct entityq	 q;
 	struct pollfd	 pfd;
 	struct msgbuf	*msgq;
-	struct entity	*entp;
+	struct entity	*ent;
 	struct ibuf	*b, *inbuf = NULL;
 
 	/* Only allow access to the cache directory. */
@@ -835,11 +806,11 @@ proc_filemode(int fd)
 				errx(1, "ibuf_read: connection closed");
 			}
 			while ((b = io_buf_get(msgq)) != NULL) {
-				entp = calloc(1, sizeof(struct entity));
-				if (entp == NULL)
+				ent = calloc(1, sizeof(*ent));
+				if (ent == NULL)
 					err(1, NULL);
-				entity_read_req(b, entp);
-				TAILQ_INSERT_TAIL(&q, entp, entries);
+				entity_read_req(b, ent);
+				TAILQ_INSERT_TAIL(&q, ent, entries);
 				ibuf_free(b);
 			}
 		}
@@ -857,9 +828,9 @@ proc_filemode(int fd)
 	}
 
 	msgbuf_free(msgq);
-	while ((entp = TAILQ_FIRST(&q)) != NULL) {
-		TAILQ_REMOVE(&q, entp, entries);
-		entity_free(entp);
+	while ((ent = TAILQ_FIRST(&q)) != NULL) {
+		TAILQ_REMOVE(&q, ent, entries);
+		entity_free(ent);
 	}
 
 	auth_tree_free(&auths);

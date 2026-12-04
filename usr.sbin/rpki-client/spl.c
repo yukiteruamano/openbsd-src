@@ -1,4 +1,4 @@
-/*	$OpenBSD: spl.c,v 1.17 2026/06/17 08:22:21 tb Exp $ */
+/*	$OpenBSD: spl.c,v 1.27 2026/12/02 09:51:25 tb Exp $ */
 /*
  * Copyright (c) 2024 Job Snijders <job@fastly.com>
  * Copyright (c) 2022 Theo Buehler <tb@openbsd.org>
@@ -213,7 +213,7 @@ spl_parse_econtent(const char *fn, void *obj, const unsigned char *d,
 static int
 spl_cert_info(const char *fn, void *obj, const struct cert *cert)
 {
-	if (x509_any_inherits(cert->x509)) {
+	if (cert_any_inherits(cert)) {
 		warnx("%s: inherit elements not allowed in EE cert", fn);
 		return 0;
 	}
@@ -236,65 +236,67 @@ spl_validate(const char *fn, void *obj, struct cert *cert)
 {
 	struct spl *spl = obj;
 
-	spl->valid = valid_spl(fn, cert, spl);
+	/* Section 5, 3. is eContent ASID contained in cert's AS resources? */
+	if (as_check_covered(spl->asid, spl->asid, cert->ases,
+	    cert->num_ases) > 0)
+		spl->valid = 1;
+	else
+		warnx("%s: SPL: uncovered ASID: %u", fn, spl->asid);
 
-	return 1; /* XXX */
+	/* return success for filemode and accounting in the main process */
+	return 1;
 }
 
-/*
- * Parse a full Signed Prefix List file.
- * Returns the SPL, or NULL if the object was malformed.
- */
-struct spl *
-spl_parse(struct cert **out_cert, const char *fn, int talid,
-    const unsigned char *der, size_t len)
+static const ASN1_OBJECT *
+spl_obj_oid(void)
 {
-	struct spl	*spl;
-	struct cert	*cert = NULL;
-	size_t		 cmsz;
-	unsigned char	*cms;
-	time_t		 signtime = 0;
-	int		 rc = 0;
+	return spl_oid;
+}
 
-	assert(*out_cert == NULL);
-
-	cms = cms_parse_validate(&cert, fn, talid, der, len, spl_oid, &cmsz,
-	    &signtime);
-	if (cms == NULL)
-		return NULL;
+static void *
+spl_obj_new(size_t der_len, time_t signtime)
+{
+	struct spl *spl;
 
 	if ((spl = calloc(1, sizeof(*spl))) == NULL)
 		err(1, NULL);
 	spl->signtime = signtime;
 
-	if (!spl_cert_info(fn, spl, cert))
-		goto out;
-	if (!spl_parse_econtent(fn, spl, cms, cmsz))
-		goto out;
-	(void)spl_validate(fn, spl, cert);
-
-	*out_cert = cert;
-	cert = NULL;
-
-	rc = 1;
- out:
-	if (rc == 0) {
-		spl_free(spl);
-		spl = NULL;
-	}
-	cert_free(cert);
-	free(cms);
 	return spl;
 }
 
-void
-spl_free(struct spl *s)
+static void
+spl_obj_free(void *obj)
 {
-	if (s == NULL)
+	spl_free(obj);
+}
+
+static const struct signed_obj spl_signed_obj = {
+	.rtype = RTYPE_SPL,
+
+	.new = spl_obj_new,
+	.free = spl_obj_free,
+	.cert_info = spl_cert_info,
+	.parse_econtent = spl_parse_econtent,
+	.validate = spl_validate,
+
+	.oid = spl_obj_oid,
+};
+
+const struct signed_obj *
+spl_obj(void)
+{
+	return &spl_signed_obj;
+}
+
+void
+spl_free(struct spl *spl)
+{
+	if (spl == NULL)
 		return;
 
-	free(s->prefixes);
-	free(s);
+	free(spl->prefixes);
+	free(spl);
 }
 
 /*
@@ -302,16 +304,17 @@ spl_free(struct spl *s)
  * See spl_read() for reader.
  */
 void
-spl_buffer(struct ibuf *b, const struct spl *s)
+spl_buffer(struct ibuf *b, const struct spl *spl)
 {
-	io_simple_buffer(b, &s->valid, sizeof(s->valid));
-	io_simple_buffer(b, &s->asid, sizeof(s->asid));
-	io_simple_buffer(b, &s->talid, sizeof(s->talid));
-	io_simple_buffer(b, &s->num_prefixes, sizeof(s->num_prefixes));
-	io_simple_buffer(b, &s->expires, sizeof(s->expires));
+	io_simple_buffer(b, &spl->valid, sizeof(spl->valid));
+	io_simple_buffer(b, &spl->asid, sizeof(spl->asid));
+	io_simple_buffer(b, &spl->talid, sizeof(spl->talid));
+	io_simple_buffer(b, &spl->issuerid, sizeof(spl->talid));
+	io_simple_buffer(b, &spl->num_prefixes, sizeof(spl->num_prefixes));
+	io_simple_buffer(b, &spl->expires, sizeof(spl->expires));
 
-	io_simple_buffer(b, s->prefixes,
-	    s->num_prefixes * sizeof(s->prefixes[0]));
+	io_simple_buffer(b, spl->prefixes,
+	    spl->num_prefixes * sizeof(spl->prefixes[0]));
 }
 
 /*
@@ -322,26 +325,27 @@ spl_buffer(struct ibuf *b, const struct spl *s)
 struct spl *
 spl_read(struct ibuf *b)
 {
-	struct spl *s;
+	struct spl *spl;
 
-	if ((s = calloc(1, sizeof(struct spl))) == NULL)
+	if ((spl = calloc(1, sizeof(struct spl))) == NULL)
 		err(1, NULL);
 
-	io_read_buf(b, &s->valid, sizeof(s->valid));
-	io_read_buf(b, &s->asid, sizeof(s->asid));
-	io_read_buf(b, &s->talid, sizeof(s->talid));
-	io_read_buf(b, &s->num_prefixes, sizeof(s->num_prefixes));
-	io_read_buf(b, &s->expires, sizeof(s->expires));
+	io_read_buf(b, &spl->valid, sizeof(spl->valid));
+	io_read_buf(b, &spl->asid, sizeof(spl->asid));
+	io_read_buf(b, &spl->talid, sizeof(spl->talid));
+	io_read_buf(b, &spl->issuerid, sizeof(spl->issuerid));
+	io_read_buf(b, &spl->num_prefixes, sizeof(spl->num_prefixes));
+	io_read_buf(b, &spl->expires, sizeof(spl->expires));
 
-	if (s->num_prefixes > 0) {
-		if ((s->prefixes = calloc(s->num_prefixes,
-		    sizeof(s->prefixes[0]))) == NULL)
+	if (spl->num_prefixes > 0) {
+		if ((spl->prefixes = calloc(spl->num_prefixes,
+		    sizeof(spl->prefixes[0]))) == NULL)
 			err(1, NULL);
-		io_read_buf(b, s->prefixes,
-		    s->num_prefixes * sizeof(s->prefixes[0]));
+		io_read_buf(b, spl->prefixes,
+		    spl->num_prefixes * sizeof(spl->prefixes[0]));
 	}
 
-	return s;
+	return spl;
 }
 
 static int
@@ -355,26 +359,18 @@ spl_pfx_cmp(const struct spl_pfx *a, const struct spl_pfx *b)
 	return prefix_cmp(a->afi, &a->prefix, &b->prefix);
 }
 
-static void
-insert_vsp(struct vsp *vsp, size_t idx, struct spl_pfx *pfx)
-{
-	if (idx < vsp->num_prefixes)
-		memmove(vsp->prefixes + idx + 1, vsp->prefixes + idx,
-		    (vsp->num_prefixes - idx) * sizeof(vsp->prefixes[0]));
-	vsp->prefixes[idx] = *pfx;
-	vsp->num_prefixes++;
-}
-
 /*
  * Add each prefix in the SPL into the VSP tree.
  * Updates "vsps" to be the number of VSPs and "uniqs" to be the unique
  * number of prefixes.
  */
 void
-spl_insert_vsps(struct vsp_tree *tree, struct spl *spl, struct repo *rp)
+spl_insert_vsps(const char *fn, struct vsp_tree *tree, struct spl *spl,
+    struct repo *rp)
 {
 	struct vsp	*vsp, *found;
-	size_t		 i, j;
+	struct spl_pfx	*prefixes;
+	size_t		 i, j, max, num;
 	int		 cmp;
 
 	if ((vsp = calloc(1, sizeof(*vsp))) == NULL)
@@ -386,8 +382,12 @@ spl_insert_vsps(struct vsp_tree *tree, struct spl *spl, struct repo *rp)
 	vsp->repoid = repo_id(rp);
 
 	if ((found = RB_INSERT(vsp_tree, tree, vsp)) != NULL) {
+		if (found->overflowed) {
+			free(vsp);
+			return;
+		}
 		/* already exists */
-		if (found->expires < vsp->expires) {
+		if (found->expires > vsp->expires) {
 			/* adjust unique count */
 			repo_stat_inc(repo_byid(found->repoid),
 			    found->talid, RTYPE_SPL, STYPE_DEC_UNIQUE);
@@ -401,31 +401,67 @@ spl_insert_vsps(struct vsp_tree *tree, struct spl *spl, struct repo *rp)
 		vsp = found;
 	} else
 		repo_stat_inc(rp, vsp->talid, RTYPE_SPL, STYPE_UNIQUE);
+
 	repo_stat_inc(rp, spl->talid, RTYPE_SPL, STYPE_TOTAL);
 
-	/* merge content of multiple SPLs */
-	vsp->prefixes = reallocarray(vsp->prefixes,
-	    vsp->num_prefixes + spl->num_prefixes, sizeof(vsp->prefixes[0]));
-	if (vsp->prefixes == NULL)
+	if (spl->num_prefixes == 0)
+		return;
+
+	max = spl->num_prefixes + vsp->num_prefixes;
+	if ((prefixes = calloc(max, sizeof(prefixes[0]))) == NULL)
 		err(1, NULL);
 
 	/*
-	 * Merge all data from the new SPL at hand into 'vsp': loop over
-	 * all SPL->pfxs, and insert them in the right place in
-	 * vsp->prefixes while keeping the order of the array.
+	 * Merge all data from spl into vsp: loop over all SPL prefixes,
+	 * insert them in the right place in vsp->prefixes while keeping the
+	 * order of the prefixes array and eliminating duplicates.
 	 */
-	for (i = 0, j = 0; i < spl->num_prefixes; ) {
-		cmp = -1;
-		if (j == vsp->num_prefixes ||
-		    (cmp = spl_pfx_cmp(&spl->prefixes[i],
-		     &vsp->prefixes[j])) < 0) {
-			insert_vsp(vsp, j, &spl->prefixes[i]);
-			i++;
-		} else if (cmp == 0)
-			i++;
 
-		if (j < vsp->num_prefixes)
+	num = 0;
+	for (i = 0, j = 0; i < spl->num_prefixes && j < vsp->num_prefixes;) {
+		struct spl_pfx *add, *new, *old;
+
+		new = &spl->prefixes[i];
+		old = &vsp->prefixes[j];
+
+		/* Advance the array with the smaller prefix, or both. */
+		cmp = spl_pfx_cmp(new, old);
+		if (cmp <= 0) {
+			i++;
+			add = new;
+		}
+		if (cmp >= 0) {
 			j++;
+			add = old;
+		}
+
+		assert(num < max);
+		prefixes[num++] = *add;
+	}
+
+	/* Add the remainder of prefixes from either spl or vsp, if any. */
+	for (; i < spl->num_prefixes; i++) {
+		assert(num < max);
+		prefixes[num++] = spl->prefixes[i];
+	}
+	for (; j < vsp->num_prefixes; j++) {
+		assert(num < max);
+		prefixes[num++] = vsp->prefixes[j];
+	}
+
+	free(vsp->prefixes);
+	vsp->prefixes = prefixes;
+	vsp->num_prefixes = num;
+
+	/* XXX - do we want an SPL-specific limit? */
+	if (vsp->num_prefixes >= MAX_IP_SIZE) {
+		vsp->overflowed = 1;
+		free(vsp->prefixes);
+		vsp->prefixes = NULL;
+		vsp->num_prefixes = 0;
+		/* XXX - repo stats */
+		warn("%s: too many prefixes for SPL for ASID %u "
+		    "(more than %d)", fn, vsp->asid, MAX_IP_SIZE);
 	}
 }
 

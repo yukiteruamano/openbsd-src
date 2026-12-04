@@ -1,4 +1,4 @@
-/* $OpenBSD: auth2-chall.c,v 1.60 2026/03/03 09:57:25 dtucker Exp $ */
+/* $OpenBSD: auth2-chall.c,v 1.62 2026/11/10 23:19:56 djm Exp $ */
 /*
  * Copyright (c) 2001 Markus Friedl.  All rights reserved.
  * Copyright (c) 2001 Per Allansson.  All rights reserved.
@@ -41,6 +41,10 @@
 #include "dispatch.h"
 #include "ssherr.h"
 #include "log.h"
+#include "misc.h"
+
+#define SSH_CHALLENGE_MAX_RESPONSES	100
+#define SSH_CHALLENGE_MAX_DEVICES	100
 
 static int auth2_challenge_start(struct ssh *);
 static int send_userauth_info_request(struct ssh *);
@@ -61,6 +65,7 @@ struct KbdintAuthctxt
 	KbdintDevice *device;
 	u_int nreq;
 	u_int devices_done;
+	u_int devices_tried;
 };
 
 static KbdintAuthctxt *
@@ -120,6 +125,11 @@ kbdint_next_device(Authctxt *authctxt, KbdintAuthctxt *kbdintctxt)
 	if (kbdintctxt->device)
 		kbdint_reset_device(kbdintctxt);
 	do {
+		if (++kbdintctxt->devices_tried > SSH_CHALLENGE_MAX_DEVICES) {
+			error_f("too many devices attempted");
+			return 0;
+		}
+
 		len = kbdintctxt->devices ?
 		    strcspn(kbdintctxt->devices, ",") : 0;
 
@@ -143,7 +153,7 @@ kbdint_next_device(Authctxt *authctxt, KbdintAuthctxt *kbdintctxt)
 		t = kbdintctxt->devices;
 		kbdintctxt->devices = t[len] ? xstrdup(t+len+1) : NULL;
 		free(t);
-		debug2("kbdint_next_device: devices %s", kbdintctxt->devices ?
+		debug2_f("devices %s", kbdintctxt->devices ?
 		    kbdintctxt->devices : "<empty>");
 	} while (kbdintctxt->devices && !kbdintctxt->device);
 
@@ -261,6 +271,7 @@ input_userauth_info_response(int type, uint32_t seq, struct ssh *ssh)
 	u_int i, nresp;
 	const char *devicename = NULL;
 	char **response = NULL;
+	double tstart = monotime_double();
 
 	if (authctxt == NULL)
 		fatal_f("no authctxt");
@@ -275,7 +286,7 @@ input_userauth_info_response(int type, uint32_t seq, struct ssh *ssh)
 		fatal_fr(r, "parse packet");
 	if (nresp != kbdintctxt->nreq)
 		fatal_f("wrong number of replies");
-	if (nresp > 100)
+	if (nresp > SSH_CHALLENGE_MAX_RESPONSES)
 		fatal_f("too many replies");
 	if (nresp > 0) {
 		response = xcalloc(nresp, sizeof(char *));
@@ -319,6 +330,9 @@ input_userauth_info_response(int type, uint32_t seq, struct ssh *ssh)
 			auth2_challenge_start(ssh);
 		}
 	}
+
+	if (!authenticated)
+		auth_failure_delay(authctxt, tstart);
 	userauth_finish(ssh, authenticated, "keyboard-interactive",
 	    devicename);
 	return 0;

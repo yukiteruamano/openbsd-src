@@ -1,4 +1,4 @@
-/*	$OpenBSD: bio.c,v 1.19 2023/11/15 23:57:45 dlg Exp $	*/
+/*	$OpenBSD: bio.c,v 1.21 2026/10/31 09:37:09 miod Exp $	*/
 
 /*
  * Copyright (c) 2002 Niklas Hallqvist.  All rights reserved.
@@ -105,15 +105,24 @@ bioioctl(dev_t dev, u_long cmd, caddr_t addr, int flag, struct proc *p)
 			return (ENOENT);
 		locate->bl_bio.bio_cookie = (void *)bm->bm_cookie;
 		break;
-
-	default:
+	case BIOCINQ:
+	case BIOCDISK:
+	case BIOCVOL:
+	case BIOCALARM:
+	case BIOCBLINK:
+	case BIOCSETSTATE:
+	case BIOCCREATERAID:
+	case BIOCDELETERAID:
+	case BIOCDISCIPLINE:
+	case BIOCINSTALLBOOT:
+	case BIOCPATROL:
 		bio = (struct bio *)addr;
 		bm = bio_validate(bio->bio_cookie);
 		if (bm == NULL)
 			return (ENOENT);
-
-		error = bio_delegate_ioctl(bm, cmd, addr);
-		break;
+		return bio_delegate_ioctl(bm, cmd, addr);
+	default:
+		return (ENOTTY);
 	}
 
 	return (0);
@@ -174,36 +183,6 @@ int
 bio_delegate_ioctl(struct bio_mapping *bm, u_long cmd, caddr_t addr)
 {
 	return (bm->bm_ioctl(bm->bm_dev, cmd, addr));
-}
-
-void
-bio_info(struct bio_status *bs, int print, const char *fmt, ...)
-{
-	va_list	ap;
-
-	va_start(ap, fmt);
-	bio_status(bs, print, BIO_MSG_INFO, fmt, &ap);
-	va_end(ap);
-}
-
-void
-bio_warn(struct bio_status *bs, int print, const char *fmt, ...)
-{
-	va_list	ap;
-
-	va_start(ap, fmt);
-	bio_status(bs, print, BIO_MSG_WARN, fmt, &ap);
-	va_end(ap);
-}
-
-void
-bio_error(struct bio_status *bs, int print, const char *fmt, ...)
-{
-	va_list	ap;
-
-	va_start(ap, fmt);
-	bio_status(bs, print, BIO_MSG_ERROR, fmt, &ap);
-	va_end(ap);
 }
 
 void

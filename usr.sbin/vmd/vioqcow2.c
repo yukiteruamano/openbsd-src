@@ -1,4 +1,4 @@
-/*	$OpenBSD: vioqcow2.c,v 1.27 2026/03/28 16:22:04 dv Exp $	*/
+/*	$OpenBSD: vioqcow2.c,v 1.33 2026/08/30 23:23:18 jsg Exp $	*/
 
 /*
  * Copyright (c) 2018 Ori Bernstein <ori@eigenstate.org>
@@ -23,6 +23,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <libgen.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -208,7 +209,7 @@ qc2_open(struct qcdisk *disk, int *fds, size_t nfd)
 	char basepath[PATH_MAX];
 	struct stat st;
 	struct qcheader header;
-	uint64_t backingoff;
+	uint64_t backingoff, l1bytes;
 	uint32_t backingsz;
 	off_t i;
 	int version, fd;
@@ -222,6 +223,9 @@ qc2_open(struct qcdisk *disk, int *fds, size_t nfd)
 		fatalx("short read on header");
 	if (strncmp(header.magic, VM_MAGIC_QCOW, strlen(VM_MAGIC_QCOW)) != 0)
 		fatalx("invalid magic numbers");
+	if (be32toh(header.clustershift) < 9 ||
+	    be32toh(header.clustershift) > 21)
+		fatalx("unsupported cluster shift");
 
 	disk->clustersz		= (1ull << be32toh(header.clustershift));
 	disk->disksz		= be64toh(header.disksz);
@@ -251,12 +255,19 @@ qc2_open(struct qcdisk *disk, int *fds, size_t nfd)
 		    disk->incompatfeatures & ~(QCOW2_DIRTY|QCOW2_CORRUPT));
 	if (be32toh(header.reforder) != 4)
 		fatalx("unsupported refcount size\n");
+	if (fstat(fd, &st) == -1)
+		fatal("%s: unable to stat disk", __func__);
+	l1bytes = (uint64_t)disk->l1sz * sizeof(*disk->l1);
+	if (l1bytes > SSIZE_MAX || disk->l1off < 0 || st.st_size < 0 ||
+	    (uint64_t)disk->l1off > (uint64_t)st.st_size ||
+	    l1bytes > (uint64_t)st.st_size - (uint64_t)disk->l1off)
+		fatalx("%s: invalid qcow2 L1 table extent", __func__);
 
 	disk->l1 = calloc(disk->l1sz, sizeof(*disk->l1));
 	if (!disk->l1)
 		fatal("%s: could not allocate l1 table", __func__);
-	if (pread(disk->fd, disk->l1, 8 * disk->l1sz, disk->l1off)
-	    != 8 * disk->l1sz)
+	if (pread(disk->fd, disk->l1, (size_t)l1bytes, disk->l1off)
+	    != (ssize_t)l1bytes)
 		fatalx("%s: unable to read qcow2 L1 table", __func__);
 	for (i = 0; i < disk->l1sz; i++)
 		disk->l1[i] = be64toh(disk->l1[i]);
@@ -290,9 +301,6 @@ qc2_open(struct qcdisk *disk, int *fds, size_t nfd)
 			fatalx("%s: all disk parts must share clustersize",
 			    __func__);
 	}
-	if (fstat(fd, &st) == -1)
-		fatal("%s: unable to stat disk", __func__);
-
 	disk->end = st.st_size;
 
 	log_debug("%s: qcow2 disk version %d size %lld end %lld snap %d",
@@ -421,7 +429,7 @@ qc2_pwrite(void *p, char *buf, size_t len, off_t off)
 		 * If we couldn't find the cluster in the writable disk,
 		 * see if it exists in the base image. If it does, we
 		 * need to copy it before the write. The copy happens
-		 * in the '!inplace' if clause below te search.
+		 * in the '!inplace' if clause below the search.
 		 */
 		if (phys_off == 0)
 			for (d = disk->base; d; d = d->base)
@@ -491,7 +499,9 @@ xlate(struct qcdisk *disk, off_t off, int *inplace)
 	if (l2tab == 0)
 		return 0;
 	l2off = (off / disk->clustersz) % l2sz;
-	pread(disk->fd, &buf, sizeof(buf), l2tab + l2off * 8);
+	if (pread(disk->fd, &buf, sizeof(buf), l2tab + l2off * 8) !=
+	    (ssize_t)sizeof(buf))
+		fatalx("%s: unable to read qcow2 L2 entry", __func__);
 	cluster = be64toh(buf);
 	/*
 	 * cluster may be 0, but all future operations don't affect
@@ -583,16 +593,23 @@ static void
 copy_cluster(struct qcdisk *disk, struct qcdisk *base, off_t dst, off_t src)
 {
 	char *scratch;
+	ssize_t n;
 
 	scratch = malloc(disk->clustersz);
 	if (!scratch)
 		fatal("out of memory");
 	src &= ~(disk->clustersz - 1);
 	dst &= ~(disk->clustersz - 1);
-	if (pread(base->fd, scratch, disk->clustersz, src) == -1)
+	n = pread(base->fd, scratch, disk->clustersz, src);
+	if (n == -1)
 		fatal("%s: could not read cluster", __func__);
-	if (pwrite(disk->fd, scratch, disk->clustersz, dst) == -1)
+	else if (n != (ssize_t)disk->clustersz)
+		fatalx("%s: short read of cluster", __func__);
+	n = pwrite(disk->fd, scratch, disk->clustersz, dst);
+	if (n == -1)
 		fatal("%s: could not write cluster", __func__);
+	else if (n != (ssize_t)disk->clustersz)
+		fatalx("%s: short write of cluster", __func__);
 	free(scratch);
 }
 
@@ -621,6 +638,7 @@ inc_refs(struct qcdisk *disk, off_t off, int newcluster)
 		buf = htobe64(l2cluster);
 		if (pwrite(disk->fd, &buf, sizeof(buf), l1off) != 8)
 			fatal("%s: failed to write ref block", __func__);
+		inc_refs(disk, l2cluster, 1);
 	}
 
 	refs = 1;

@@ -1,4 +1,4 @@
-/*	$OpenBSD: sock.h,v 1.11 2026/05/20 13:26:02 ratchov Exp $	*/
+/*	$OpenBSD: sock.h,v 1.14 2026/08/12 08:30:22 ratchov Exp $	*/
 /*
  * Copyright (c) 2008-2012 Alexandre Ratchov <alex@caoua.org>
  *
@@ -57,9 +57,9 @@ struct sock {
 	unsigned int walign;		/* align written data to this */
 	unsigned int ralign;		/* read data is aligned to this */
 	int lastvol;			/* last volume */
+	struct midithru *midithru;	/* controlled or connected midithru */
 	struct slot *slot;		/* audio device slot number */
 	struct midi *midi;		/* midi endpoint */
-	struct port *port;		/* midi port */
 	struct opt *opt;		/* midi-controlled opt */
 	struct ctlslot *ctlslot;
 	unsigned char *ctldesc;		/* temporary buffer */

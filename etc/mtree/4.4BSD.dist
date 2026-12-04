@@ -1,4 +1,4 @@
-#	$OpenBSD: 4.4BSD.dist,v 1.325 2024/06/02 12:32:33 florian Exp $
+#	$OpenBSD: 4.4BSD.dist,v 1.329 2026/10/30 16:40:40 martijn Exp $
 
 /set type=dir uname=root gname=wheel mode=0755
 
@@ -407,8 +407,6 @@ usr
 
             # ./usr/share/man/man3
             man3
-                loongson
-                ..
                 octeon
                 ..
             ..
@@ -432,8 +430,6 @@ usr
                 i386
                 ..
                 landisk
-                ..
-                loongson
                 ..
                 luna88k
                 ..
@@ -474,8 +470,6 @@ usr
                 i386
                 ..
                 landisk
-                ..
-                loongson
                 ..
                 luna88k
                 ..
@@ -546,6 +540,10 @@ var
     ..
     backups			mode=0700
     ..
+    run				mode=755
+    ..
+    dbupdate			mode=755
+    ..
     yp				mode=755
     ..
     crash			mode=770
@@ -578,6 +576,8 @@ var
         rpki-client		uname=_rpki-client mode=0755
         ..
         pkg
+        ..
+        snmpd			uname=_snmpd gname=_snmpd mode=0700
         ..
         yubikey			uname=root gname=auth mode=0770
         ..

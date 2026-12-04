@@ -1,4 +1,4 @@
-/*	$OpenBSD: if.h,v 1.223 2025/12/09 03:33:06 dlg Exp $	*/
+/*	$OpenBSD: if.h,v 1.225 2026/10/24 15:47:07 miod Exp $	*/
 /*	$NetBSD: if.h,v 1.23 1996/05/07 02:40:27 thorpej Exp $	*/
 
 /*
@@ -232,6 +232,7 @@ struct if_status_description {
 #define	IFXF_AUTOCONF4		0x80	/* [N] v4 autoconf (aka dhcp) enabled */
 #define	IFXF_MONITOR		0x100	/* [N] only used for bpf */
 #define	IFXF_LRO		0x200	/* [N] TCP large recv offload */
+#define	IFXF_MBUF_64BIT		0x400	/* [I] mbuf with 64 bit DMA supported */
 
 #define	IFXF_CANTCHANGE \
 	(IFXF_MPSAFE|IFXF_CLONED)
@@ -531,14 +532,12 @@ struct if_sffpage {
 
 struct socket;
 struct ifnet;
-struct ifq_ops;
 
 void	if_alloc_sadl(struct ifnet *);
 void	if_free_sadl(struct ifnet *);
 void	if_attach(struct ifnet *);
 void	if_attach_queues(struct ifnet *, unsigned int);
 void	if_attach_iqueues(struct ifnet *, unsigned int);
-void	if_attach_ifq(struct ifnet *, const struct ifq_ops *, void *);
 void	if_attachhead(struct ifnet *);
 void	if_deactivate(struct ifnet *);
 void	if_detach(struct ifnet *);

@@ -1,4 +1,4 @@
-/*	$OpenBSD: tak.c,v 1.30 2026/06/17 08:22:21 tb Exp $ */
+/*	$OpenBSD: tak.c,v 1.36 2026/11/13 06:35:47 tb Exp $ */
 /*
  * Copyright (c) 2022 Job Snijders <job@fastly.com>
  * Copyright (c) 2022 Theo Buehler <tb@openbsd.org>
@@ -67,41 +67,41 @@ parse_takey(const char *fn, const TAKey *takey)
 	const ASN1_UTF8STRING	*comment;
 	const ASN1_IA5STRING	*certURI;
 	X509_PUBKEY		*pubkey;
-	struct takey		*res = NULL;
+	struct takey		*tak = NULL;
 	const unsigned char	*data;
 	unsigned char		*der = NULL;
 	size_t			 i;
 	int			 der_len, length;
 
-	if ((res = calloc(1, sizeof(struct takey))) == NULL)
+	if ((tak = calloc(1, sizeof(struct takey))) == NULL)
 		err(1, NULL);
 
-	res->num_comments = sk_ASN1_UTF8STRING_num(takey->comments);
-	if (res->num_comments > 0) {
-		res->comments = calloc(res->num_comments, sizeof(char *));
-		if (res->comments == NULL)
+	tak->num_comments = sk_ASN1_UTF8STRING_num(takey->comments);
+	if (tak->num_comments > 0) {
+		tak->comments = calloc(tak->num_comments, sizeof(char *));
+		if (tak->comments == NULL)
 			err(1, NULL);
 
-		for (i = 0; i < res->num_comments; i++) {
+		for (i = 0; i < tak->num_comments; i++) {
 			comment = sk_ASN1_UTF8STRING_value(takey->comments, i);
 			data = ASN1_STRING_get0_data(comment);
 			length = ASN1_STRING_length(comment);
-			res->comments[i] = calloc(length + 1, 4);
-			if (res->comments[i] == NULL)
+			tak->comments[i] = calloc(length + 1, 4);
+			if (tak->comments[i] == NULL)
 				err(1, NULL);
-			(void)strvisx(res->comments[i], data, length, VIS_SAFE);
+			(void)strvisx(tak->comments[i], data, length, VIS_SAFE);
 		}
 	}
 
-	res->num_uris = sk_ASN1_IA5STRING_num(takey->certificateURIs);
-	if (res->num_uris == 0) {
+	tak->num_uris = sk_ASN1_IA5STRING_num(takey->certificateURIs);
+	if (tak->num_uris == 0) {
 		warnx("%s: Signed TAL requires at least 1 CertificateURI", fn);
 		goto err;
 	}
-	if ((res->uris = calloc(res->num_uris, sizeof(char *))) == NULL)
+	if ((tak->uris = calloc(tak->num_uris, sizeof(char *))) == NULL)
 		err(1, NULL);
 
-	for (i = 0; i < res->num_uris; i++) {
+	for (i = 0; i < tak->num_uris; i++) {
 		certURI = sk_ASN1_IA5STRING_value(takey->certificateURIs, i);
 		data = ASN1_STRING_get0_data(certURI);
 		length = ASN1_STRING_length(certURI);
@@ -112,26 +112,26 @@ parse_takey(const char *fn, const TAKey *takey)
 			goto err;
 		}
 
-		res->uris[i] = strndup(data, length);
-		if (res->uris[i] == NULL)
+		tak->uris[i] = strndup(data, length);
+		if (tak->uris[i] == NULL)
 			err(1, NULL);
 	}
 
 	pubkey = takey->subjectPublicKeyInfo;
-	if ((res->ski = x509_pubkey_get_ski(pubkey, fn)) == NULL)
+	if ((tak->ski = x509_pubkey_get_ski(pubkey, fn)) == NULL)
 		goto err;
 
 	if ((der_len = i2d_X509_PUBKEY(pubkey, &der)) <= 0) {
 		warnx("%s: i2d_X509_PUBKEY failed", fn);
 		goto err;
 	}
-	res->pubkey = der;
-	res->pubkeysz = der_len;
+	tak->pubkey = der;
+	tak->pubkeysz = der_len;
 
-	return res;
+	return tak;
 
  err:
-	takey_free(res);
+	takey_free(tak);
 	return NULL;
 }
 
@@ -187,7 +187,7 @@ tak_parse_econtent(const char *fn, void *obj, const unsigned char *d,
 static int
 tak_cert_info(const char *fn, void *obj, const struct cert *cert)
 {
-	if (!x509_inherits(cert->x509)) {
+	if (!cert_inherits(cert)) {
 		warnx("%s: RFC 3779 extension not set to inherit", fn);
 		return 0;
 	}
@@ -208,75 +208,70 @@ tak_validate(const char *fn, void *obj, struct cert *cert)
 	return 1;
 }
 
-/*
- * Parse a full RFC 9691 Trust Anchor Key file.
- * Returns the TAK or NULL if the object was malformed.
- */
-struct tak *
-tak_parse(struct cert **out_cert, const char *fn, int talid,
-    const unsigned char *der, size_t len)
+static const ASN1_OBJECT *
+tak_obj_oid(void)
 {
-	struct tak		*tak;
-	struct cert		*cert = NULL;
-	unsigned char		*cms;
-	size_t			 cmsz;
-	time_t			 signtime = 0;
-	int			 rc = 0;
+	return tak_oid;
+}
 
-	assert(*out_cert == NULL);
+static void *
+tak_obj_new(size_t der_len, time_t signtime)
+{
+	struct tak *tak;
 
-	cms = cms_parse_validate(&cert, fn, talid, der, len, tak_oid, &cmsz,
-	    &signtime);
-	if (cms == NULL)
-		return NULL;
-
-	if ((tak = calloc(1, sizeof(struct tak))) == NULL)
+	if ((tak = calloc(1, sizeof(*tak))) == NULL)
 		err(1, NULL);
 	tak->signtime = signtime;
 
-	if (!tak_cert_info(fn, tak, cert))
-		goto out;
-	if (!tak_parse_econtent(fn, tak, cms, cmsz))
-		goto out;
-	if (!tak_validate(fn, tak, cert))
-		goto out;
-
-	*out_cert = cert;
-	cert = NULL;
-
-	rc = 1;
- out:
-	if (rc == 0) {
-		tak_free(tak);
-		tak = NULL;
-	}
-	cert_free(cert);
-	free(cms);
 	return tak;
+}
+
+static void
+tak_obj_free(void *obj)
+{
+	tak_free(obj);
+}
+
+static const struct signed_obj tak_signed_obj = {
+	.rtype = RTYPE_TAK,
+
+	.new = tak_obj_new,
+	.free = tak_obj_free,
+	.cert_info = tak_cert_info,
+	.parse_econtent = tak_parse_econtent,
+	.validate = tak_validate,
+
+	.oid = tak_obj_oid,
+};
+
+const struct signed_obj *
+tak_obj(void)
+{
+	return &tak_signed_obj;
 }
 
 /*
  * Free TAKey pointer.
  */
 void
-takey_free(struct takey *t)
+takey_free(struct takey *tak)
 {
 	size_t	i;
 
-	if (t == NULL)
+	if (tak == NULL)
 		return;
 
-	for (i = 0; i < t->num_comments; i++)
-		free(t->comments[i]);
+	for (i = 0; i < tak->num_comments; i++)
+		free(tak->comments[i]);
 
-	for (i = 0; i < t->num_uris; i++)
-		free(t->uris[i]);
+	for (i = 0; i < tak->num_uris; i++)
+		free(tak->uris[i]);
 
-	free(t->comments);
-	free(t->uris);
-	free(t->ski);
-	free(t->pubkey);
-	free(t);
+	free(tak->comments);
+	free(tak->uris);
+	free(tak->ski);
+	free(tak->pubkey);
+	free(tak);
 }
 
 /*
@@ -284,13 +279,13 @@ takey_free(struct takey *t)
  * Safe to call with NULL.
  */
 void
-tak_free(struct tak *t)
+tak_free(struct tak *tak)
 {
-	if (t == NULL)
+	if (tak == NULL)
 		return;
 
-	takey_free(t->current);
-	takey_free(t->predecessor);
-	takey_free(t->successor);
-	free(t);
+	takey_free(tak->current);
+	takey_free(tak->predecessor);
+	takey_free(tak->successor);
+	free(tak);
 }

@@ -1,4 +1,4 @@
-/*	$OpenBSD: ospfd.c,v 1.124 2024/11/21 13:38:14 claudio Exp $ */
+/*	$OpenBSD: ospfd.c,v 1.131 2026/11/30 09:48:21 claudio Exp $ */
 
 /*
  * Copyright (c) 2005 Claudio Jeker <claudio@openbsd.org>
@@ -52,13 +52,16 @@ void		main_sig_handler(int, short, void *);
 __dead void	usage(void);
 __dead void	ospfd_shutdown(void);
 
-void	main_dispatch_ospfe(int, short, void *);
-void	main_dispatch_rde(int, short, void *);
+void	main_dispatch_ospfe(struct imsg *, void *);
+void	main_dispatch_rde(struct imsg *, void *);
 
 int	ospf_reload(void);
 int	ospf_sendboth(enum imsg_type, void *, u_int16_t);
 int	merge_interfaces(struct area *, struct area *);
 struct iface *iface_lookup(struct area *, struct iface *);
+
+struct ospfd_conf *ospf_conf_txsan(const struct ospfd_conf *);
+struct redistribute *ospf_redistribute_txsan(const struct redistribute *);
 
 int	pipe_parent2ospfe[2];
 int	pipe_parent2rde[2];
@@ -66,8 +69,8 @@ int	pipe_ospfe2rde[2];
 
 enum ospfd_process	 ospfd_process;
 struct ospfd_conf	*ospfd_conf = NULL;
-static struct imsgev	*iev_ospfe;
-static struct imsgev	*iev_rde;
+static struct imsgbuf	*imsg_ospfe;
+static struct imsgbuf	*imsg_rde;
 char			*conffile;
 
 pid_t			 ospfe_pid = 0;
@@ -257,27 +260,12 @@ main(int argc, char *argv[])
 	close(pipe_ospfe2rde[0]);
 	close(pipe_ospfe2rde[1]);
 
-	if ((iev_ospfe = malloc(sizeof(struct imsgev))) == NULL ||
-	    (iev_rde = malloc(sizeof(struct imsgev))) == NULL)
+	if ((imsg_ospfe = imsgev_new(pipe_parent2ospfe[0],
+	    main_dispatch_ospfe, ospfd_dispatch_error, NULL)) == NULL ||
+	    (imsg_rde = imsgev_new(pipe_parent2rde[0],
+	    main_dispatch_rde, ospfd_dispatch_error, NULL)) == NULL)
 		fatal(NULL);
-	if (imsgbuf_init(&iev_ospfe->ibuf, pipe_parent2ospfe[0]) == -1)
-		fatal(NULL);
-	imsgbuf_allow_fdpass(&iev_ospfe->ibuf);
-	iev_ospfe->handler = main_dispatch_ospfe;
-	if (imsgbuf_init(&iev_rde->ibuf, pipe_parent2rde[0]) == -1)
-		fatal(NULL);
-	iev_rde->handler = main_dispatch_rde;
-
-	/* setup event handler */
-	iev_ospfe->events = EV_READ;
-	event_set(&iev_ospfe->ev, iev_ospfe->ibuf.fd, iev_ospfe->events,
-	    iev_ospfe->handler, iev_ospfe);
-	event_add(&iev_ospfe->ev, NULL);
-
-	iev_rde->events = EV_READ;
-	event_set(&iev_rde->ev, iev_rde->ibuf.fd, iev_rde->events,
-	    iev_rde->handler, iev_rde);
-	event_add(&iev_rde->ev, NULL);
+	imsgbuf_allow_fdpass(imsg_ospfe);
 
 	if ((control_fd = control_init(ospfd_conf->csock)) == -1)
 		fatalx("control socket setup failed");
@@ -313,12 +301,6 @@ ospfd_shutdown(void)
 	int			 status;
 	struct redistribute	*r;
 
-	/* close pipes */
-	imsgbuf_clear(&iev_ospfe->ibuf);
-	close(iev_ospfe->ibuf.fd);
-	imsgbuf_clear(&iev_rde->ibuf);
-	close(iev_rde->ibuf.fd);
-
 	control_cleanup();
 	while ((r = SIMPLEQ_FIRST(&ospfd_conf->redist_list)) != NULL) {
 		SIMPLEQ_REMOVE_HEAD(&ospfd_conf->redist_list, entry);
@@ -326,6 +308,9 @@ ospfd_shutdown(void)
 	}
 	kr_shutdown();
 	carp_demote_shutdown();
+
+	imsgev_free(imsg_ospfe);
+	imsgev_free(imsg_rde);
 
 	log_debug("waiting for children to terminate");
 	do {
@@ -339,8 +324,6 @@ ospfd_shutdown(void)
 			    "ospf engine", WTERMSIG(status));
 	} while (pid != -1 || (pid == -1 && errno == EINTR));
 
-	free(iev_ospfe);
-	free(iev_rde);
 	free(ospfd_conf);
 
 	log_info("terminating");
@@ -349,199 +332,122 @@ ospfd_shutdown(void)
 
 /* imsg handling */
 void
-main_dispatch_ospfe(int fd, short event, void *bula)
+main_dispatch_ospfe(struct imsg *imsg, void *arg)
 {
-	struct imsgev		*iev = bula;
-	struct imsgbuf		*ibuf;
-	struct imsg		 imsg;
+	uint32_t		 type;
 	struct demote_msg	 dmsg;
-	ssize_t			 n;
-	int			 shut = 0, verbose;
+	char			 ifname[IFNAMSIZ];
+	int			 verbose;
 
-	ibuf = &iev->ibuf;
-
-	if (event & EV_READ) {
-		if ((n = imsgbuf_read(ibuf)) == -1)
-			fatal("imsgbuf_read error");
-		if (n == 0)	/* connection closed */
-			shut = 1;
-	}
-	if (event & EV_WRITE) {
-		if (imsgbuf_write(ibuf) == -1) {
-			if (errno == EPIPE)	/* connection closed */
-				shut = 1;
-			else
-				fatal("imsgbuf_write");
-		}
-	}
-
-	for (;;) {
-		if ((n = imsg_get(ibuf, &imsg)) == -1)
-			fatal("imsg_get");
-
-		if (n == 0)
-			break;
-
-		switch (imsg.hdr.type) {
-		case IMSG_CTL_RELOAD:
-			if (ospf_reload() == -1)
-				log_warnx("configuration reload failed");
-			else
-				log_debug("configuration reloaded");
-			break;
-		case IMSG_CTL_FIB_COUPLE:
-			kr_fib_couple();
-			break;
-		case IMSG_CTL_FIB_DECOUPLE:
-			kr_fib_decouple();
-			break;
-		case IMSG_CTL_FIB_RELOAD:
-			kr_fib_reload();
-			break;
-		case IMSG_CTL_KROUTE:
-		case IMSG_CTL_KROUTE_ADDR:
-			kr_show_route(&imsg);
-			break;
-		case IMSG_CTL_IFINFO:
-			if (imsg.hdr.len == IMSG_HEADER_SIZE)
-				kr_ifinfo(NULL, imsg.hdr.pid);
-			else if (imsg.hdr.len == IMSG_HEADER_SIZE + IFNAMSIZ)
-				kr_ifinfo(imsg.data, imsg.hdr.pid);
-			else
-				log_warnx("IFINFO request with wrong len");
-			break;
-		case IMSG_DEMOTE:
-			if (imsg.hdr.len - IMSG_HEADER_SIZE != sizeof(dmsg))
-				fatalx("invalid size of OE request");
-			memcpy(&dmsg, imsg.data, sizeof(dmsg));
-			carp_demote_set(dmsg.demote_group, dmsg.level);
-			break;
-		case IMSG_CTL_LOG_VERBOSE:
-			/* already checked by ospfe */
-			memcpy(&verbose, imsg.data, sizeof(verbose));
+	type = imsg_get_type(imsg);
+	switch (type) {
+	case IMSG_CTL_RELOAD:
+		if (ospf_reload() == -1)
+			log_warnx("configuration reload failed");
+		else
+			log_debug("configuration reloaded");
+		break;
+	case IMSG_CTL_FIB_COUPLE:
+		kr_fib_couple();
+		break;
+	case IMSG_CTL_FIB_DECOUPLE:
+		kr_fib_decouple();
+		break;
+	case IMSG_CTL_FIB_RELOAD:
+		kr_fib_reload();
+		break;
+	case IMSG_CTL_KROUTE:
+	case IMSG_CTL_KROUTE_ADDR:
+		kr_show_route(imsg);
+		break;
+	case IMSG_CTL_IFINFO:
+		if (imsg_get_len(imsg) == 0)
+			kr_ifinfo(NULL, imsg_get_pid(imsg));
+		else if (imsg_get_len(imsg) != IFNAMSIZ ||
+		    imsg_get_strbuf(imsg, ifname, sizeof(ifname)) == -1)
+			log_warnx("bad IFINFO request");
+		else
+			kr_ifinfo(ifname, imsg_get_pid(imsg));
+		break;
+	case IMSG_DEMOTE:
+		if (imsg_get_len(imsg) != sizeof(dmsg) ||
+		    imsg_get_strbuf(imsg, dmsg.demote_group,
+		    sizeof(dmsg.demote_group)) == -1 ||
+		    imsg_get_buf(imsg, &dmsg.level, sizeof(dmsg.level)) == -1)
+			fatalx("bad demote request from OE");
+		carp_demote_set(dmsg.demote_group, dmsg.level);
+		break;
+	case IMSG_CTL_LOG_VERBOSE:
+		if (imsg_get_data(imsg, &verbose, sizeof(verbose)) == -1)
+			log_warn("wrong imsg len");
+		else
 			log_setverbose(verbose);
-			break;
-		default:
-			log_debug("main_dispatch_ospfe: error handling imsg %d",
-			    imsg.hdr.type);
-			break;
-		}
-		imsg_free(&imsg);
-	}
-	if (!shut)
-		imsg_event_add(iev);
-	else {
-		/* this pipe is dead, so remove the event handler */
-		event_del(&iev->ev);
-		event_loopexit(NULL);
+		break;
+	default:
+		log_debug("main_dispatch_ospfe: error handling imsg %d",
+		    type);
+		break;
 	}
 }
 
 void
-main_dispatch_rde(int fd, short event, void *bula)
+main_dispatch_rde(struct imsg *imsg, void *arg)
 {
-	struct imsgev	*iev = bula;
-	struct imsgbuf  *ibuf;
-	struct imsg	 imsg;
-	ssize_t		 n;
-	int		 count, shut = 0;
+	uint32_t	type;
 
-	ibuf = &iev->ibuf;
-
-	if (event & EV_READ) {
-		if ((n = imsgbuf_read(ibuf)) == -1)
-			fatal("imsgbuf_read error");
-		if (n == 0)	/* connection closed */
-			shut = 1;
+	type = imsg_get_type(imsg);
+	switch (type) {
+	case IMSG_KROUTE_CHANGE:
+		if (kr_change(imsg))
+			log_warn("main_dispatch_rde: error changing route");
+		break;
+	case IMSG_KROUTE_DELETE:
+		if (kr_delete(imsg))
+			log_warn("main_dispatch_rde: error deleting route");
+		break;
+	default:
+		log_debug("main_dispatch_rde: error handling imsg %d", type);
+		break;
 	}
-	if (event & EV_WRITE) {
-		if (imsgbuf_write(ibuf) == -1) {
-			if (errno == EPIPE)	/* connection closed */
-				shut = 1;
-			else
-				fatal("imsgbuf_write");
-		}
-	}
+}
 
-	for (;;) {
-		if ((n = imsg_get(ibuf, &imsg)) == -1)
-			fatal("imsg_get");
+void
+ospfd_dispatch_error(struct imsgbuf *ibuf, void *arg, short event, int error)
+{
+	const char *dir, *err = "connection closed";
 
-		if (n == 0)
-			break;
+	if (event & EV_READ)
+		dir = "imsg read";
+	else
+		dir = "imsg write";
 
-		switch (imsg.hdr.type) {
-		case IMSG_KROUTE_CHANGE:
-			count = (imsg.hdr.len - IMSG_HEADER_SIZE) /
-			    sizeof(struct kroute);
-			if (kr_change(imsg.data, count))
-				log_warn("main_dispatch_rde: error changing "
-				    "route");
-			break;
-		case IMSG_KROUTE_DELETE:
-			if (kr_delete(imsg.data))
-				log_warn("main_dispatch_rde: error deleting "
-				    "route");
-			break;
-		default:
-			log_debug("main_dispatch_rde: error handling imsg %d",
-			    imsg.hdr.type);
-			break;
-		}
-		imsg_free(&imsg);
-	}
-	if (!shut)
-		imsg_event_add(iev);
-	else {
-		/* this pipe is dead, so remove the event handler */
-		event_del(&iev->ev);
-		event_loopexit(NULL);
-	}
+	if (error)
+		err = strerror(error);
+	log_warnx("%s: %s", dir, err);
+
+	/* this pipe is dead, exit asap, cleanup is done there */
+	event_loopexit(NULL);
 }
 
 void
 main_imsg_compose_ospfe(int type, pid_t pid, void *data, u_int16_t datalen)
 {
-	if (iev_ospfe)
-		imsg_compose_event(iev_ospfe, type, 0, pid, -1, data, datalen);
+	if (imsg_ospfe)
+		imsg_compose(imsg_ospfe, type, 0, pid, -1, data, datalen);
 }
 
 void
 main_imsg_compose_ospfe_fd(int type, pid_t pid, int fd)
 {
-	if (iev_ospfe)
-		imsg_compose_event(iev_ospfe, type, 0, pid, fd, NULL, 0);
+	if (imsg_ospfe)
+		imsg_compose(imsg_ospfe, type, 0, pid, fd, NULL, 0);
 }
 
 void
 main_imsg_compose_rde(int type, pid_t pid, void *data, u_int16_t datalen)
 {
-	if (iev_rde)
-		imsg_compose_event(iev_rde, type, 0, pid, -1, data, datalen);
-}
-
-void
-imsg_event_add(struct imsgev *iev)
-{
-	iev->events = EV_READ;
-	if (imsgbuf_queuelen(&iev->ibuf) > 0)
-		iev->events |= EV_WRITE;
-
-	event_del(&iev->ev);
-	event_set(&iev->ev, iev->ibuf.fd, iev->events, iev->handler, iev);
-	event_add(&iev->ev, NULL);
-}
-
-int
-imsg_compose_event(struct imsgev *iev, u_int16_t type, u_int32_t peerid,
-    pid_t pid, int fd, void *data, u_int16_t datalen)
-{
-	int	ret;
-
-	if ((ret = imsg_compose(&iev->ibuf, type, peerid,
-	    pid, fd, data, datalen)) != -1)
-		imsg_event_add(iev);
-	return (ret);
+	if (imsg_rde)
+		imsg_compose(imsg_rde, type, 0, pid, -1, data, datalen);
 }
 
 int
@@ -550,7 +456,7 @@ ospf_redistribute(struct kroute *kr, u_int32_t *metric)
 	struct in_addr		 addr;
 	struct kif		*kif;
 	struct redistribute	*r;
-	int		 	 is_default, depend_ok;
+	int			 is_default, depend_ok;
 
 	bzero(&addr, sizeof(addr));
 
@@ -636,6 +542,93 @@ ospf_redistribute(struct kroute *kr, u_int32_t *metric)
 	return (0);
 }
 
+struct ospfd_conf *
+ospf_conf_txsan(const struct ospfd_conf *xconf)
+{
+	static struct ospfd_conf tx_xconf;
+
+	memset(&tx_xconf, 0, sizeof(tx_xconf));
+
+	tx_xconf.rtr_id = xconf->rtr_id;
+	tx_xconf.opts = xconf->opts;
+	tx_xconf.spf_delay = xconf->spf_delay;
+	tx_xconf.spf_hold_time = xconf->spf_hold_time;
+	tx_xconf.uptime = xconf->uptime;
+	tx_xconf.spf_state = xconf->spf_state;
+	tx_xconf.ospf_socket = xconf->ospf_socket;
+	tx_xconf.flags = xconf->flags;
+	tx_xconf.redist_label_or_prefix = xconf->redist_label_or_prefix;
+	tx_xconf.rfc1583compat = xconf->rfc1583compat;
+	tx_xconf.border = xconf->border;
+	tx_xconf.redistribute = xconf->redistribute;
+	tx_xconf.fib_priority = xconf->fib_priority;
+	tx_xconf.rdomain = xconf->rdomain;
+
+	return (&tx_xconf);
+}
+
+struct redistribute *
+ospf_redistribute_txsan(const struct redistribute *r)
+{
+	static struct redistribute tx_r;
+
+	memset(&tx_r, 0, sizeof(tx_r));
+
+	tx_r.addr = r->addr;
+	tx_r.mask = r->mask;
+	tx_r.metric = r->metric;
+	tx_r.label = r->label;
+	tx_r.type = r->type;
+	memcpy(tx_r.dependon, r->dependon, sizeof(tx_r.dependon));
+
+	return (&tx_r);
+}
+
+struct iface *
+iface_txsan(const struct iface *iface)
+{
+	static struct iface tx_iface;
+
+	memset(&tx_iface, 0, sizeof(tx_iface));
+
+	memcpy(tx_iface.name, iface->name, sizeof(tx_iface.name));
+	memcpy(tx_iface.demote_group, iface->demote_group,
+	    sizeof(iface->demote_group));
+	memcpy(tx_iface.dependon, iface->dependon, sizeof(tx_iface.dependon));
+	memcpy(tx_iface.auth_key, iface->auth_key, sizeof(tx_iface.auth_key));
+	tx_iface.addr = iface->addr;
+	tx_iface.dst = iface->dst;
+	tx_iface.mask = iface->mask;
+	tx_iface.abr_id = iface->abr_id;
+
+	tx_iface.baudrate = iface->baudrate;
+	tx_iface.dead_interval = iface->dead_interval;
+	tx_iface.fast_hello_interval = iface->fast_hello_interval;
+	tx_iface.ls_ack_cnt = iface->ls_ack_cnt;
+	tx_iface.crypt_seq_num = iface->crypt_seq_num;
+	tx_iface.uptime = iface->uptime;
+	tx_iface.ifindex = iface->ifindex;
+	tx_iface.rdomain = iface->rdomain;
+	tx_iface.fd = iface->fd;
+	tx_iface.state = iface->state;
+	tx_iface.mtu = iface->mtu;
+	tx_iface.depend_ok = iface->depend_ok;
+	tx_iface.flags = iface->flags;
+	tx_iface.transmit_delay = iface->transmit_delay;
+	tx_iface.hello_interval = iface->hello_interval;
+	tx_iface.rxmt_interval = iface->rxmt_interval;
+	tx_iface.metric = iface->metric;
+	tx_iface.type = iface->type;
+	tx_iface.auth_type = iface->auth_type;
+	tx_iface.if_type = iface->if_type;
+	tx_iface.auth_keyid = iface->auth_keyid;
+	tx_iface.linkstate = iface->linkstate;
+	tx_iface.priority = iface->priority;
+	tx_iface.passive = iface->passive;
+
+	return (&tx_iface);
+}
+
 int
 ospf_reload(void)
 {
@@ -648,8 +641,8 @@ ospf_reload(void)
 		return (-1);
 
 	/* No router-id was specified, keep existing value */
-        if (xconf->rtr_id.s_addr == 0)
-                xconf->rtr_id.s_addr = ospfd_conf->rtr_id.s_addr;
+	if (xconf->rtr_id.s_addr == 0)
+		xconf->rtr_id.s_addr = ospfd_conf->rtr_id.s_addr;
 
 	/* Abort the reload if rtr_id changed */
 	if (ospfd_conf->rtr_id.s_addr != xconf->rtr_id.s_addr) {
@@ -658,25 +651,27 @@ ospf_reload(void)
 	}
 
 	/* send config to childs */
-	if (ospf_sendboth(IMSG_RECONF_CONF, xconf, sizeof(*xconf)) == -1)
+	if (ospf_sendboth(IMSG_RECONF_CONF, ospf_conf_txsan(xconf),
+	    sizeof(*xconf)) == -1)
 		return (-1);
 
 	/* send interfaces */
 	LIST_FOREACH(area, &xconf->area_list, entry) {
-		if (ospf_sendboth(IMSG_RECONF_AREA, area, sizeof(*area)) == -1)
+		if (ospf_sendboth(IMSG_RECONF_AREA, area_txsan(area),
+		    sizeof(*area)) == -1)
 			return (-1);
 
 		SIMPLEQ_FOREACH(r, &area->redist_list, entry) {
-			main_imsg_compose_rde(IMSG_RECONF_REDIST, 0, r,
-			    sizeof(*r));
+			main_imsg_compose_rde(IMSG_RECONF_REDIST, 0,
+			    ospf_redistribute_txsan(r), sizeof(*r));
 		}
 		LIST_FOREACH(iface, &area->iface_list, entry) {
-			if (ospf_sendboth(IMSG_RECONF_IFACE, iface,
+			if (ospf_sendboth(IMSG_RECONF_IFACE, iface_txsan(iface),
 			    sizeof(*iface)) == -1)
 				return (-1);
 			if (iface->auth_type == AUTH_CRYPT)
 				if (md_list_send(&iface->auth_md_list,
-				    iev_ospfe) == -1)
+				    imsg_ospfe) == -1)
 					return (-1);
 		}
 	}
@@ -693,9 +688,9 @@ ospf_reload(void)
 int
 ospf_sendboth(enum imsg_type type, void *buf, u_int16_t len)
 {
-	if (imsg_compose_event(iev_ospfe, type, 0, 0, -1, buf, len) == -1)
+	if (imsg_compose(imsg_ospfe, type, 0, 0, -1, buf, len) == -1)
 		return (-1);
-	if (imsg_compose_event(iev_rde, type, 0, 0, -1, buf, len) == -1)
+	if (imsg_compose(imsg_rde, type, 0, 0, -1, buf, len) == -1)
 		return (-1);
 	return (0);
 }
@@ -898,8 +893,7 @@ merge_interfaces(struct area *a, struct area *xa)
 		md_list_clr(&i->auth_md_list);
 		md_list_copy(&i->auth_md_list, &xi->auth_md_list);
 
-		strlcpy(i->dependon, xi->dependon,
-		        sizeof(i->dependon));
+		strlcpy(i->dependon, xi->dependon, sizeof(i->dependon));
 		i->depend_ok = xi->depend_ok;
 
 		if (i->passive != xi->passive) {

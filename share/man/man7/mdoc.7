@@ -1,6 +1,6 @@
-.\" $OpenBSD: mdoc.7,v 1.192 2025/08/19 14:08:41 schwarze Exp $
+.\" $OpenBSD: mdoc.7,v 1.198 2026/09/19 13:29:58 schwarze Exp $
 .\"
-.\" Copyright (c) 2010-2021, 2024, 2025 Ingo Schwarze <schwarze@openbsd.org>
+.\" Copyright (c) 2010-2021, 2024-2026 Ingo Schwarze <schwarze@openbsd.org>
 .\" Copyright (c) 2009, 2010, 2011 Kristaps Dzonsons <kristaps@bsd.lv>
 .\"
 .\" Permission to use, copy, modify, and distribute this software for any
@@ -15,7 +15,7 @@
 .\" ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 .\" OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 .\"
-.Dd $Mdocdate: August 19 2025 $
+.Dd $Mdocdate: September 19 2026 $
 .Dt MDOC 7
 .Os
 .Sh NAME
@@ -23,19 +23,19 @@
 .Nd semantic markup language for formatting manual pages
 .Sh DESCRIPTION
 The
-.Nm mdoc
+.Nm  mdoc
 language supports authoring of manual pages for the
-.Xr man 1
+.Xr  man 1
 utility by allowing semantic annotations of words, phrases,
 page sections and complete manual pages.
 Such annotations are used by formatting tools to achieve a uniform
 presentation across all manuals written in
-.Nm ,
+.Nm  mdoc ,
 and to support hyperlinking if supported by the output medium.
 .Pp
 This reference document describes the structure of manual pages
 and the syntax and usage of the
-.Nm
+.Nm  mdoc
 language.
 The reference implementation of a parsing and formatting tool is
 .Xr mandoc 1 ;
@@ -44,7 +44,7 @@ the
 section describes compatibility with other implementations.
 .Pp
 In an
-.Nm
+.Nm  mdoc
 document, lines beginning with the control character
 .Sq \&.
 are called
@@ -69,9 +69,9 @@ Text lines are interpreted within the current state.
 .Ed
 .Pp
 Many aspects of the basic syntax of the
-.Nm
+.Nm  mdoc
 language are based on the
-.Xr roff 7
+.Xr  roff 7
 language; see the
 .Em LANGUAGE SYNTAX
 and
@@ -81,15 +81,15 @@ sections in the
 manual for details, in particular regarding
 comments, escape sequences, whitespace, and quoting.
 However, using
-.Xr roff 7
+.Xr  roff 7
 requests in
-.Nm
+.Nm  mdoc
 documents is discouraged;
 .Xr mandoc 1
 supports some of them merely for backward compatibility.
 .Sh MANUAL STRUCTURE
 A well-formed
-.Nm
+.Nm  mdoc
 document consists of a document prologue followed by one or more
 sections.
 .Pp
@@ -114,7 +114,7 @@ and
 sections, although this varies between manual sections.
 .Pp
 The following is a well-formed skeleton
-.Nm
+.Nm  mdoc
 file for a utility
 .Qq progname :
 .Bd -literal -offset indent
@@ -163,7 +163,7 @@ utility processes files ...
 .Ed
 .Pp
 The sections in an
-.Nm
+.Nm  mdoc
 document are conventionally ordered as they appear above.
 Sections should be composed as follows:
 .Bl -ohang -offset Ds
@@ -358,7 +358,7 @@ This section documents the
 command exit status for section 1, 6, and 8 utilities.
 Historically, this information was described in
 .Em DIAGNOSTICS ,
-a practise that is now discouraged.
+a practice that is now discouraged.
 .Pp
 See
 .Ic \&Ex .
@@ -375,7 +375,7 @@ userland programs to the standard error output.
 .Pp
 Historically, this section was used in place of
 .Em EXIT STATUS
-for manuals in sections 1, 6, and 8; however, this practise is
+for manuals in sections 1, 6, and 8; however, this practice is
 discouraged.
 .Pp
 See
@@ -799,14 +799,14 @@ justification than the one used by the surrounding text.
 They may contain both macro lines and text lines.
 By default, a display block is preceded by a vertical space.
 .Pp
-The
+The display
 .Ar type
-must be one of the following:
+is mandatory and must be specified first:
 .Bl -tag -width 13n -offset indent
 .It Fl centered
 Produce one output line from each input line, and center-justify each line.
 Using this display type is not recommended; many
-.Nm
+.Nm  mdoc
 implementations render it poorly.
 .It Fl filled
 Change the positions of line breaks to fill each line, and left- and
@@ -827,46 +827,20 @@ but using the same font as for normal text, which is a variable width font
 if supported by the output device.
 .El
 .Pp
-The
-.Ar type
-must be provided first.
 Additional arguments may follow:
 .Bl -tag -width 13n -offset indent
 .It Fl offset Ar width
 Indent the display by the
-.Ar width ,
-which may be one of the following:
-.Bl -item
-.It
-One of the pre-defined strings
-.Cm indent ,
-the width of a standard indentation (six constant width characters);
-.Cm indent-two ,
-twice
-.Cm indent ;
-.Cm left ,
-which has no effect;
-.Cm right ,
-which justifies to the right margin; or
-.Cm center ,
-which aligns around an imagined center axis.
-.It
-A macro invocation, which selects a predefined width
-associated with that macro.
-The most popular is the imaginary macro
-.Ar \&Ds ,
-which resolves to
-.Sy 6n .
-.It
-A scaling width as described in
-.Xr roff 7 .
-.It
-An arbitrary string, which indents by the length of this string.
-.El
-.Pp
-When the argument is missing,
-.Fl offset
-is ignored.
+.Ar width .
+The default is
+.Cm 0n ,
+i.e. no indentation.
+If an indentation is desired, the form
+.Fl offset Cm indent
+is recommended for most use cases.
+For details, see
+.Sx WIDTH SPECIFICATIONS
+below.
 .It Fl compact
 Do not assert vertical space before the display.
 .El
@@ -944,34 +918,11 @@ Doing so will clobber the right margin.
 Begin a list.
 Lists consist of items specified using the
 .Ic \&It
-macro, containing a head or a body or both.
+macro, each containing a head or a body or both.
 .Pp
 The list
 .Ar type
 is mandatory and must be specified first.
-The
-.Fl width
-and
-.Fl offset
-arguments accept macro names as described for
-.Ic \&Bd
-.Fl offset ,
-scaling widths as described in
-.Xr roff 7 ,
-or use the length of the given string.
-The
-.Fl offset
-is a global indentation for the whole list, affecting both item heads
-and bodies.
-For those list types supporting it, the
-.Fl width
-argument requests an additional indentation of item bodies,
-to be added to the
-.Fl offset .
-Unless the
-.Fl compact
-argument is specified, list entries are separated by vertical space.
-.Pp
 The following list types are commonly used:
 .Bl -tag -width 12n -offset indent
 .It Fl bullet
@@ -980,7 +931,8 @@ of each item.
 Item bodies start on the same output line as the bullet
 and are indented according to the
 .Fl width
-argument.
+argument, which defaults to
+.Cm 2n .
 .It Fl column
 A columnated list.
 The
@@ -1027,10 +979,17 @@ starting at 1.
 .It Fl tag
 Item bodies are indented according to the
 .Fl width
-argument.
+argument, which defaults to
+.Cm 6n .
 When an item head fits inside the indentation, the item body follows
 this head on the same output line.
 Otherwise, the body starts on the output line following the head.
+By convention and to achieve a consistent layout, using
+.Fl tag Fl width Cm \&Ds
+is recommended unless there are specific reasons to use a different width.
+In ERRORS sections,
+.Fl tag Fl width Cm \&Er
+is conventionally used.
 .El
 .Pp
 The following list types are rarely useful:
@@ -1061,6 +1020,34 @@ Item bodies start on the line following item heads and are not indented.
 The
 .Fl width
 argument is ignored.
+.El
+.Pp
+Additional arguments may follow:
+.Bl -tag -width 12n -offset indent
+.It Fl offset Ar val
+A global indentation for the whole list, affecting both item heads and bodies.
+The default is
+.Cm 0n ,
+i.e. no indentation.
+For most cases where a global indentation is desired,
+.Fl offset Cm indent
+is recommended.
+For details, see
+.Sx WIDTH SPECIFICATIONS
+below.
+.It Fl width Ar val
+An additional indentation of item bodies,
+to be added to the
+.Fl offset .
+The default value depends on the list
+.Ar type ,
+and some types ignore this argument.
+For details, see
+.Sx WIDTH SPECIFICATIONS
+below.
+.It Fl compact
+Unless this argument is specified,
+list entries are preceded by vertical space.
 .El
 .Pp
 Lists may be nested within lists and displays.
@@ -1179,15 +1166,24 @@ This denotes strings accepted by
 .Xr config 8 .
 It is most often used in section 4 manual pages.
 .Pp
+In
+.Fx ,
+it is also used for device hints, loader tunables, and
+.Xr sysctl 8
+nodes in the
+.Em SYNOPSIS
+section.
+.Pp
 Examples:
 .Dl \&.Cd device le0 at scode?
+.Dl \&.Cd kern.vty=vt \e" FreeBSD
 .Pp
 .Em Remarks :
 this macro is commonly abused by using quoted literals to retain
 whitespace and align consecutive
 .Ic \&Cd
 declarations.
-This practise is discouraged.
+This practice is discouraged.
 .Tg Cm
 .It Ic \&Cm Ar keyword ...
 Command modifiers.
@@ -1235,7 +1231,7 @@ Does not have any tail arguments.
 Document date for display in the page footer,
 by convention the date of the last change.
 This is the mandatory first macro of any
-.Nm
+.Nm  mdoc
 manual.
 .Pp
 The
@@ -1260,7 +1256,7 @@ the special string
 can be given as an argument.
 .It
 The traditional, purely numeric
-.Xr man 7
+.Xr  man 7
 format
 .Ar year Ns \(en Ns Ar month Ns \(en Ns Ar day
 is accepted, too.
@@ -1329,7 +1325,7 @@ and
 .It Ic \&Dt Ar TITLE section Op Ar arch
 Document title for display in the page header.
 This is the mandatory second macro of any
-.Nm
+.Nm  mdoc
 file.
 .Pp
 Its arguments are as follows:
@@ -1854,7 +1850,7 @@ block macro or by literal tab characters.
 .Pp
 Using literal tabs is strongly discouraged because they are very
 hard to use correctly and
-.Nm
+.Nm  mdoc
 code using them is very hard to read.
 In particular, a blank character is syntactically significant
 before and after the literal tab character.
@@ -1972,7 +1968,7 @@ macro technically accepts child macros and terminates with a subsequent
 .Ic \&Sh
 invocation.
 Do not assume this behaviour: some
-.Xr whatis 1
+.Xr  whatis 1
 database generators are not smart enough to parse more than the line
 arguments and will display macros verbatim.
 .Pp
@@ -2111,7 +2107,7 @@ See also
 .Tg Os
 .It Ic \&Os Op Ar footer text
 The mandatory third macro of every
-.Nm
+.Nm  mdoc
 file.
 Usually, do not specify any arguments,
 in particular not the operating system name and/or version.
@@ -2145,7 +2141,7 @@ instead; with
 both have the same effect.
 .Pp
 Historical
-.Nm
+.Nm  mdoc
 packages described it as
 .Dq "old function type (FORTRAN)" .
 .Tg Ox
@@ -2787,7 +2783,7 @@ macro or the body of a partial-implicit block macro
 beyond the end of the input line.
 This macro originally existed to work around the 9-argument limit
 of historic
-.Xr roff 7 .
+.Xr  roff 7 .
 .Tg Xr
 .It Ic \&Xr Ar name section
 Link to another manual
@@ -2803,6 +2799,68 @@ Examples:
 .Dl \&.Xr mandoc 1
 .Dl \&.Xr mandoc 1 \&;
 .Dl \&.Xr mandoc 1 \&Ns s behaviour
+.El
+.Sh WIDTH SPECIFICATIONS
+On
+.Ic \&Bd
+and
+.Ic \&Bl
+macro lines,
+.Fl offset
+and
+.Fl width
+accept arguments of the following forms:
+.Bl -bullet
+.It
+The string
+.Cm \&Ds ,
+which has the same effect as
+.Cm 6n .
+.It
+The name of any
+.Nm  mdoc
+macro, which selects a default width associated with that macro.
+Using this form is not recommended outside the ERRORS section.
+.It
+A scaling width as documented in the
+.Xr roff 7
+manual.
+Use this sparingly; relying on the default widths usually results in
+a more uniform appearance of the document, but occasionally, reducing
+widths can make sense, for example in nested lists and in lists
+with very long item bodies.
+.El
+.Pp
+In addition,
+.Fl offset
+supports the following forms:
+.Bl -bullet
+.It
+The string
+.Cm left ,
+which has the same effect as
+.Cm 0n .
+This is the default.
+.It
+The string
+.Cm indent ,
+which has the same effect as
+.Cm 6n ,
+or if the
+.Xr mandoc 1
+.Fl O Cm indent
+command line option is used, the argument of that option plus one.
+Using
+.Fl offset Cm indent
+is recommended for most cases where global indentation is desired.
+.It
+The string
+.Cm indent-two ,
+which produces two times the indentation of
+.Cm indent .
+Using this form is not recommended because it usually wastes too much space.
+.It
+For any other string, the string length of that string is used.
 .El
 .Sh MACRO SYNTAX
 The syntax of a macro depends on its classification.
@@ -3185,20 +3243,20 @@ sentence, for example when an abbreviation happens to occur
 at the end of a text or macro input line.
 .Ss Font handling
 In
-.Nm
+.Nm  mdoc
 documents, usage of semantic markup is recommended in order to have
 proper fonts automatically selected; only when no fitting semantic markup
 is available, consider falling back to
 .Sx Physical markup
 macros.
 Whenever any
-.Nm
+.Nm  mdoc
 macro switches the
-.Xr roff 7
+.Xr  roff 7
 font mode, it will automatically restore the previous font when exiting
 its scope.
 Manually switching the font using the
-.Xr roff 7
+.Xr  roff 7
 .Ql \ef
 font escape sequences is never required.
 .Sh COMPATIBILITY
@@ -3222,8 +3280,7 @@ can only be called by other macros, but not at the beginning of a line.
 and
 .Sq \eF
 .Pq font family face
-.Sx Text Decoration
-escapes behave irregularly when specified within line-macro scopes.
+escape sequences behave irregularly when specified within line-macro scopes.
 .It
 Negative scaling units return to prior lines.
 Instead, mandoc truncates them to zero.
@@ -3278,7 +3335,7 @@ contained in the
 package documents exactly the same language in a somewhat different style.
 .Sh HISTORY
 The
-.Nm
+.Nm  mdoc
 language first appeared as a troff macro package in
 .Bx 4.4 .
 It was later significantly updated by Werner Lemberg and Ruslan Ermilov
@@ -3288,7 +3345,7 @@ The standalone implementation that is part of the
 utility written by Kristaps Dzonsons appeared in
 .Ox 4.6 .
 .Sh AUTHORS
-The
+This
 .Nm
 reference was written by
 .An Kristaps Dzonsons Aq Mt kristaps@bsd.lv .

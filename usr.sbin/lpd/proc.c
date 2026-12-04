@@ -1,4 +1,4 @@
-/*	$OpenBSD: proc.c,v 1.7 2024/11/21 13:34:51 claudio Exp $	*/
+/*	$OpenBSD: proc.c,v 1.9 2026/09/06 18:58:10 deraadt Exp $	*/
 
 /*
  * Copyright (c) 2017 Eric Faurot <eric@openbsd.org>
@@ -102,7 +102,7 @@ proc_bypid(pid_t pid)
 }
 
 struct imsgproc *
-proc_exec(int type, char **argv)
+proc_exec(int type, char *execpath, char **argv)
 {
 	struct imsgproc *p;
 	int sp[2];
@@ -142,8 +142,8 @@ proc_exec(int type, char **argv)
 	if (closefrom(4) == -1)
 		fatal("%s: closefrom", __func__);
 
-	execvp(argv[0], argv);
-	fatal("%s: execvp: %s", __func__, argv[0]);
+	execv(execpath, argv);
+	fatal("%s: execv: %s", __func__, execpath);
 }
 
 struct imsgproc *
@@ -277,7 +277,7 @@ proc_dispatch(int fd, short event, void *arg)
 {
 	struct imsgproc	*p = arg;
 	struct imsg	 imsg;
-	ssize_t		 n;
+	int		 n;
 
 	p->events = 0;
 
@@ -307,8 +307,8 @@ proc_dispatch(int fd, short event, void *arg)
 	}
 
 	for (;;) {
-		if ((n = imsg_get(&p->imsgbuf, &imsg)) == -1) {
-			log_warn("%s: imsg_get", __func__);
+		if ((n = imsgbuf_get(&p->imsgbuf, &imsg)) == -1) {
+			log_warn("%s: imsgbuf_get", __func__);
 			proc_callback(p, NULL);
 			return;
 		}

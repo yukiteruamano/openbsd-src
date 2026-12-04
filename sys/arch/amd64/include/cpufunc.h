@@ -1,4 +1,4 @@
-/*	$OpenBSD: cpufunc.h,v 1.47 2025/12/30 03:19:15 jsg Exp $	*/
+/*	$OpenBSD: cpufunc.h,v 1.49 2026/11/08 17:48:20 hshoexer Exp $	*/
 /*	$NetBSD: cpufunc.h,v 1.3 2003/05/08 10:27:43 fvdl Exp $	*/
 
 /*-
@@ -311,13 +311,6 @@ wbinvd_on_all_cpus(void)
 	wbinvd();
 	return 0;
 }
-
-static inline int
-wbinvd_on_all_cpus_acked(void)
-{
-	wbinvd();
-	return 0;
-}
 #endif /* MULTIPROCESSOR */
 
 static __inline void
@@ -443,7 +436,7 @@ static __inline void
 vmgexit(void)
 {
 	/* rep; vmmcall encodes the vmgexit instruction */
-	__asm volatile("rep; vmmcall");
+	__asm volatile("rep; vmmcall" : : : "memory");
 }
 
 void amd64_errata(struct cpu_info *);

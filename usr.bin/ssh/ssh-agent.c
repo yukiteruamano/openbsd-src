@@ -1,4 +1,4 @@
-/* $OpenBSD: ssh-agent.c,v 1.329 2026/06/13 00:37:13 djm Exp $ */
+/* $OpenBSD: ssh-agent.c,v 1.341 2026/11/29 08:45:19 djm Exp $ */
 /*
  * Author: Tatu Ylonen <ylo@cs.hut.fi>
  * Copyright (c) 1995 Tatu Ylonen <ylo@cs.hut.fi>, Espoo, Finland
@@ -60,6 +60,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <util.h>
+#include <pwd.h>
 
 #include "xmalloc.h"
 #include "ssh.h"
@@ -96,8 +97,12 @@
 #define AGENT_MAX_SID_LEN		128
 /* Maximum number of destination constraints to accept on a key */
 #define AGENT_MAX_DEST_CONSTRAINTS	1024
+/* Maximum number of destination constraint hostkeys to hold across all keys */
+#define AGENT_MAX_DEST_CONSTRAINT_KEYS	16384
 /* Maximum number of associated certificate constraints to accept on a key */
 #define AGENT_MAX_EXT_CERTS		1024
+/* Maximum number of identities to hold; cf. MAX_AGENT_IDENTITIES in authfd.c */
+#define AGENT_MAX_IDENTITIES		2048
 /* Max length of username constraint */
 #define AGENT_USER_CONSTRAINT_MAX_LEN	256
 
@@ -163,16 +168,18 @@ pid_t cleanup_pid = 0;
 
 /* pathname and directory for AUTH_SOCKET */
 static char *socket_name;
-static char socket_dir[PATH_MAX];
+static char *socket_dir;
+static char *socket_dirspec;
 
 /* Pattern-list of allowed PKCS#11/Security key paths */
 static char *allowed_providers;
 
 /*
- * Allows PKCS11 providers or SK keys that use non-internal providers to
- * be added over a remote connection (identified by session-bind@openssh.com).
+ * Allows PKCS11 providers or SK keys to be added over a remote connection
+ * (identified by session-bind@openssh.com).
  */
-static int remote_add_provider;
+static int remote_add_p11;
+static int remote_add_fido;
 
 /* locking */
 #define LOCK_SIZE	32
@@ -371,13 +378,15 @@ match_key_hop(const char *tag, const struct sshkey *key,
 		if (dch->keys[i] == NULL)
 			return -1;
 		/* XXX logspam */
-		if ((fp = sshkey_fingerprint(dch->keys[i], SSH_FP_HASH_DEFAULT,
-		    SSH_FP_DEFAULT)) == NULL)
-			fatal_f("fingerprint failed");
-		debug3_f("%s: key %u: %s%s %s", tag, i,
-		    dch->key_is_ca[i] ? "CA " : "",
-		    sshkey_type(dch->keys[i]), fp);
-		free(fp);
+		if (log_level_get() >= SYSLOG_LEVEL_DEBUG3) {
+			if ((fp = sshkey_fingerprint(dch->keys[i],
+			    SSH_FP_HASH_DEFAULT, SSH_FP_DEFAULT)) == NULL)
+				fatal_f("fingerprint failed");
+			debug3_f("%s: key %u: %s%s %s", tag, i,
+			    dch->key_is_ca[i] ? "CA " : "",
+			    sshkey_type(dch->keys[i]), fp);
+			free(fp);
+		}
 		if (!sshkey_is_cert(key)) {
 			/* plain key */
 			if (dch->key_is_ca[i] ||
@@ -579,6 +588,38 @@ lookup_identity(struct sshkey *key)
 	return (NULL);
 }
 
+static size_t
+count_dest_constraint_keys(const struct dest_constraint *dcs, size_t ndcs)
+{
+	size_t i, ret = 0;
+
+	for (i = 0; i < ndcs; i++)
+		ret += (size_t)dcs[i].from.nkeys + dcs[i].to.nkeys;
+	return ret;
+}
+
+/*
+ * Check whether the hostkeys in 'dcs' (replacing those of the existing
+ * identity 'old', if not NULL) would exceed the total number of destination
+ * constraint hostkeys the agent is willing to hold across all identities.
+ * Returns 0 if within limits or -1 otherwise.
+ */
+static int
+check_dest_constraint_space(const struct dest_constraint *dcs, size_t ndcs,
+    const Identity *old)
+{
+	Identity *id;
+	size_t nkeys = count_dest_constraint_keys(dcs, ndcs);
+
+	TAILQ_FOREACH(id, &idtab->idlist, next) {
+		if (id == old)
+			continue;
+		nkeys += count_dest_constraint_keys(id->dest_constraints,
+		    id->ndest_constraints);
+	}
+	return nkeys <= AGENT_MAX_DEST_CONSTRAINT_KEYS ? 0 : -1;
+}
+
 /* Check confirmation of keysign request */
 static int
 confirm_key(Identity *id, const char *extra)
@@ -610,7 +651,7 @@ send_status_generic(SocketEntry *e, u_int code)
 static void
 send_status(SocketEntry *e, int success)
 {
-	return send_status_generic(e,
+	send_status_generic(e,
 	    success ? SSH_AGENT_SUCCESS : SSH_AGENT_FAILURE);
 }
 
@@ -879,6 +920,11 @@ process_sign_request2(SocketEntry *e)
 			   "to sign an unidentified signature");
 			goto send;
 		}
+		if (strlen(user) > AGENT_USER_CONSTRAINT_MAX_LEN) {
+			logit_f("refusing use of destination-constrained key: "
+			    "user name in signature request too long");
+			goto send;
+		}
 		/* XXX logspam */
 		debug_f("user=%s", user);
 		if (identity_permitted(id, e, user, &fwd_host, &dest_host) != 0)
@@ -1045,6 +1091,17 @@ process_remove_all_identities(SocketEntry *e)
 
 	/* Send success. */
 	send_status(e, 1);
+}
+
+/* removes all keys if a signal has asked for that */
+static void
+check_keydrop(void)
+{
+	if (!signalled_keydrop)
+		return;
+	logit("signal %d received; removing all keys", (int)signalled_keydrop);
+	remove_all_identities();
+	signalled_keydrop = 0;
 }
 
 /* removes expired keys and returns number of seconds until the next expiry */
@@ -1374,15 +1431,21 @@ process_add_identity(SocketEntry *e)
 			    "authenticator-hosted key", sshkey_type(k));
 			goto out;
 		}
+		/*
+		 * Refuse remote addition of all SK keys, including those
+		 * using the internal provider: every field of the key is
+		 * passed to the local authenticator as-is, so a remote
+		 * client could otherwise probe it without user interaction.
+		 */
+		if (socket_is_remote(e) && !remote_add_fido) {
+			verbose("failed add of SK provider \"%.100s\": "
+			    "remote addition of providers is disabled",
+			    sk_provider);
+			goto out;
+		}
 		if (strcasecmp(sk_provider, "internal") == 0) {
 			debug_f("internal provider");
 		} else {
-			if (socket_is_remote(e) && !remote_add_provider) {
-				verbose("failed add of SK provider \"%.100s\": "
-				    "remote addition of providers is disabled",
-				    sk_provider);
-				goto out;
-			}
 			if (realpath(sk_provider, canonical_provider) == NULL) {
 				verbose("failed provider \"%.100s\": "
 				    "realpath: %s", sk_provider,
@@ -1399,6 +1462,11 @@ process_add_identity(SocketEntry *e)
 			}
 		}
 	}
+	if (check_dest_constraint_space(dest_constraints, ndest_constraints,
+	    lookup_identity(k)) != 0) {
+		error_f("too many destination constraint hostkeys loaded");
+		goto out;
+	}
 	if ((r = sshkey_shield_private(k)) != 0) {
 		error_fr(r, "shield private");
 		goto out;
@@ -1406,6 +1474,10 @@ process_add_identity(SocketEntry *e)
 	if (lifetime && !death)
 		death = monotime() + lifetime;
 	if ((id = lookup_identity(k)) == NULL) {
+		if (idtab->nentries >= AGENT_MAX_IDENTITIES) {
+			error_f("too many identities");
+			goto out;
+		}
 		id = xcalloc(1, sizeof(Identity));
 		TAILQ_INSERT_TAIL(&idtab->idlist, id, next);
 		/* Increment the number of identities. */
@@ -1523,7 +1595,7 @@ no_identities(SocketEntry *e)
 
 #ifdef ENABLE_PKCS11
 /* Add an identity to idlist; takes ownership of 'key' and 'comment' */
-static void
+static int
 add_p11_identity(struct sshkey *key, char *comment, const char *provider,
     time_t death, u_int confirm, struct dest_constraint *dest_constraints,
     size_t ndest_constraints)
@@ -1533,7 +1605,20 @@ add_p11_identity(struct sshkey *key, char *comment, const char *provider,
 	if (lookup_identity(key) != NULL) {
 		sshkey_free(key);
 		free(comment);
-		return;
+		return -1;
+	}
+	if (check_dest_constraint_space(dest_constraints, ndest_constraints,
+	    NULL) != 0) {
+		error_f("too many destination constraint hostkeys loaded");
+		sshkey_free(key);
+		free(comment);
+		return -1;
+	}
+	if (idtab->nentries >= AGENT_MAX_IDENTITIES) {
+		error_f("too many identities");
+		sshkey_free(key);
+		free(comment);
+		return -1;
 	}
 	id = xcalloc(1, sizeof(Identity));
 	id->key = key;
@@ -1546,6 +1631,7 @@ add_p11_identity(struct sshkey *key, char *comment, const char *provider,
 	id->ndest_constraints = ndest_constraints;
 	TAILQ_INSERT_TAIL(&idtab->idlist, id, next);
 	idtab->nentries++;
+	return 0;
 }
 
 static void
@@ -1575,7 +1661,7 @@ process_add_smartcard_key(SocketEntry *e)
 		goto send;
 	}
 	dump_dest_constraints(__func__, dest_constraints, ndest_constraints);
-	if (socket_is_remote(e) && !remote_add_provider) {
+	if (socket_is_remote(e) && !remote_add_p11) {
 		verbose("failed PKCS#11 add of \"%.100s\": remote addition of "
 		    "providers is disabled", provider);
 		goto send;
@@ -1607,18 +1693,18 @@ process_add_smartcard_key(SocketEntry *e)
 				continue;
 			if (pkcs11_make_cert(keys[i], certs[j], &k) != 0)
 				continue;
-			add_p11_identity(k, xstrdup(comments[i]),
+			if (add_p11_identity(k, xstrdup(comments[i]),
 			    canonical_provider, death, confirm,
-			    dest_constraints, ndest_constraints);
-			success = 1;
+			    dest_constraints, ndest_constraints) == 0)
+				success = 1;
 		}
 		if (!cert_only && lookup_identity(keys[i]) == NULL) {
-			add_p11_identity(keys[i], comments[i],
+			if (add_p11_identity(keys[i], comments[i],
 			    canonical_provider, death, confirm,
-			    dest_constraints, ndest_constraints);
+			    dest_constraints, ndest_constraints) == 0)
+				success = 1;
 			keys[i] = NULL;		/* transferred */
 			comments[i] = NULL;	/* transferred */
-			success = 1;
 		}
 		/* XXX update constraints for existing keys */
 		sshkey_free(keys[i]);
@@ -1651,9 +1737,19 @@ process_remove_smartcard_key(SocketEntry *e)
 	}
 	free(pin);
 
+	if (socket_is_remote(e) && !remote_add_p11) {
+		verbose("failed PKCS#11 remove of \"%.100s\": remote removal of "
+		    "providers is disabled", provider);
+		goto send;
+	}
 	if (realpath(provider, canonical_provider) == NULL) {
-		verbose("failed PKCS#11 add of \"%.100s\": realpath: %s",
+		verbose("failed PKCS#11 remove of \"%.100s\": realpath: %s",
 		    provider, strerror(errno));
+		goto send;
+	}
+	if (match_pattern_list(canonical_provider, allowed_providers, 0) != 1) {
+		verbose("refusing PKCS#11 remove of \"%.100s\": "
+		    "provider not allowed", canonical_provider);
 		goto send;
 	}
 
@@ -1799,12 +1895,22 @@ process_extension(SocketEntry *e)
 		return;
 	}
 
-	if (strcmp(name, "query") == 0)
-		replied = success = process_ext_query(e);
-	else if (strcmp(name, "session-bind@openssh.com") == 0)
+	/*
+	 * This function can be called while the agent is locked to allow
+	 * session binds to be processed for new channels.
+	 * Other operations should be refused when locked.
+	 */
+
+	if (strcmp(name, "session-bind@openssh.com") == 0) {
 		success = process_ext_session_bind(e);
-	else {
+	} else if (locked) {
+		debug_f("attempt to use extension \"%s\" while locked", name);
+		goto generic_fail;
+	} else if (strcmp(name, "query") == 0) {
+		replied = success = process_ext_query(e);
+	} else {
 		debug_f("unsupported extension \"%s\"", name);
+ generic_fail:
 		free(name);
 		send_status(e, 0);
 		return;
@@ -1860,18 +1966,30 @@ process_message(u_int socknum)
 
 	debug_f("socket %u (fd=%d) type %d", socknum, e->fd, type);
 
+	/*
+	 * Requests served earlier in this pass of the main loop may have
+	 * taken a long time (e.g. slow signatures or confirmation dialogs).
+	 * Don't let this one use keys that have expired or that we were
+	 * told to drop in the meantime.
+	 */
+	check_keydrop();
+	(void) reaper();
+
 	/* check whether agent is locked */
 	if (locked && type != SSH_AGENTC_UNLOCK) {
-		sshbuf_reset(e->request);
 		switch (type) {
 		case SSH2_AGENTC_REQUEST_IDENTITIES:
 			/* send empty lists */
 			no_identities(e);
 			break;
+		case SSH_AGENTC_EXTENSION:
+			process_extension(e);
+			break;
 		default:
 			/* send a fail message for all other request types */
 			send_status(e, 0);
 		}
+		sshbuf_reset(e->request);
 		return 1;
 	}
 
@@ -2129,6 +2247,8 @@ prepare_poll(struct pollfd **pfdp, size_t *npfdp, struct timespec *timeoutp, u_i
 			if (npfd > maxfds) {
 				debug3("out of fds (active %zu >= limit %u); "
 				    "skipping arming listener", npfd, maxfds);
+				pfd[j].fd = -1;
+				pfd[j].revents = pfd[j].events = 0;
 				break;
 			}
 			pfd[j].fd = sockets[i].fd;
@@ -2174,12 +2294,12 @@ cleanup_socket(void)
 		return;
 	debug_f("cleanup");
 	if (socket_name != NULL) {
-		unlink(socket_name);
+		agent_listener_cleanup(socket_dirspec, socket_name, socket_dir);
 		free(socket_name);
 		socket_name = NULL;
+		free(socket_dir);
+		socket_dir = NULL;
 	}
-	if (socket_dir[0])
-		rmdir(socket_dir);
 }
 
 void
@@ -2222,9 +2342,11 @@ static void
 usage(void)
 {
 	fprintf(stderr,
-	    "usage: ssh-agent [-c | -s] [-DdTU] [-a bind_address] [-E fingerprint_hash]\n"
-	    "                 [-O option] [-P allowed_providers] [-t life]\n"
-	    "       ssh-agent [-TU] [-a bind_address] [-E fingerprint_hash] [-O option]\n"
+	    "usage: ssh-agent [-c | -s] [-DdU] [-T | -A directory | -a bind_address]\n"
+	    "                 [-E fingerprint_hash] [-O option]\n"
+	    "                 [-P allowed_providers] [-t life]\n"
+	    "       ssh-agent [-U] [-T | -A directory | -a bind_address]\n"
+	    "                 [-E fingerprint_hash] [-O option]\n"
 	    "                 [-P allowed_providers] [-t life] command [arg ...]\n"
 	    "       ssh-agent [-c | -s] -k\n"
 	    "       ssh-agent -u\n"
@@ -2252,6 +2374,7 @@ main(int ac, char **av)
 	size_t npfd = 0;
 	u_int maxfds;
 	sigset_t nsigset, osigset;
+	struct passwd *pw;
 
 	/* Ensure that fds 0, 1 and 2 are open or directed to /dev/null */
 	sanitise_stdfd();
@@ -2260,10 +2383,14 @@ main(int ac, char **av)
 	(void)setegid(getgid());
 	(void)setgid(getgid());
 
+	if ((pw = getpwuid(getuid())) == NULL)
+		fatal("No user exists for uid %lu", (u_long)getuid());
+	pw = pwcopy(pw);
+
 	if (getrlimit(RLIMIT_NOFILE, &rlim) == -1)
 		fatal("%s: getrlimit: %s", __progname, strerror(errno));
 
-	while ((ch = getopt(ac, av, "cDdksTuUVE:a:O:P:t:")) != -1) {
+	while ((ch = getopt(ac, av, "cDdksTuUVA:E:a:O:P:t:")) != -1) {
 		switch (ch) {
 		case 'E':
 			fingerprint_hash = ssh_digest_alg_by_name(optarg);
@@ -2281,8 +2408,10 @@ main(int ac, char **av)
 		case 'O':
 			if (strcmp(optarg, "no-restrict-websafe") == 0)
 				restrict_websafe = 0;
+			else if (strcmp(optarg, "allow-remote-fido") == 0)
+				remote_add_fido = 1;
 			else if (strcmp(optarg, "allow-remote-pkcs11") == 0)
-				remote_add_provider = 1;
+				remote_add_p11 = 1;
 			else if ((ccp = strprefix(optarg,
 			    "websafe-allow=", 0)) != NULL) {
 				if (websafe_allowlist != NULL)
@@ -2314,6 +2443,9 @@ main(int ac, char **av)
 		case 'a':
 			agentsocket = optarg;
 			break;
+		case 'A':
+			socket_dirspec = xstrdup(optarg);
+			break;
 		case 't':
 			if ((lifetime = convtime(optarg)) == -1) {
 				fprintf(stderr, "Invalid lifetime\n");
@@ -2343,6 +2475,9 @@ main(int ac, char **av)
 	if (ac > 0 &&
 	    (c_flag || k_flag || s_flag || d_flag || D_flag || u_flag))
 		usage();
+	/* only one of -a, -A and -T allowed */
+	if (((socket_dirspec != NULL) + (agentsocket != NULL) + T_flag) > 1)
+		usage();
 
 	log_init(__progname,
 	    d_flag ? SYSLOG_LEVEL_DEBUG3 : SYSLOG_LEVEL_INFO,
@@ -2352,6 +2487,11 @@ main(int ac, char **av)
 		allowed_providers = xstrdup(DEFAULT_ALLOWED_PROVIDERS);
 	if (websafe_allowlist == NULL)
 		websafe_allowlist = xstrdup(DEFAULT_WEBSAFE_ALLOWLIST);
+
+	if (T_flag)
+		socket_dirspec = xstrdup(_PATH_SSH_AGENT_SOCKET_TMPDIR);
+	else if (socket_dirspec == NULL && agentsocket == NULL)
+		socket_dirspec = xstrdup(_PATH_SSH_AGENT_SOCKET_DIR);
 
 	if (ac == 0 && !c_flag && !s_flag) {
 		shell = getenv("SHELL");
@@ -2388,7 +2528,8 @@ main(int ac, char **av)
 	if (u_flag) {
 		if ((homedir = get_homedir()) == NULL)
 			fatal("Couldn't determine home directory");
-		agent_cleanup_stale(homedir, u_flag > 1);
+		agent_cleanup_stale(socket_dirspec,
+		    pw->pw_name, pw->pw_uid, homedir, u_flag > 1);
 		printf("Deleted stale agent sockets in ~/%s\n",
 		    _PATH_SSH_AGENT_SOCKET_DIR);
 		exit(0);
@@ -2411,38 +2552,27 @@ main(int ac, char **av)
 	 * Create socket early so it will exist before command gets run from
 	 * the parent.
 	 */
-	if (agentsocket == NULL && !T_flag) {
-		/* Default case: ~/.ssh/agent/[socket] */
+	if (agentsocket == NULL) {
+		/* Listen on a socket in/under a given directory */
 		if ((homedir = get_homedir()) == NULL)
 			fatal("Couldn't determine home directory");
-		if (!U_flag)
-			agent_cleanup_stale(homedir, 0);
-		if (agent_listener(homedir, "agent", &sock, &socket_name) != 0)
+		if (!U_flag) {
+			agent_cleanup_stale(socket_dirspec,
+			    pw->pw_name, pw->pw_uid, homedir, 0);
+		}
+		if (agent_listener(socket_dirspec, pw->pw_name, pw->pw_uid,
+		    homedir, getpid(), "local", &sock, &socket_name,
+		    &socket_dir) != 0)
 			fatal_f("Couldn't prepare agent socket");
 		free(homedir);
 	} else {
-		if (T_flag) {
-			/*
-			 * Create private directory for agent socket
-			 * in $TMPDIR.
-			 */
-			mktemp_proto(socket_dir, sizeof(socket_dir));
-			if (mkdtemp(socket_dir) == NULL) {
-				perror("mkdtemp: private socket dir");
-				exit(1);
-			}
-			xasprintf(&socket_name, "%s/agent.%ld",
-			    socket_dir, (long)parent_pid);
-		} else {
-			/* Try to use specified agent socket */
-			socket_dir[0] = '\0';
-			socket_name = xstrdup(agentsocket);
-		}
-		/* Listen on socket */
+		/* Listen on explicit socket path */
 		prev_mask = umask(0177);
+		socket_name = xstrdup(agentsocket);
 		if ((sock = unix_listener(socket_name,
 		    SSH_LISTEN_BACKLOG, 0)) < 0) {
-			*socket_name = '\0'; /* Don't unlink existing file */
+			free(socket_name);
+			socket_name = NULL; /* Don't unlink existing file */
 			cleanup_exit(1);
 		}
 		umask(prev_mask);
@@ -2539,7 +2669,7 @@ skip:
 		fatal("%s: unveil %s %s", __progname, socket_name,
 		    strerror(errno));
 	}
-	if (*socket_dir != '\0' && unveil(socket_dir, "c") == -1) {
+	if (socket_dir != NULL && unveil(socket_dir, "c") == -1) {
 		fatal("%s: unveil %s %s", __progname, socket_dir,
 		    strerror(errno));
 	}
@@ -2568,12 +2698,7 @@ skip:
 			logit("exiting on signal %d", (int)signalled_exit);
 			cleanup_exit(2);
 		}
-		if (signalled_keydrop) {
-			logit("signal %d received; removing all keys",
-			    (int)signalled_keydrop);
-			remove_all_identities();
-			signalled_keydrop = 0;
-		}
+		check_keydrop();
 		ptimeout_init(&timeout);
 		prepare_poll(&pfd, &npfd, &timeout, maxfds);
 		result = ppoll(pfd, npfd, ptimeout_get_tsp(&timeout), &osigset);

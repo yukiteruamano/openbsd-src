@@ -1,4 +1,4 @@
-/*	$OpenBSD: rtld_machine.c,v 1.71 2022/01/08 06:49:41 guenther Exp $ */
+/*	$OpenBSD: rtld_machine.c,v 1.73 2026/11/07 09:08:53 kirill Exp $ */
 
 /*
  * Copyright (c) 1999 Dale Rahn
@@ -75,6 +75,8 @@ _dl_md_reloc(elf_object_t *object, int rel, int relasz)
 	for (i = 0; i < relrel; i++, relas++) {
 		Elf_Addr *r_addr;
 
+		if (ELF_R_TYPE(relas->r_info) == R_TYPE(NONE))
+			continue;
 		r_addr = (Elf_Addr *)(relas->r_offset + loff);
 
 		/* Handle unaligned RELATIVE relocs */
@@ -194,7 +196,7 @@ _dl_bind(elf_object_t *object, int reloff)
 	sr = _dl_find_symbol(symn, SYM_SEARCH_ALL|SYM_WARNNOTFOUND|SYM_PLT,
 	    sym, object);
 	if (sr.sym == NULL)
-		_dl_die("lazy binding failed!");
+		_dl_die("lazy binding failed for %s", symn);
 
 	buf.newval = sr.obj->obj_base + sr.sym->st_value + rela->r_addend;
 

@@ -1,4 +1,4 @@
-/* $OpenBSD: sshd.c,v 1.627 2026/06/14 03:59:34 djm Exp $ */
+/* $OpenBSD: sshd.c,v 1.637 2026/11/29 08:20:24 djm Exp $ */
 /*
  * Copyright (c) 2000, 2001, 2002 Markus Friedl.  All rights reserved.
  * Copyright (c) 2002 Niels Provos.  All rights reserved.
@@ -96,6 +96,7 @@ ServerOptions options;
 int debug_flag = 0;
 
 /* Saved arguments to main(). */
+static char execpath[PATH_MAX];
 static char **saved_argv;
 
 /*
@@ -210,14 +211,11 @@ child_alloc(void)
 
 /* Register a new connection in the children array; child pid comes later */
 static struct early_child *
-child_register(int pipefd, int sockfd)
+child_register(int pipefd, int sockfd, const struct xaddr *peer)
 {
 	int i, lport, rport;
 	char *laddr = NULL, *raddr = NULL;
 	struct early_child *child = NULL;
-	struct sockaddr_storage addr;
-	socklen_t addrlen = sizeof(addr);
-	struct sockaddr *sa = (struct sockaddr *)&addr;
 
 	for (i = 0; i < options.max_startups; i++) {
 		if (children[i].pipefd != -1 ||
@@ -237,9 +235,10 @@ child_register(int pipefd, int sockfd)
 	if ((child->config = sshbuf_fromb(config)) == NULL)
 		fatal_f("sshbuf_fromb failed");
 	/* record peer address, if available */
-	if (getpeername(sockfd, sa, &addrlen) == 0 &&
-	   addr_sa_to_xaddr(sa, addrlen, &child->addr) == 0)
+	if (peer != NULL) {
+		child->addr = *peer;
 		child->have_addr = 1;
+	}
 	/* format peer address string for logs */
 	if ((lport = get_local_port(sockfd)) == 0 ||
 	    (rport = get_peer_port(sockfd)) == 0) {
@@ -317,6 +316,31 @@ child_exit(pid_t pid, int status)
 }
 
 /*
+ * Check whether a child that has exited signalled successful authentication
+ * on its startup pipe before doing so. The accept loop may not have read the
+ * pipe yet, but anything the child wrote is there to be read by the time its
+ * exit status has been collected.
+ * Returns 1 if the child completed authentication or 0 otherwise.
+ */
+static int
+child_auth_done(struct early_child *child)
+{
+	int early = child->early;
+	char c;
+
+	if (child->pipefd == -1 || child->config != NULL)
+		return 0;
+	/* NB. startup pipe is non-blocking */
+	while (read(child->pipefd, &c, sizeof(c)) == 1) {
+		if (early && c == '\0')
+			early = 0; /* child had finished preliminaries */
+		else
+			return !early && c == '\001';
+	}
+	return 0;
+}
+
+/*
  * Reap a child entry that has exited, as previously flagged
  * using child_exit().
  * Handles logging of exit condition and will finalise the child if its pipe
@@ -328,6 +352,18 @@ child_reap(struct early_child *child)
 	LogLevel level = SYSLOG_LEVEL_DEBUG1;
 	int was_crash, penalty_type = SRCLIMIT_PENALTY_NONE;
 	const char *child_status;
+
+	/*
+	 * A child that completed authentication is no longer of interest.
+	 * Its exit status is that of the user's session and must not be
+	 * logged or penalised as a preauth failure. The accept loop will
+	 * finish with the child when it sees the startup pipe close.
+	 */
+	if (child_auth_done(child)) {
+		debug2_f("child %ld for %s auth done", (long)child->pid,
+		    child->id);
+		goto out;
+	}
 
 	if (child->config)
 		child_status = " (sending config)";
@@ -405,6 +441,7 @@ child_reap(struct early_child *child)
 	if (child->have_addr)
 		srclimit_penalise(&child->addr, penalty_type);
 
+ out:
 	child->pid = -1;
 	child->have_status = 0;
 	if (child->pipefd == -1)
@@ -508,8 +545,8 @@ sighup_restart(void)
 	close_listen_socks();
 	close_startup_pipes();
 	ssh_signal(SIGHUP, SIG_IGN); /* will be restored after exec */
-	execv(saved_argv[0], saved_argv);
-	logit("RESTART FAILED: av[0]='%.100s', error: %.100s.", saved_argv[0],
+	execv(execpath, saved_argv);
+	logit("RESTART FAILED: execpath='%.100s', error: %.100s.", execpath,
 	    strerror(errno));
 	exit(1);
 }
@@ -571,7 +608,8 @@ should_drop_connection(int startups)
  * while in that state.
  */
 static int
-drop_connection(int sock, int startups, int notify_pipe)
+drop_connection(int sock, const struct xaddr *peer, int startups,
+    int notify_pipe)
 {
 	static struct log_ratelimit_ctx ratelimit_maxstartups;
 	static struct log_ratelimit_ctx ratelimit_penalty;
@@ -590,15 +628,15 @@ drop_connection(int sock, int startups, int notify_pipe)
 	}
 
 	/* PerSourcePenalties */
-	if (!srclimit_penalty_check_allow(sock, &subreason)) {
+	if (!srclimit_penalty_check_allow(peer, &subreason)) {
 		reason = "PerSourcePenalties";
 		rl = &ratelimit_penalty;
 	} else {
 		/* MaxStartups */
 		if (!should_drop_connection(startups) &&
-		    srclimit_check_allow(sock, notify_pipe) == 1)
+		    srclimit_check_allow(peer, notify_pipe) == 1)
 			return 0;
-		reason = "Maxstartups";
+		reason = "MaxStartups";
 		rl = &ratelimit_maxstartups;
 	}
 
@@ -901,6 +939,7 @@ server_accept_loop(int *sock_in, int *sock_out, int *newsock, int *config_s,
 	const u_char *ptr;
 	char c = 0;
 	struct sockaddr_storage from;
+	struct xaddr peer_addr, *peer;
 	struct early_child *child;
 	struct sshbuf *buf;
 	socklen_t fromlen;
@@ -963,6 +1002,12 @@ server_accept_loop(int *sock_in, int *sock_out, int *newsock, int *config_s,
 				lameduck = 1;
 			}
 			if (listening <= 0) {
+				/*
+				 * Leave termination signals blocked, so
+				 * they don't get lost across a restart.
+				 */
+				sigaddset(&osigset, SIGTERM);
+				sigaddset(&osigset, SIGQUIT);
 				sigprocmask(SIG_SETMASK, &osigset, NULL);
 				sighup_restart();
 			}
@@ -1123,7 +1168,15 @@ server_accept_loop(int *sock_in, int *sock_out, int *newsock, int *config_s,
 				close(*newsock);
 				continue;
 			}
-			if (drop_connection(*newsock,
+			/*
+			 * Use the peer address returned by accept(); the
+			 * peer may already have reset the connection, in
+			 * which case getpeername() would fail and the
+			 * connection would escape the per-source limits.
+			 */
+			peer = addr_sa_to_xaddr((struct sockaddr *)&from,
+			    fromlen, &peer_addr) == 0 ? &peer_addr : NULL;
+			if (drop_connection(*newsock, peer,
 			    children_active, config_s[0])) {
 				close(*newsock);
 				close(config_s[0]);
@@ -1159,7 +1212,7 @@ server_accept_loop(int *sock_in, int *sock_out, int *newsock, int *config_s,
 			 */
 			set_nonblock(config_s[0]);
 			listening++;
-			child = child_register(config_s[0], *newsock);
+			child = child_register(config_s[0], *newsock, peer);
 			if ((child->pid = fork()) == 0) {
 				/*
 				 * Child.  Close the listening and
@@ -1241,6 +1294,18 @@ prepare_proctitle(int ac, char **av)
 	for (i = 0; i < ac; i++)
 		xextendf(&ret, " ", "%s", av[i]);
 	return ret;
+}
+
+/* Disconnect from the controlling tty. */
+static void
+disconnect_controlling_tty(void)
+{
+	int fd;
+
+	if ((fd = open(_PATH_TTY, O_RDWR | O_NOCTTY)) >= 0) {
+		(void) ioctl(fd, TIOCNOTTY, NULL);
+		close(fd);
+	}
 }
 
 static void
@@ -1383,7 +1448,8 @@ main(int ac, char **av)
 			have_connection_info = 1;
 			break;
 		case 'u':
-			utmp_len = (u_int)strtonum(optarg, 0, HOST_NAME_MAX+1+1, NULL);
+			utmp_len = (u_int)strtonum(optarg, 0,
+			    HOST_NAME_MAX+1+1, NULL);
 			if (utmp_len > HOST_NAME_MAX+1) {
 				fprintf(stderr, "Invalid utmp length.\n");
 				exit(1);
@@ -1405,7 +1471,15 @@ main(int ac, char **av)
 			break;
 		}
 	}
-	if (!test_flag && !inetd_flag && !do_dump_cfg && !path_absolute(av[0]))
+
+	if (getexecpath(execpath, sizeof execpath) != 0) {
+		if (strlcpy(execpath, av[0], sizeof execpath) >=
+		    sizeof execpath) {
+			fprintf(stderr, "execution path is too long\n");
+			exit(1);
+		}
+	}
+	if (!test_flag && !inetd_flag && !do_dump_cfg && !path_absolute(execpath))
 		fatal("sshd requires execution with an absolute path");
 
 	closefrom(STDERR_FILENO + 1);
@@ -1536,7 +1610,8 @@ main(int ac, char **av)
 		if (options.host_key_files[i] == NULL)
 			continue;
 		if ((r = sshkey_load_private(options.host_key_files[i], "",
-		    &key, NULL)) != 0 && r != SSH_ERR_SYSTEM_ERROR)
+		    &key, NULL)) != 0 &&
+		    r != SSH_ERR_SYSTEM_ERROR && !have_agent)
 			do_log2_r(r, ll, "Unable to load host key \"%s\"",
 			    options.host_key_files[i]);
 		if (sshkey_is_sk(key) &&

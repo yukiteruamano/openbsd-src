@@ -1,4 +1,4 @@
-/*	$OpenBSD: main.c,v 1.306 2026/05/09 01:22:32 tb Exp $ */
+/*	$OpenBSD: main.c,v 1.348 2026/12/01 12:14:01 tb Exp $ */
 /*
  * Copyright (c) 2021 Claudio Jeker <claudio@openbsd.org>
  * Copyright (c) 2019 Kristaps Dzonsons <kristaps@bsd.lv>
@@ -54,7 +54,7 @@ unsigned int	 talrepocnt[TALSZ_MAX];
 struct repotalstats talstats[TALSZ_MAX];
 int		 talsz;
 
-size_t	entity_queue;
+size_t	entity_queue, entity_lowprio_queue;
 int	timeout = 60*60;
 volatile sig_atomic_t killme;
 volatile sig_atomic_t printinfo;
@@ -63,6 +63,8 @@ void	sighandler(int sig);
 static struct filepath_tree	fpt = RB_INITIALIZER(&fpt);
 static struct msgbuf		*procq, *rsyncq, *httpq, *rrdpq;
 static int			cachefd, outdirfd;
+
+static struct entityq lowprio_queue = TAILQ_HEAD_INITIALIZER(lowprio_queue);
 
 int	verbose;
 int	noop;
@@ -73,6 +75,7 @@ int	shortlistmode;
 int	rrdpon = 1;
 int	repo_timeout;
 int	experimental;
+int	retry_all_ncas = 0;
 time_t	deadline;
 
 /* 9999-12-31 23:59:59 UTC */
@@ -84,14 +87,38 @@ int64_t  evaluation_time = X509_TIME_MIN;
 
 struct stats	 stats;
 
-struct fqdnlistentry {
-	LIST_ENTRY(fqdnlistentry)	 entry;
-	char				*fqdn;
-};
-LIST_HEAD(fqdns, fqdnlistentry);
+static struct strlist shortlist = LIST_HEAD_INITIALIZER(shortlist);
+static struct strlist skiplist = LIST_HEAD_INITIALIZER(skiplist);
 
-struct fqdns shortlist = LIST_HEAD_INITIALIZER(fqdns);
-struct fqdns skiplist = LIST_HEAD_INITIALIZER(fqdns);
+/* XXX - pass in length of str? */
+void
+strlist_insert(struct strlist *strlist, const char *str)
+{
+	struct strlistentry *sle;
+
+	if ((sle = calloc(1, sizeof(*sle))) == NULL)
+		err(1, NULL);
+
+	if ((sle->str = strdup(str)) == NULL)
+		err(1, NULL);
+
+	sle->str_len = strlen(sle->str);
+
+	LIST_INSERT_HEAD(strlist, sle, entry);
+}
+
+int
+strlist_find(const struct strlist *strlist, const char *str, size_t len)
+{
+	struct strlistentry *sle;
+
+	LIST_FOREACH(sle, strlist, entry) {
+		if (sle->str_len == len && strncasecmp(str, sle->str, len) == 0)
+			return 1;
+	}
+
+	return 0;
+}
 
 /*
  * Log a message to stderr if and only if "verbose" is non-zero.
@@ -116,7 +143,7 @@ getmonotime(void)
 
 	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
 		err(1, "clock_gettime");
-	return (ts.tv_sec);
+	return ts.tv_sec;
 }
 
 /*
@@ -137,10 +164,14 @@ entity_free(struct entity *ent)
 	if (ent == NULL)
 		return;
 
-	free(ent->path);
-	free(ent->file);
-	free(ent->mftaki);
-	free(ent->data);
+	if (ent->type == RTYPE_REPO) {
+		free(ent->validpath);
+		free(ent->tmppath);
+	} else {
+		free(ent->file);
+		free(ent->mftaki);
+		free(ent->data);
+	}
 	free(ent);
 }
 
@@ -158,12 +189,11 @@ entity_read_req(struct ibuf *b, struct entity *ent)
 	io_read_buf(b, &ent->repoid, sizeof(ent->repoid));
 
 	if (ent->type == RTYPE_REPO) {
-		io_read_opt_str(b, &ent->path);
-		io_read_str(b, &ent->file);
+		io_read_str(b, &ent->validpath);
+		io_read_opt_str(b, &ent->tmppath);
 	} else {
 		io_read_buf(b, &ent->talid, sizeof(ent->talid));
 		io_read_buf(b, &ent->certid, sizeof(ent->certid));
-		io_read_opt_str(b, &ent->path);
 		io_read_str(b, &ent->file);
 		io_read_opt_str(b, &ent->mftaki);
 		io_read_buf_alloc(b, (void **)&ent->data, &ent->datasz);
@@ -183,12 +213,13 @@ entity_write_req(const struct entity *ent)
 	io_simple_buffer(b, &ent->type, sizeof(ent->type));
 	io_simple_buffer(b, &ent->location, sizeof(ent->location));
 	io_simple_buffer(b, &ent->repoid, sizeof(ent->repoid));
+
 	io_simple_buffer(b, &ent->talid, sizeof(ent->talid));
 	io_simple_buffer(b, &ent->certid, sizeof(ent->certid));
-	io_opt_str_buffer(b, ent->path);
 	io_str_buffer(b, ent->file);
 	io_opt_str_buffer(b, ent->mftaki);
 	io_buf_buffer(b, ent->data, ent->datasz);
+
 	io_close_buffer(procq, b);
 }
 
@@ -203,21 +234,23 @@ entity_write_repo(const struct repo *rp)
 	enum rtype type = RTYPE_REPO;
 	enum location loc = DIR_UNKNOWN;
 	unsigned int repoid;
-	char *path, *altpath;
+	char *validpath, *tmppath;
 
 	repoid = repo_id(rp);
-	path = repo_basedir(rp, 0);
-	altpath = repo_basedir(rp, 1);
+	validpath = repo_basedir(rp, 1);
+	tmppath = repo_basedir(rp, 0);
 
 	b = io_new_buffer();
 	io_simple_buffer(b, &type, sizeof(type));
 	io_simple_buffer(b, &loc, sizeof(loc));
 	io_simple_buffer(b, &repoid, sizeof(repoid));
-	io_opt_str_buffer(b, path);
-	io_str_buffer(b, altpath);
+
+	io_str_buffer(b, validpath);
+	io_opt_str_buffer(b, tmppath);
+
 	io_close_buffer(procq, b);
-	free(path);
-	free(altpath);
+	free(validpath);
+	free(tmppath);
 }
 
 /*
@@ -227,41 +260,56 @@ entity_write_repo(const struct repo *rp)
 void
 entityq_flush(struct entityq *q, struct repo *rp)
 {
-	struct entity	*p, *np;
+	struct entity *ent, *nent;
 
 	entity_write_repo(rp);
 
-	TAILQ_FOREACH_SAFE(p, q, entries, np) {
-		entity_write_req(p);
-		TAILQ_REMOVE(q, p, entries);
-		entity_free(p);
+	TAILQ_FOREACH_SAFE(ent, q, entries, nent) {
+		entity_write_req(ent);
+		TAILQ_REMOVE(q, ent, entries);
+		entity_free(ent);
 	}
+}
+
+struct entity *
+entity_new(const char *file, enum rtype type, enum location loc,
+    unsigned int repoid, unsigned char *data, size_t datasz,
+    int talid, int certid, const char *mftaki)
+{
+	struct entity *ent;
+
+	if ((ent = calloc(1, sizeof(*ent))) == NULL)
+		err(1, NULL);
+
+	ent->type = type;
+	ent->location = loc;
+	ent->talid = talid;
+	ent->certid = certid;
+	ent->repoid = repoid;
+	if (mftaki != NULL) {
+		if ((ent->mftaki = strdup(mftaki)) == NULL)
+			err(1, NULL);
+	}
+	if ((ent->file = strdup(file)) == NULL)
+		err(1, NULL);
+	ent->data = data;
+	ent->datasz = (data != NULL) ? datasz : 0;
+
+	return ent;
 }
 
 /*
  * Add the heap-allocated file to the queue for processing.
  */
 static void
-entityq_add(char *path, char *file, enum rtype type, enum location loc,
-    struct repo *rp, unsigned char *data, size_t datasz, int talid, int certid,
-    char *mftaki)
+entityq_add(const char *file, enum rtype type, enum location loc,
+    struct repo *rp, unsigned char *data, size_t datasz,
+    int talid, int certid, const char *mftaki)
 {
-	struct entity	*p;
+	struct entity *ent;
 
-	if ((p = calloc(1, sizeof(struct entity))) == NULL)
-		err(1, NULL);
-
-	p->type = type;
-	p->location = loc;
-	p->talid = talid;
-	p->certid = certid;
-	p->mftaki = mftaki;
-	p->path = path;
-	if (rp != NULL)
-		p->repoid = repo_id(rp);
-	p->file = file;
-	p->data = data;
-	p->datasz = (data != NULL) ? datasz : 0;
+	ent = entity_new(file, type, loc, repo_id(rp), data, datasz,
+	    talid, certid, mftaki);
 
 	entity_queue++;
 
@@ -270,10 +318,30 @@ entityq_add(char *path, char *file, enum rtype type, enum location loc,
 	 * been loaded else enqueue it for later.
 	 */
 
-	if (rp == NULL || !repo_queued(rp, p)) {
-		entity_write_req(p);
-		entity_free(p);
+	if (rp == NULL || !repo_queued(rp, ent)) {
+		entity_write_req(ent);
+		entity_free(ent);
 	}
+}
+
+/*
+ * The lowprio queue delays processing of manifests from CAs which haven't
+ * (yet) been confirmed to be part of certification chains toward valid
+ * non-inheriting EE certs.
+ */
+static void
+entity_lowprioq_add(const char *file, enum rtype type, enum location loc,
+    struct repo *rp, unsigned char *data, size_t datasz,
+    int talid, int certid, const char *mftaki)
+{
+	struct entity *ent;
+
+	ent = entity_new(file, type, loc, repo_id(rp), data, datasz,
+	    talid, certid, mftaki);
+
+	entity_lowprio_queue++;
+
+	TAILQ_INSERT_TAIL(&lowprio_queue, ent, entries);
 }
 
 static void
@@ -408,55 +476,12 @@ rrdp_http_done(unsigned int id, enum http_result res, const char *last_mod)
 }
 
 /*
- * Add a file (CER, ROA, CRL, ...) from a manifest fileList, RFC 9286.
- * These are always relative to the directory in which "mft" sits.
- */
-static void
-queue_add_from_mft(const struct mft *mft)
-{
-	size_t			 i;
-	struct repo		*rp;
-	const struct mftfile	*f;
-	char			*mftaki, *nfile, *npath = NULL;
-
-	rp = repo_byid(mft->repoid);
-	for (i = 0; i < mft->filesz; i++) {
-		unsigned char *data = NULL;
-		size_t datasz = 0;
-
-		f = &mft->files[i];
-
-		if (f->type == RTYPE_INVALID || f->type == RTYPE_CRL)
-			continue;
-
-		if (f->type == RTYPE_CER) {
-			if ((data = calloc(1, sizeof(mft->mfthash))) == NULL)
-				err(1, NULL);
-			memcpy(data, mft->mfthash, sizeof(mft->mfthash));
-			datasz = sizeof(mft->mfthash);
-		}
-
-		if (mft->path != NULL)
-			if ((npath = strdup(mft->path)) == NULL)
-				err(1, NULL);
-		if ((nfile = strdup(f->file)) == NULL)
-			err(1, NULL);
-		if ((mftaki = strdup(mft->aki)) == NULL)
-			err(1, NULL);
-
-		entityq_add(npath, nfile, f->type, f->location, rp,
-		    data, datasz, mft->talid, mft->certid, mftaki);
-	}
-}
-
-/*
  * Add a local file to the queue of files to fetch.
  */
 static void
 queue_add_file(const char *file, enum rtype type, int talid)
 {
 	unsigned char	*buf = NULL;
-	char		*nfile;
 	size_t		 len = 0;
 
 	if (!filemode || strncmp(file, RSYNC_PROTO, RSYNC_PROTO_LEN) != 0) {
@@ -465,11 +490,8 @@ queue_add_file(const char *file, enum rtype type, int talid)
 			err(1, "%s", file);
 	}
 
-	if ((nfile = strdup(file)) == NULL)
-		err(1, NULL);
 	/* Not in a repository, so directly add to queue. */
-	entityq_add(NULL, nfile, type, DIR_UNKNOWN, NULL, buf, len, talid, 0,
-	    NULL);
+	entityq_add(file, type, DIR_UNKNOWN, NULL, buf, len, talid, 0, NULL);
 }
 
 /*
@@ -490,20 +512,17 @@ queue_add_from_tal(struct tal *tal)
 	/* figure out the TA filename, must be done before repo lookup */
 	nfile = strrchr(tal->uri[0], '/');
 	assert(nfile != NULL);
-	if ((nfile = strdup(nfile + 1)) == NULL)
-		err(1, NULL);
+	nfile += 1; /* skip '/' */
 
 	/* Look up the repository. */
 	repo = ta_lookup(tal->id, tal);
-	if (repo == NULL) {
-		free(nfile);
+	if (repo == NULL)
 		return;
-	}
 
 	/* steal the spki from the tal structure */
 	data = tal->spki;
 	tal->spki = NULL;
-	entityq_add(NULL, nfile, RTYPE_CER, DIR_UNKNOWN, repo, data,
+	entityq_add(nfile, RTYPE_CER, DIR_UNKNOWN, repo, data,
 	    tal->spkisz, tal->id, tal->id, NULL);
 }
 
@@ -511,40 +530,37 @@ queue_add_from_tal(struct tal *tal)
  * Add a manifest (MFT) found in an X509 certificate, RFC 6487.
  */
 static void
-queue_add_from_cert(const struct cert *cert, struct nca_tree *ncas)
+queue_add_from_cert(const struct cert *cert, struct ca_tree *ca_tree)
 {
+	struct ca		*ca;
 	struct repo		*repo;
-	struct fqdnlistentry	*le;
-	char			*nfile, *npath, *host;
-	const char		*uri, *repouri, *file;
+	char			*host;
+	const char		*repouri, *file;
 	size_t			 hostsz, repourisz;
-	int			 shortlisted = 0;
 
 	if (strncmp(cert->repo, RSYNC_PROTO, RSYNC_PROTO_LEN) != 0)
 		errx(1, "unexpected protocol");
 	host = cert->repo + RSYNC_PROTO_LEN;
 	hostsz = strcspn(host, "/");
 
-	LIST_FOREACH(le, &skiplist, entry) {
-		if (strlen(le->fqdn) == hostsz &&
-		    strncasecmp(host, le->fqdn, hostsz) == 0) {
-			warnx("skipping %s (listed in skiplist)", cert->repo);
-			return;
-		}
+	if (strlist_find(&skiplist, host, hostsz)) {
+		warnx("skipping %s (listed in skiplist)", cert->repo);
+		return;
 	}
 
-	LIST_FOREACH(le, &shortlist, entry) {
-		if (strlen(le->fqdn) == hostsz &&
-		    strncasecmp(host, le->fqdn, hostsz) == 0) {
-			shortlisted = 1;
-			break;
-		}
-	}
-	if (shortlistmode && shortlisted == 0) {
+	if (shortlistmode && !strlist_find(&shortlist, host, hostsz)) {
 		if (verbose)
 			warnx("skipping %s (not shortlisted)", cert->repo);
 		return;
 	}
+
+	ca = ca_tree_insert_cert(ca_tree, cert);
+
+	if (cert->purpose == CERT_PURPOSE_CA && ca->bad)
+		return;
+
+	if (nca_skip_sync(ca))
+		return;
 
 	repo = repo_lookup(cert->talid, cert->repo,
 	    rrdpon ? cert->notify : NULL);
@@ -555,29 +571,21 @@ queue_add_from_cert(const struct cert *cert, struct nca_tree *ncas)
 	 * Figure out the cert filename and path by chopping up the
 	 * MFT URI in the cert based on the repo base URI.
 	 */
-	uri = cert->mft;
+	file = cert->mft;
 	repouri = repo_uri(repo);
 	repourisz = strlen(repouri);
 	if (strncmp(repouri, cert->mft, repourisz) != 0) {
-		warnx("%s: URI %s outside of repository", repouri, uri);
+		warnx("%s: URI %s outside of repository", repouri, file);
 		return;
 	}
-	uri += repourisz + 1;	/* skip base and '/' */
-	file = strrchr(uri, '/');
-	if (file == NULL) {
-		npath = NULL;
-		if ((nfile = strdup(uri)) == NULL)
-			err(1, NULL);
-	} else {
-		if ((npath = strndup(uri, file - uri)) == NULL)
-			err(1, NULL);
-		if ((nfile = strdup(file + 1)) == NULL)
-			err(1, NULL);
-	}
+	file += repourisz + 1;	/* skip base and '/' */
 
-	cert_insert_nca(ncas, cert, repo);
-	entityq_add(npath, nfile, RTYPE_MFT, DIR_UNKNOWN, repo, NULL, 0,
-	    cert->talid, cert->certid, NULL);
+	if (ca_confirmed_in_last_run(ca_tree, cert))
+		entityq_add(file, RTYPE_MFT, DIR_UNKNOWN, repo,
+		    NULL, 0, cert->talid, cert->certid, NULL);
+	else
+		entity_lowprioq_add(file, RTYPE_MFT, DIR_UNKNOWN, repo,
+		    NULL, 0, cert->talid, cert->certid, NULL);
 }
 
 /*
@@ -601,7 +609,7 @@ entity_process(struct ibuf *b, struct validation_data *vd, struct stats *st)
 	time_t		 mtime;
 	unsigned int	 id;
 	int		 talid;
-	int		 ok = 1;
+	int		 ok = 1, skip = 0;
 
 	/*
 	 * For most of these, we first read whether there's any content
@@ -623,7 +631,10 @@ entity_process(struct ibuf *b, struct validation_data *vd, struct stats *st)
 		errx(1, "no filename present in entity response");
 	if (filepath_valid(&fpt, file, talid)) {
 		warnx("%s: File already visited", file);
-		goto done;
+		skip = 1;
+		/* MFT dispatched work in the parser, account for that */
+		if (type != RTYPE_MFT)
+			goto done;
 	}
 
 	if (type != RTYPE_TAL) {
@@ -648,14 +659,15 @@ entity_process(struct ibuf *b, struct validation_data *vd, struct stats *st)
 		cert = cert_read(b);
 		switch (cert->purpose) {
 		case CERT_PURPOSE_TA:
-			queue_add_from_cert(cert, &vd->ncas);
+			queue_add_from_cert(cert, &vd->cas);
 			ccr_insert_tas(&vd->ccr.tas, cert);
 			break;
 		case CERT_PURPOSE_CA:
-			queue_add_from_cert(cert, &vd->ncas);
+			queue_add_from_cert(cert, &vd->cas);
 			ccr_insert_mft_sub(&vd->ccr.mfts, cert);
 			break;
 		case CERT_PURPOSE_BGPSEC_ROUTER:
+			ca_set_confirmed(&vd->cas, cert->issuerid);
 			cert_insert_brks(&vd->brks, cert);
 			repo_stat_inc(rp, talid, type, STYPE_BGPSEC);
 			break;
@@ -672,16 +684,15 @@ entity_process(struct ibuf *b, struct validation_data *vd, struct stats *st)
 			break;
 		}
 		mft = mft_read(b);
+		entity_queue += mft->work_items;
 		if (mft->seqnum_gap)
 			repo_stat_inc(rp, talid, type, STYPE_SEQNUM_GAP);
-		queue_add_from_mft(mft);
-		cert_remove_nca(&vd->ncas, mft->certid, rp);
-		ccr_insert_mft(&vd->ccr.mfts, mft);
+		ca_clear_nonfunc(&vd->cas, mft->issuerid);
+		if (!skip)
+			ccr_insert_mft(&vd->ccr.mfts, mft);
 		mft_free(mft);
 		break;
 	case RTYPE_CRL:
-		/* CRLs are sent together with MFT and not accounted for */
-		entity_queue++;
 		break;
 	case RTYPE_ROA:
 		io_read_buf(b, &ok, sizeof(ok));
@@ -691,6 +702,7 @@ entity_process(struct ibuf *b, struct validation_data *vd, struct stats *st)
 		}
 		roa = roa_read(b);
 		if (roa->valid) {
+			ca_set_confirmed(&vd->cas, roa->issuerid);
 			roa_insert_vrps(&vd->vrps, roa, rp);
 			ccr_insert_roa(&vd->ccr.vrps, roa);
 		} else
@@ -704,9 +716,10 @@ entity_process(struct ibuf *b, struct validation_data *vd, struct stats *st)
 			break;
 		}
 		aspa = aspa_read(b);
-		if (aspa->valid)
+		if (aspa->valid) {
+			ca_set_confirmed(&vd->cas, aspa->issuerid);
 			aspa_insert_vaps(file, &vd->vaps, aspa, rp);
-		else
+		} else
 			repo_stat_inc(rp, talid, type, STYPE_INVALID);
 		aspa_free(aspa);
 		break;
@@ -718,9 +731,10 @@ entity_process(struct ibuf *b, struct validation_data *vd, struct stats *st)
 			break;
 		}
 		spl = spl_read(b);
-		if (spl->valid)
-			spl_insert_vsps(&vd->vsps, spl, rp);
-		else
+		if (spl->valid) {
+			ca_set_confirmed(&vd->cas, spl->issuerid);
+			spl_insert_vsps(file, &vd->vsps, spl, rp);
+		} else
 			repo_stat_inc(rp, talid, type, STYPE_INVALID);
 		spl_free(spl);
 		break;
@@ -733,11 +747,17 @@ entity_process(struct ibuf *b, struct validation_data *vd, struct stats *st)
 		break;
 	}
 
-	if (filepath_add(&fpt, file, talid, mtime, ok) == 0)
+	if (!skip && filepath_add(&fpt, file, talid, mtime, ok) == 0)
 		errx(1, "%s: File already in tree", file);
 
 done:
 	free(file);
+	/*
+	 * CRLs are sent together with the MFT and not accounted for
+	 * since in case of a bad MFT a CRL may or may not be sent along.
+	 */
+	if (type == RTYPE_CRL)
+		return;
 	entity_queue--;
 }
 
@@ -780,9 +800,6 @@ rrdp_process(struct ibuf *b)
 		io_read_str(b, &uri);
 		io_read_buf_alloc(b, (void **)&data, &dsz);
 
-		if (uri == NULL || (pt != PUB_DEL && dsz == 0))
-			errx(1, "bad rrdp file request");
-
 		ok = rrdp_handle_file(id, pt, uri, hash, sizeof(hash),
 		    data, dsz);
 		rrdp_file_resp(id, ok);
@@ -809,6 +826,9 @@ sum_stats(const struct repo *rp, const struct repotalstats *in, void *arg)
 	out->certs += in->certs;
 	out->certs_fail += in->certs_fail;
 	out->certs_nonfunc += in->certs_nonfunc;
+	out->certs_nonfunc_deferred += in->certs_nonfunc_deferred;
+	out->certs_unconfirmed += in->certs_unconfirmed;
+	out->certs_bad += in->certs_bad;
 	out->roas += in->roas;
 	out->roas_fail += in->roas_fail;
 	out->roas_invalid += in->roas_invalid;
@@ -883,7 +903,6 @@ tal_load_default(void)
 static void
 load_skiplist(const char *slf)
 {
-	struct fqdnlistentry	*le;
 	FILE			*fp;
 	char			*line = NULL;
 	size_t			 linesize = 0, linelen;
@@ -912,12 +931,7 @@ load_skiplist(const char *slf)
 		if (!valid_uri(line, linelen, NULL))
 			errx(1, "invalid entry in skiplist: %s", line);
 
-		if ((le = malloc(sizeof(struct fqdnlistentry))) == NULL)
-			err(1, NULL);
-		if ((le->fqdn = strdup(line)) == NULL)
-			err(1, NULL);
-
-		LIST_INSERT_HEAD(&skiplist, le, entry);
+		strlist_insert(&skiplist, line);
 		stats.skiplistentries++;
 	}
 	if (ferror(fp))
@@ -933,18 +947,10 @@ load_skiplist(const char *slf)
 static void
 load_shortlist(const char *fqdn)
 {
-	struct fqdnlistentry	*le;
-
 	if (!valid_uri(fqdn, strlen(fqdn), NULL))
 		errx(1, "invalid fqdn passed to -q: %s", fqdn);
 
-	if ((le = malloc(sizeof(struct fqdnlistentry))) == NULL)
-		err(1, NULL);
-
-	if ((le->fqdn = strdup(fqdn)) == NULL)
-		err(1, NULL);
-
-	LIST_INSERT_HEAD(&shortlist, le, entry);
+	strlist_insert(&shortlist, fqdn);
 }
 
 static void
@@ -990,8 +996,12 @@ process_start(const char *title, int *fd)
 		/* change working directory to the cache directory */
 		if (fchdir(cachefd) == -1)
 			err(1, "fchdir");
+		close(cachefd);
+		if (!filemode)
+			close(outdirfd);
 		if (!filemode && timeout > 0)
 			alarm(timeout);
+		rtrx_close();
 		close(pair[1]);
 		*fd = pair[0];
 	} else {
@@ -1030,6 +1040,7 @@ main(int argc, char *argv[])
 	struct rusage	 ru;
 	struct timespec	 start_time, now_time;
 	struct validation_data vd = { 0 };
+	struct ca	 *ca;
 
 	clock_gettime(CLOCK_MONOTONIC, &start_time);
 
@@ -1037,34 +1048,18 @@ main(int argc, char *argv[])
 	RB_INIT(&vd.brks);
 	RB_INIT(&vd.vaps);
 	RB_INIT(&vd.vsps);
-	RB_INIT(&vd.ncas);
+	RB_INIT(&vd.cas);
 	RB_INIT(&vd.ccr.mfts);
 	RB_INIT(&vd.ccr.vrps);
 	RB_INIT(&vd.ccr.tas);
 
-	/* If started as root, priv-drop to _rpki-client */
-	if (getuid() == 0) {
-		struct passwd *pw;
-
-		pw = getpwnam("_rpki-client");
-		if (!pw)
-			errx(1, "no _rpki-client user to revoke to");
-		if (setgroups(1, &pw->pw_gid) == -1 ||
-		    setresgid(pw->pw_gid, pw->pw_gid, pw->pw_gid) == -1 ||
-		    setresuid(pw->pw_uid, pw->pw_uid, pw->pw_uid) == -1)
-			err(1, "unable to revoke privs");
-	}
 	cachedir = RPKI_PATH_BASE_DIR;
 	outputdir = RPKI_PATH_OUT_DIR;
 	repo_timeout = timeout / 4;
 	skiplistfile = DEFAULT_SKIPLIST_FILE;
 
-	if (pledge("stdio rpath wpath cpath inet fattr dns sendfd recvfd "
-	    "proc exec unveil", NULL) == -1)
-		err(1, "pledge");
-
 	while ((c =
-	    getopt(argc, argv, "0Ab:Bcd:e:fH:jmnop:P:Rs:S:t:vVx")) != -1)
+	    getopt(argc, argv, "0Ab:Bcd:e:fH:jmNnop:P:rRs:S:t:vVx")) != -1)
 		switch (c) {
 		case '0':
 			excludeas0 = 0;
@@ -1101,6 +1096,9 @@ main(int argc, char *argv[])
 		case 'm':
 			outformats |= FORMAT_OMETRIC;
 			break;
+		case 'N':
+			retry_all_ncas = 1;
+			break;
 		case 'n':
 			noop = 1;
 			break;
@@ -1117,6 +1115,10 @@ main(int argc, char *argv[])
 			    X509_TIME_MAX, &errs);
 			if (errs)
 				errx(1, "-P: time in seconds %s", errs);
+			noop = 1;
+			break;
+		case 'r':
+			outformats |= FORMAT_RTRX;
 			break;
 		case 'R':
 			rrdpon = 0;
@@ -1153,6 +1155,28 @@ main(int argc, char *argv[])
 
 	argv += optind;
 	argc -= optind;
+
+	if (outformats & FORMAT_RTRX) {
+		/* Open RTRx socket before we drop priv */
+		rtrx_connect();
+	}
+
+	/* If started as root, priv-drop to _rpki-client */
+	if (getuid() == 0) {
+		struct passwd *pw;
+
+		pw = getpwnam("_rpki-client");
+		if (!pw)
+			errx(1, "no _rpki-client user to revoke to");
+		if (setgroups(1, &pw->pw_gid) == -1 ||
+		    setresgid(pw->pw_gid, pw->pw_gid, pw->pw_gid) == -1 ||
+		    setresuid(pw->pw_uid, pw->pw_uid, pw->pw_uid) == -1)
+			err(1, "unable to revoke privs");
+	}
+
+	if (pledge("stdio rpath wpath cpath inet fattr dns sendfd recvfd "
+	    "proc exec unveil", NULL) == -1)
+		err(1, "pledge");
 
 	if (!filemode) {
 		if (argc == 1)
@@ -1347,13 +1371,46 @@ main(int argc, char *argv[])
 	/* change working directory to the cache directory */
 	if (fchdir(cachefd) == -1)
 		err(1, "fchdir");
+	if (filemode || noop)
+		close(cachefd);
 
-	while (entity_queue > 0 && !killme) {
+	if (!noop) {
+		ca_state_load();
+		nca_history_load();
+	}
+
+	while ((entity_queue > 0 || entity_lowprio_queue > 0) && !killme) {
 		int polltim;
 
 		if (printinfo) {
 			printinfo = 0;
-			repo_printinfo(entity_queue);
+			repo_printinfo(entity_queue, entity_lowprio_queue);
+		}
+
+		/*
+		 * If there isn't much else to do, work the low priority queue.
+		 */
+		if (entity_queue == 0 && entity_lowprio_queue > 0) {
+			struct entity *ent, *ent_tmp;
+			struct repo *rp;
+
+			TAILQ_FOREACH_SAFE(ent, &lowprio_queue, entries,
+			    ent_tmp) {
+				TAILQ_REMOVE(&lowprio_queue, ent, entries);
+				entity_lowprio_queue--;
+
+				if (ca_is_bad(&vd.cas, ent->certid)) {
+					entity_free(ent);
+					continue;
+				}
+
+				entity_queue++;
+				rp = repo_byid(ent->repoid);
+				if (!repo_queued(rp, ent)) {
+					entity_write_req(ent);
+					entity_free(ent);
+				}
+			}
 		}
 
 		polltim = repo_check_timeout(INFTIM);
@@ -1443,7 +1500,6 @@ main(int argc, char *argv[])
 		if ((pfd[3].revents & POLLIN)) {
 			switch (ibuf_read(pfd[3].fd, queues[3])) {
 			case -1:
-				abort();
 				err(1, "ibuf_read");
 			case 0:
 				errx(1, "ibuf_read: connection closed");
@@ -1475,7 +1531,7 @@ main(int argc, char *argv[])
 
 	signal(SIGALRM, SIG_DFL);
 	if (killme) {
-		repo_printinfo(entity_queue);
+		repo_printinfo(entity_queue, entity_lowprio_queue);
 		syslog(LOG_CRIT|LOG_DAEMON,
 		    "excessive runtime (%d seconds), giving up", timeout);
 		errx(1, "excessive runtime (%d seconds), giving up", timeout);
@@ -1530,8 +1586,8 @@ main(int argc, char *argv[])
 	}
 
 	/* processing did not finish because of error */
-	if (entity_queue != 0) {
-		repo_printinfo(entity_queue);
+	if (entity_queue != 0 || entity_lowprio_queue != 0) {
+		repo_printinfo(entity_queue, entity_lowprio_queue);
 		errx(1, "not all files processed, giving up");
 	}
 
@@ -1539,10 +1595,16 @@ main(int argc, char *argv[])
 	if (filemode)
 		return rc;
 
+	RB_FOREACH(ca, ca_tree, &vd.cas)
+		repo_stat_count_ca(ca);
+
 	logx("all files parsed: generating output");
 
-	if (!noop)
+	if (!noop && rc == 0)
 		repo_cleanup(&fpt, cachefd);
+
+	if (!noop)
+		close(cachefd);
 
 	clock_gettime(CLOCK_MONOTONIC, &now_time);
 	timespecsub(&now_time, &start_time, &stats.elapsed_time);
@@ -1561,9 +1623,15 @@ main(int argc, char *argv[])
 
 	vd.buildtime = get_current_time();
 
+	if (!noop && rc == 0) {
+		ca_state_save(&vd.cas, vd.buildtime);
+		nca_history_save(&vd.cas, vd.buildtime);
+	}
+
 	/* change working directory to the output directory */
 	if (fchdir(outdirfd) == -1)
 		err(1, "fchdir output dir");
+	close(outdirfd);
 
 	for (i = 0; i < talsz; i++) {
 		repo_tal_stats_collect(sum_stats, i, &talstats[i]);
@@ -1573,7 +1641,7 @@ main(int argc, char *argv[])
 
 	serialize_ccr_content(&vd);
 
-	if (outputfiles(&vd, &stats))
+	if (outputfiles(&vd, &stats, rc))
 		rc = 1;
 
 	printf("Processing time %lld seconds "
@@ -1600,9 +1668,14 @@ main(int argc, char *argv[])
 		    stats.repo_tal_stats.spls_invalid);
 	}
 	printf("BGPsec Router Certificates: %u\n", stats.repo_tal_stats.brks);
-	printf("Certificates: %u (%u invalid, %u non-functional)\n",
-	    stats.repo_tal_stats.certs, stats.repo_tal_stats.certs_fail,
-	    stats.repo_tal_stats.certs_nonfunc);
+	printf("Certificates: %u (%u invalid, %u non-functional, %u sync "
+	    "deferred, %u unconfirmed, %u bad)\n",
+	    stats.repo_tal_stats.certs,
+	    stats.repo_tal_stats.certs_fail,
+	    stats.repo_tal_stats.certs_nonfunc,
+	    stats.repo_tal_stats.certs_nonfunc_deferred,
+	    stats.repo_tal_stats.certs_unconfirmed,
+	    stats.repo_tal_stats.certs_bad);
 	printf("Trust Anchor Locators: %u (%u invalid)\n",
 	    stats.tals, talsz - stats.tals);
 	printf("Manifests: %u (%u failed parse, %u seqnum gaps)\n",
@@ -1632,7 +1705,7 @@ main(int argc, char *argv[])
 
 usage:
 	fprintf(stderr,
-	    "usage: rpki-client [-0ABcjmnoRVvx] [-b sourceaddr] [-d cachedir]"
+	    "usage: rpki-client [-0ABcjmNnoRrVvx] [-b sourceaddr] [-d cachedir]"
 	    " [-e rsync_prog]\n"
 	    "                   [-H fqdn] [-P posix-seconds] [-p threads]"
 	    " [-S skiplist]\n"

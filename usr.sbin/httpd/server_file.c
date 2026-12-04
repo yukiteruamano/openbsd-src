@@ -1,4 +1,4 @@
-/*	$OpenBSD: server_file.c,v 1.80 2024/04/29 16:17:46 florian Exp $	*/
+/*	$OpenBSD: server_file.c,v 1.89 2026/12/03 19:34:04 armani Exp $	*/
 
 /*
  * Copyright (c) 2006 - 2017 Reyk Floeter <reyk@openbsd.org>
@@ -40,33 +40,40 @@
 #define MINIMUM(a, b)	(((a) < (b)) ? (a) : (b))
 #define MAXIMUM(a, b)	(((a) > (b)) ? (a) : (b))
 
-int		 server_file_access(struct httpd *, struct client *,
-		    char *, size_t);
-int		 server_file_request(struct httpd *, struct client *,
-		    struct media_type *, int, const struct stat *);
-int		 server_partial_file_request(struct httpd *, struct client *,
-		    struct media_type *, int, const struct stat *,
-		    char *);
-int		 server_file_index(struct httpd *, struct client *, int,
-		    struct stat *);
-int		 server_file_modified_since(struct http_descriptor *,
-		    const struct timespec *);
-int		 server_file_method(struct client *);
-int		 parse_range_spec(char *, size_t, struct range *);
-int		 parse_ranges(struct client *, char *, size_t);
-static int	 select_visible(const struct dirent *);
+int			 server_file_access(struct httpd *,
+    struct server_request *, char *, size_t);
+int			 server_file_request(struct httpd *,
+    struct server_request *, struct media_type *, int,
+    const struct stat *);
+int			 server_partial_file_request(struct httpd *,
+    struct server_request *, struct media_type *, int,
+    const struct stat *, char *);
+int			 server_file_index(struct httpd *,
+    struct server_request *, int, struct stat *);
+int			 server_file_modified_since(struct http_descriptor *,
+    const struct timespec *);
+int			 server_file_method(struct server_request *);
+int			 parse_range_spec(char *, off_t, struct range *);
+int			 parse_ranges(struct server_request *, char *, off_t);
+static int		 select_visible(const struct dirent *);
+int			 server_file_dir_access(struct httpd *,
+    struct server_request *, char *, size_t);
+static int		 server_file_gzip_access(struct server_request *,
+    const char *, struct stat *, int *);
+static struct kv	*server_file_getrange(struct http_descriptor *);
+static void		 server_file_read(struct bufferevent *, void *);
+static void		 server_file_write(struct bufferevent *, void *);
 
 int
-server_file_access(struct httpd *env, struct client *clt,
+server_file_access(struct httpd *env, struct server_request *req,
     char *path, size_t len)
 {
-	struct http_descriptor	*desc = clt->clt_descreq;
-	struct server_config	*srv_conf = clt->clt_srv_conf;
+	struct http_descriptor	*desc = req->req_desc;
+	struct server_config	*srv_conf = req->req_srv_conf;
 	struct stat		 st;
-	struct kv		*r, key;
+	struct kv		*r;
 	struct media_type	*media;
-	char			*newpath, *encodedpath;
-	int			 ret, fd;
+	int			 fd, ret;
 
 	if ((fd = open(path, O_RDONLY)) == -1) {
 		switch (errno) {
@@ -85,70 +92,10 @@ server_file_access(struct httpd *env, struct client *clt,
 	}
 
 	if (S_ISDIR(st.st_mode)) {
-		/* Deny access if directory indexing is disabled */
-		if (srv_conf->flags & SRVFLAG_NO_INDEX) {
-			close(fd);
-			return (403);
-		}
-
-		if (desc->http_path_alias != NULL) {
-			/* Recursion - the index "file" is a directory? */
-			close(fd);
-			return (500);
-		}
-
-		/* Redirect to path with trailing "/" */
-		if (path[strlen(path) - 1] != '/') {
-			close(fd);
-			if ((encodedpath = url_encode(desc->http_path)) == NULL)
-				return (500);
-			if (asprintf(&newpath, "%s/", encodedpath) == -1) {
-				free(encodedpath);
-				return (500);
-			}
-			free(encodedpath);
-
-			/* Path alias will be used for the redirection */
-			desc->http_path_alias = newpath;
-
-			/* Indicate that the file has been moved */
-			return (301);
-		}
-
-		/* Append the default index file to the location */
-		if (asprintf(&newpath, "%s%s", desc->http_path,
-		    srv_conf->index) == -1) {
-			close(fd);
-			return (500);
-		}
-		desc->http_path_alias = newpath;
-		if (server_getlocation(clt, newpath) != srv_conf) {
-			/* The location has changed */
-			close(fd);
-			return (server_file(env, clt));
-		}
-
-		/* Otherwise append the default index file to the path */
-		if (strlcat(path, srv_conf->index, len) >= len) {
-			close(fd);
-			return (403);
-		}
-
-		ret = server_file_access(env, clt, path, len);
-		if (ret == 404) {
-			/*
-			 * Index file not found; fail if auto-indexing is
-			 * not enabled, otherwise return success but
-			 * indicate directory with S_ISDIR of the previous
-			 * stat.
-			 */
-			if ((srv_conf->flags & SRVFLAG_AUTO_INDEX) == 0) {
-				close(fd);
-				return (403);
-			}
-
-			return (server_file_index(env, clt, fd, &st));
-		}
+		ret = server_file_dir_access(env, req, path, len);
+		/* no index file, auto-index enabled */
+		if (ret == 404)
+			return (server_file_index(env, req, fd, &st));
 		close(fd);
 		return (ret);
 	} else if (!S_ISREG(st.st_mode)) {
@@ -160,68 +107,165 @@ server_file_access(struct httpd *env, struct client *clt,
 	media = media_find_config(env, srv_conf, path);
 
 	/* Only consider range requests for GET */
-	if (desc->http_method == HTTP_METHOD_GET) {
-		key.kv_key = "Range";
-		r = kv_find(&desc->http_headers, &key);
-		if (r != NULL)
-			return (server_partial_file_request(env, clt, media,
-			    fd, &st, r->kv_value));
-	}
+	if ((r = server_file_getrange(desc)) != NULL)
+		return (server_partial_file_request(env, req, media, fd, &st,
+		    r->kv_value));
 
 	/* change path to path.gz if necessary. */
-	if (srv_conf->flags & SRVFLAG_GZIP_STATIC) {
-		struct http_descriptor	*req = clt->clt_descreq;
-		struct http_descriptor	*resp = clt->clt_descresp;
-		struct stat		 gzst;
-		int			 gzfd;
-		char			 gzpath[PATH_MAX];
-
-		/* check Accept-Encoding header */
-		key.kv_key = "Accept-Encoding";
-		r = kv_find(&req->http_headers, &key);
-
-		if (r != NULL && strstr(r->kv_value, "gzip") != NULL) {
-			/* append ".gz" to path and check existence */
-			ret = snprintf(gzpath, sizeof(gzpath), "%s.gz", path);
-			if (ret < 0 || (size_t)ret >= sizeof(gzpath)) {
-				close(fd);
-				return (500);
-			}
-
-			if ((gzfd = open(gzpath, O_RDONLY)) != -1) {
-				/* .gz must be a file, and not older */
-				if (fstat(gzfd, &gzst) != -1 &&
-				    S_ISREG(gzst.st_mode) &&
-				    timespeccmp(&gzst.st_mtim, &st.st_mtim,
-				    >=)) {
-					kv_add(&resp->http_headers,
-					    "Content-Encoding", "gzip");
-					/* Use original file timestamp */
-					gzst.st_mtim = st.st_mtim;
-					st = gzst;
-					close(fd);
-					fd = gzfd;
-				} else {
-					close(gzfd);
-				}
-			}
-		}
+	if ((server_file_gzip_access(req, path, &st, &fd) == -1)) {
+		close(fd);
+		return (500);
 	}
 
-	return (server_file_request(env, clt, media, fd, &st));
+	return (server_file_request(env, req, media, fd, &st));
+}
+
+/*
+ * Return the Range header of a GET request, or NULL if the request
+ * is not a GET request or carries no Range header.
+ */
+static struct kv *
+server_file_getrange(struct http_descriptor *desc)
+{
+	struct kv		 key;
+	if (desc->http_method != HTTP_METHOD_GET)
+		return (NULL);
+
+	key.kv_key = "Range";
+	return (kv_find(&desc->http_headers, &key));
+}
+
+/*
+ * Serve a pre-compressed "path.gz" instead of path if "gzip-static"
+ * is enabled, the client accepts gzip and the .gz file is a regular
+ * file not older than the original.
+ * Returns -1 if the .gz path is too long, else 0.
+ */
+static int
+server_file_gzip_access(struct server_request *req,
+    const char *path, struct stat *st, int *fd)
+{
+	struct server_config	*srv_conf = req->req_srv_conf;
+	struct http_descriptor	*desc = req->req_desc;
+	struct http_descriptor	*resp = req->req_resp;
+	struct stat		 gzst;
+	int			 gzfd;
+	char			 gzpath[PATH_MAX];
+	int			 ret;
+	struct kv		*r, key;
+
+	if ((srv_conf->flags & SRVFLAG_GZIP_STATIC) == 0)
+		return (0);
+	/* check Accept-Encoding header */
+	key.kv_key = "Accept-Encoding";
+	r = kv_find(&desc->http_headers, &key);
+
+	if (r == NULL || strstr(r->kv_value, "gzip") == NULL)
+		return (0);
+
+	/* append ".gz" to path and check existence */
+	ret = snprintf(gzpath, sizeof(gzpath), "%s.gz", path);
+	if (ret < 0 || (size_t)ret >= sizeof(gzpath))
+		return (-1);
+
+	if ((gzfd = open(gzpath, O_RDONLY)) == -1)
+		return (0);
+	/* .gz must be a file, and not older */
+	if (fstat(gzfd, &gzst) != -1 && S_ISREG(gzst.st_mode) &&
+	    timespeccmp(&gzst.st_mtim, &st->st_mtim, >=)) {
+		kv_add(&resp->http_headers, "Content-Encoding", "gzip");
+		/* Use original file timestamp */
+		gzst.st_mtim = st->st_mtim;
+		*st = gzst;
+		close(*fd);
+		*fd = gzfd;
+	} else {
+		close(gzfd);
+	}
+	return (0);
+}
+
+/*
+ * Handle a request for a directory: redirect to the path with a
+ * trailing slash, or try the configured index file.
+ *
+ * Returns
+ *   0     response has been handled,
+ *   404   no index file but auto-indexing is enabled
+ *   other HTTP status code (301 redirect, 403, 500) or -1.
+ */
+int
+server_file_dir_access(struct httpd *env, struct server_request *req,
+    char *path, size_t len)
+{
+	struct http_descriptor	*desc = req->req_desc;
+	struct server_config	*srv_conf = req->req_srv_conf;
+	char			*newpath, *encodedpath;
+	int			 ret;
+
+	/* Deny access if directory indexing is disabled */
+	if (srv_conf->flags & SRVFLAG_NO_INDEX)
+		return (403);
+
+	/* Recursion - the index "file" is a directory? */
+	if (desc->http_path_alias != NULL)
+		return (500);
+
+	/* Redirect to path with trailing "/" */
+	if (path[strlen(path) - 1] != '/') {
+		if ((encodedpath = url_encode(desc->http_path)) == NULL)
+			return (500);
+		if (asprintf(&newpath, "%s/", encodedpath) == -1) {
+			free(encodedpath);
+			return (500);
+		}
+		free(encodedpath);
+
+		/* Path alias will be used for the redirection */
+		desc->http_path_alias = newpath;
+
+		/* Indicate that the file has been moved */
+		return (301);
+	}
+
+	/* Append the default index file to the location */
+	if (asprintf(&newpath, "%s%s", desc->http_path, srv_conf->index) == -1)
+		return (500);
+	desc->http_path_alias = newpath;
+	if (server_getlocation(req, newpath) != srv_conf) {
+		/* The location has changed */
+		return (server_file(env, req));
+	}
+
+	/* Otherwise append the default index file to the path */
+	if (strlcat(path, srv_conf->index, len) >= len)
+		return (403);
+
+	ret = server_file_access(env, req, path, len);
+	/* Index file not found; fail if auto-indexing is not enabled */
+	if (ret == 404 && (srv_conf->flags & SRVFLAG_AUTO_INDEX) == 0)
+		return (403);
+	return (ret);
 }
 
 int
-server_file(struct httpd *env, struct client *clt)
+server_file(struct httpd *env, struct server_request *req)
 {
-	struct http_descriptor	*desc = clt->clt_descreq;
-	struct server_config	*srv_conf = clt->clt_srv_conf;
+	struct http_descriptor	*desc = req->req_desc;
+	struct server_config	*srv_conf = req->req_srv_conf;
 	char			 path[PATH_MAX];
 	const char		*stripped, *errstr = NULL;
 	int			 ret = 500;
 
+	/*
+	 * Check the location that serves the request as a directory
+	 * index may have changed it since last server_response
+	 */
+	if (server_http_access(req, srv_conf) == -1)
+		return (-1);
+
 	if (srv_conf->flags & SRVFLAG_FCGI)
-		return (server_fcgi(env, clt));
+		return (server_fcgi(env, req));
 
 	/* Request path is already canonicalized */
 	stripped = server_root_strip(
@@ -235,7 +279,7 @@ server_file(struct httpd *env, struct client *clt)
 	}
 
 	/* Returns HTTP status code on error */
-	if ((ret = server_file_access(env, clt, path, sizeof(path))) > 0) {
+	if ((ret = server_file_access(env, req, path, sizeof(path))) > 0) {
 		errstr = desc->http_path_alias != NULL ?
 		    desc->http_path_alias : desc->http_path;
 		goto abort;
@@ -246,14 +290,14 @@ server_file(struct httpd *env, struct client *clt)
  abort:
 	if (errstr == NULL)
 		errstr = strerror(errno);
-	server_abort_http(clt, ret, errstr);
+	server_abort_http(req, ret, errstr);
 	return (-1);
 }
 
 int
-server_file_method(struct client *clt)
+server_file_method(struct server_request *req)
 {
-	struct http_descriptor	*desc = clt->clt_descreq;
+	struct http_descriptor	*desc = req->req_desc;
 
 	switch (desc->http_method) {
 	case HTTP_METHOD_GET:
@@ -268,30 +312,31 @@ server_file_method(struct client *clt)
 }
 
 int
-server_file_request(struct httpd *env, struct client *clt, struct media_type
-    *media, int fd, const struct stat *st)
+server_file_request(struct httpd *env, struct server_request *req,
+    struct media_type *media, int fd, const struct stat *st)
 {
-	struct server_config	*srv_conf = clt->clt_srv_conf;
+	struct client		*clt = req->req_clt;
+	struct server_config	*srv_conf = req->req_srv_conf;
 	const char		*errstr = NULL;
 	int			 ret, code = 500;
 	size_t			 bufsiz;
 
-	if ((ret = server_file_method(clt)) != 0) {
+	if ((ret = server_file_method(req)) != 0) {
 		code = ret;
 		goto abort;
 	}
 
-	if ((ret = server_file_modified_since(clt->clt_descreq, &st->st_mtim))
-	    != -1) {
+	if ((ret = server_file_modified_since(req->req_desc,
+	    &st->st_mtim)) != -1) {
 		/* send the header without a body */
-		if ((ret = server_response_http(clt, ret, media, -1,
+		if ((ret = server_response_http(req, ret, media, -1,
 		    MINIMUM(time(NULL), st->st_mtim.tv_sec))) == -1)
 			goto fail;
 		close(fd);
 		goto done;
 	}
 
-	ret = server_response_http(clt, 200, media, st->st_size,
+	ret = server_response_http(req, 200, media, st->st_size,
 	    MINIMUM(time(NULL), st->st_mtim.tv_sec));
 	switch (ret) {
 	case -1:
@@ -304,26 +349,26 @@ server_file_request(struct httpd *env, struct client *clt, struct media_type
 		break;
 	}
 
-	clt->clt_fd = fd;
-	if (clt->clt_srvbev != NULL)
-		bufferevent_free(clt->clt_srvbev);
+	req->req_fd = fd;
+	if (req->req_srvbev != NULL)
+		bufferevent_free(req->req_srvbev);
 
-	clt->clt_srvbev_throttled = 0;
-	clt->clt_srvbev = bufferevent_new(clt->clt_fd, server_read,
-	    server_write, server_file_error, clt);
-	if (clt->clt_srvbev == NULL) {
+	req->req_srvbev_throttled = 0;
+	req->req_srvbev = bufferevent_new(req->req_fd, server_file_read,
+	    server_file_write, server_file_error, req);
+	if (req->req_srvbev == NULL) {
 		errstr = "failed to allocate file buffer event";
 		goto fail;
 	}
 
 	/* Adjust read watermark to the optimal file io size */
 	bufsiz = MAXIMUM(st->st_blksize, 64 * 1024);
-	bufferevent_setwatermark(clt->clt_srvbev, EV_READ, 0,
+	bufferevent_setwatermark(req->req_srvbev, EV_READ, 0,
 	    bufsiz);
 
-	bufferevent_settimeout(clt->clt_srvbev,
+	bufferevent_settimeout(req->req_srvbev,
 	    srv_conf->timeout.tv_sec, srv_conf->timeout.tv_sec);
-	bufferevent_enable(clt->clt_srvbev, EV_READ);
+	bufferevent_enable(req->req_srvbev, EV_READ);
 	bufferevent_disable(clt->clt_bev, EV_READ);
 
  done:
@@ -338,25 +383,27 @@ server_file_request(struct httpd *env, struct client *clt, struct media_type
 		close(fd);
 	if (errstr == NULL)
 		errstr = strerror(errno);
-	server_abort_http(clt, code, errstr);
+	server_abort_http(req, code, errstr);
 	return (-1);
 }
 
 int
-server_partial_file_request(struct httpd *env, struct client *clt,
+server_partial_file_request(struct httpd *env, struct server_request *req,
     struct media_type *media, int fd, const struct stat *st, char *range_str)
 {
-	struct server_config	*srv_conf = clt->clt_srv_conf;
-	struct http_descriptor	*resp = clt->clt_descresp;
+	struct client		*clt = req->req_clt;
+	struct server_config	*srv_conf = req->req_srv_conf;
+	struct http_descriptor	*resp = req->req_resp;
 	struct media_type	 multipart_media;
-	struct range_data	*r = &clt->clt_ranges;
+	struct range_data	*r = &req->req_ranges;
 	struct range		*range;
-	size_t			 content_length = 0, bufsiz;
+	off_t			 content_length = 0, range_length;
+	size_t			 bufsiz;
 	int			 code = 500, i, nranges, ret;
 	char			 content_range[64];
 	const char		*errstr = NULL;
 
-	if ((nranges = parse_ranges(clt, range_str, st->st_size)) < 1) {
+	if ((nranges = parse_ranges(req, range_str, st->st_size)) < 1) {
 		code = 416;
 		(void)snprintf(content_range, sizeof(content_range),
 		    "bytes */%lld", st->st_size);
@@ -379,7 +426,7 @@ server_partial_file_request(struct httpd *env, struct client *clt,
 		content_length += range->end - range->start + 1;
 	} else {
 		/* Add boundary, all parts will be handled by the callback */
-		arc4random_buf(&clt->clt_boundary, sizeof(clt->clt_boundary));
+		arc4random_buf(&req->req_boundary, sizeof(req->req_boundary));
 
 		/* Calculate Content-Length of the complete multipart body */
 		for (i = 0; i < nranges; i++) {
@@ -390,18 +437,27 @@ server_partial_file_request(struct httpd *env, struct client *clt,
 			    "\r\n--%llu\r\n"
 			    "Content-Type: %s/%s\r\n"
 			    "Content-Range: bytes %lld-%lld/%lld\r\n\r\n",
-			    clt->clt_boundary,
+			    req->req_boundary,
 			    media->media_type, media->media_subtype,
 			    range->start, range->end, st->st_size)) < 0)
 				goto abort;
 
 			/* Add data length */
-			content_length += ret + range->end - range->start + 1;
-
+			range_length = range->end - range->start + 1;
+			if (content_length > LLONG_MAX - ret ||
+			    range_length > LLONG_MAX - content_length - ret) {
+				errno = EOVERFLOW;
+				goto abort;
+			}
+			content_length += ret + range_length;
 		}
 		if ((ret = snprintf(NULL, 0, "\r\n--%llu--\r\n",
-		    clt->clt_boundary)) < 0)
+		    req->req_boundary)) < 0)
 			goto abort;
+		if (content_length > LLONG_MAX - ret) {
+			errno = EOVERFLOW;
+			goto abort;
+		}
 		content_length += ret;
 
 		/* prepare multipart/byteranges media type */
@@ -409,14 +465,14 @@ server_partial_file_request(struct httpd *env, struct client *clt,
 		    sizeof(multipart_media.media_type));
 		(void)snprintf(multipart_media.media_subtype,
 		    sizeof(multipart_media.media_subtype),
-		    "byteranges; boundary=%llu", clt->clt_boundary);
+		    "byteranges; boundary=%llu", req->req_boundary);
 		media = &multipart_media;
 	}
 
 	/* Start with first range */
 	r->range_toread = TOREAD_HTTP_RANGE;
 
-	ret = server_response_http(clt, 206, media, content_length,
+	ret = server_response_http(req, 206, media, content_length,
 	    MINIMUM(time(NULL), st->st_mtim.tv_sec));
 	switch (ret) {
 	case -1:
@@ -429,26 +485,26 @@ server_partial_file_request(struct httpd *env, struct client *clt,
 		break;
 	}
 
-	clt->clt_fd = fd;
-	if (clt->clt_srvbev != NULL)
-		bufferevent_free(clt->clt_srvbev);
+	req->req_fd = fd;
+	if (req->req_srvbev != NULL)
+		bufferevent_free(req->req_srvbev);
 
-	clt->clt_srvbev_throttled = 0;
-	clt->clt_srvbev = bufferevent_new(clt->clt_fd, server_read_httprange,
-	    server_write, server_file_error, clt);
-	if (clt->clt_srvbev == NULL) {
+	req->req_srvbev_throttled = 0;
+	req->req_srvbev = bufferevent_new(req->req_fd, server_read_httprange,
+	    server_file_write, server_file_error, req);
+	if (req->req_srvbev == NULL) {
 		errstr = "failed to allocate file buffer event";
 		goto fail;
 	}
 
 	/* Adjust read watermark to the optimal file io size */
 	bufsiz = MAXIMUM(st->st_blksize, 64 * 1024);
-	bufferevent_setwatermark(clt->clt_srvbev, EV_READ, 0,
+	bufferevent_setwatermark(req->req_srvbev, EV_READ, 0,
 	    bufsiz);
 
-	bufferevent_settimeout(clt->clt_srvbev,
+	bufferevent_settimeout(req->req_srvbev,
 	    srv_conf->timeout.tv_sec, srv_conf->timeout.tv_sec);
-	bufferevent_enable(clt->clt_srvbev, EV_READ);
+	bufferevent_enable(req->req_srvbev, EV_READ);
 	bufferevent_disable(clt->clt_bev, EV_READ);
 
  done:
@@ -463,29 +519,30 @@ server_partial_file_request(struct httpd *env, struct client *clt,
 		close(fd);
 	if (errstr == NULL)
 		errstr = strerror(errno);
-	server_abort_http(clt, code, errstr);
+	server_abort_http(req, code, errstr);
 	return (-1);
 }
 
 /* ignore hidden files starting with a dot */
-static int 
+static int
 select_visible(const struct dirent *dp)
 {
-    if (dp->d_name[0] == '.' &&
-	!(dp->d_name[1] == '.' && dp->d_name[2] == '\0'))
-	    return 0;
-    else
-	    return 1;
+	if (dp->d_name[0] == '.' &&
+	    !(dp->d_name[1] == '.' && dp->d_name[2] == '\0'))
+		return 0;
+	else
+		return 1;
 }
 
 int
-server_file_index(struct httpd *env, struct client *clt, int fd,
+server_file_index(struct httpd *env, struct server_request *req, int fd,
     struct stat *st)
 {
+	struct client		 *clt = req->req_clt;
 	char			  path[PATH_MAX];
 	char			  tmstr[21];
-	struct http_descriptor	 *desc = clt->clt_descreq;
-	struct server_config	 *srv_conf = clt->clt_srv_conf;
+	struct http_descriptor	 *desc = req->req_desc;
+	struct server_config	 *srv_conf = req->req_srv_conf;
 	struct dirent		**namelist, *dp;
 	int			  namesize, i, ret, skip;
 	int			  code = 500;
@@ -495,9 +552,9 @@ server_file_index(struct httpd *env, struct client *clt, int fd,
 	char			 *escapeduri, *escapedhtml, *escapedpath;
 	struct tm		  tm;
 	time_t			  t, dir_mtime;
-	char 			  human_size[FMT_SCALED_STRSIZE];
+	char			  human_size[FMT_SCALED_STRSIZE];
 
-	if ((ret = server_file_method(clt)) != 0) {
+	if ((ret = server_file_method(req)) != 0) {
 		code = ret;
 		goto abort;
 	}
@@ -579,19 +636,19 @@ server_file_index(struct httpd *env, struct client *clt, int fd,
 			    "<td><a href=\"%s%s/\">%s/</a></td>\n"
 			    "    <td data-o=\"%lld\">%s</td><td>%s</td></tr>\n",
 			    strchr(escapeduri, ':') != NULL ? "./" : "",
-			    escapeduri, escapedhtml, 
+			    escapeduri, escapedhtml,
 			    (long long)t, tmstr, "-") == -1)
 				skip = 1;
 		} else if (S_ISREG(subst.st_mode)) {
 			if ((fmt_scaled(subst.st_size, human_size) != 0) ||
-			   (evbuffer_add_printf(evb,
-			    "<tr><td><a href=\"%s%s\">%s</a></td>\n"
-			    "    <td data-o=\"%lld\">%s</td>"
-			    "<td title=\"%llu\">%s</td></tr>\n",
-			    strchr(escapeduri, ':') != NULL ? "./" : "",
-			    escapeduri, escapedhtml,
-			    (long long)t, tmstr, 
-			    subst.st_size, human_size) == -1))
+			    (evbuffer_add_printf(evb,
+			     "<tr><td><a href=\"%s%s\">%s</a></td>\n"
+			     "    <td data-o=\"%lld\">%s</td>"
+			     "<td title=\"%llu\">%s</td></tr>\n",
+			     strchr(escapeduri, ':') != NULL ? "./" : "",
+			     escapeduri, escapedhtml,
+			     (long long)t, tmstr,
+			     subst.st_size, human_size) == -1))
 				skip = 1;
 		}
 		free(escapeduri);
@@ -611,7 +668,7 @@ server_file_index(struct httpd *env, struct client *clt, int fd,
 	fd = -1;
 
 	media = media_find_config(env, srv_conf, "index.html");
-	ret = server_response_http(clt, 200, media, EVBUFFER_LENGTH(evb),
+	ret = server_response_http(req, 200, media, EVBUFFER_LENGTH(evb),
 	    dir_mtime);
 	switch (ret) {
 	case -1:
@@ -624,7 +681,8 @@ server_file_index(struct httpd *env, struct client *clt, int fd,
 		break;
 	}
 
-	if (server_bufferevent_write_buffer(clt, evb) == -1)
+	if (server_resp_body_buffer(req, evb) == -1 ||
+	    server_resp_end(req) == -1)
 		goto fail;
 	evbuffer_free(evb);
 	evb = NULL;
@@ -648,14 +706,49 @@ server_file_index(struct httpd *env, struct client *clt, int fd,
 		close(fd);
 	if (evb != NULL)
 		evbuffer_free(evb);
-	server_abort_http(clt, code, desc->http_path);
+	server_abort_http(req, code, desc->http_path);
 	return (-1);
+}
+
+static void
+server_file_read(struct bufferevent *bev, void *arg)
+{
+	struct server_request	*req = arg;
+	struct client		*clt = req->req_clt;
+	struct evbuffer		*src = EVBUFFER_INPUT(bev);
+
+	getmonotime(&clt->clt_tv_last);
+
+	if (!EVBUFFER_LENGTH(src))
+		return;
+	if (server_resp_body_buffer(req, src) == -1) {
+		server_close(clt, strerror(errno));
+		return;
+	}
+	if (clt->clt_done) {
+		(*bev->errorcb)(bev, EVBUFFER_READ, bev->cbarg);
+		return;
+	}
+
+	if (!server_resp_writable(req)) {
+		bufferevent_disable(req->req_srvbev, EV_READ);
+		req->req_srvbev_throttled = 1;
+	}
+}
+
+static void
+server_file_write(struct bufferevent *bev, void *arg)
+{
+	struct server_request	*req = arg;
+
+	server_write(bev, req->req_clt);
 }
 
 void
 server_file_error(struct bufferevent *bev, short error, void *arg)
 {
-	struct client		*clt = arg;
+	struct server_request	*req = arg;
+	struct client		*clt = req->req_clt;
 	struct evbuffer		*src, *dst;
 
 	if (error & EVBUFFER_TIMEOUT) {
@@ -672,6 +765,7 @@ server_file_error(struct bufferevent *bev, short error, void *arg)
 	}
 	if (error & (EVBUFFER_READ|EVBUFFER_WRITE|EVBUFFER_EOF)) {
 		bufferevent_disable(bev, EV_READ|EV_WRITE);
+		(void)server_resp_end(req);
 
 		clt->clt_done = 1;
 
@@ -683,9 +777,9 @@ server_file_error(struct bufferevent *bev, short error, void *arg)
 
 		if (clt->clt_persist) {
 			/* Close input file and wait for next HTTP request */
-			if (clt->clt_fd != -1)
-				close(clt->clt_fd);
-			clt->clt_fd = -1;
+			if (req->req_fd != -1)
+				close(req->req_fd);
+			req->req_fd = -1;
 			clt->clt_toread = TOREAD_HTTP_HEADER;
 			server_reset_http(clt);
 			bufferevent_enable(clt->clt_bev, EV_READ|EV_WRITE);
@@ -693,7 +787,7 @@ server_file_error(struct bufferevent *bev, short error, void *arg)
 			/* Start pipelining if the buffer is not empty */
 			if (EVBUFFER_LENGTH(src)) {
 				clt->clt_pipelining++;
-				server_read_http(clt->clt_bev, arg);
+				server_read_http(clt->clt_bev, clt);
 			}
 			return;
 		}
@@ -713,11 +807,12 @@ server_file_error(struct bufferevent *bev, short error, void *arg)
 }
 
 int
-server_file_modified_since(struct http_descriptor *desc, const struct timespec
-    *mtim)
+server_file_modified_since(struct http_descriptor *desc,
+    const struct timespec *mtim)
 {
 	struct kv	 key, *since;
 	struct tm	 tm;
+	time_t		 t;
 
 	key.kv_key = "If-Modified-Since";
 	if ((since = kv_find(&desc->http_headers, &key)) != NULL &&
@@ -729,8 +824,12 @@ server_file_modified_since(struct http_descriptor *desc, const struct timespec
 		 * the requested time.
 		 */
 		if (strptime(since->kv_value,
-		    "%a, %d %h %Y %T %Z", &tm) != NULL &&
-		    timegm(&tm) >= mtim->tv_sec)
+		    "%a, %d %h %Y %T %Z", &tm) == NULL)
+			return (-1);
+		tm.tm_wday = -1;	/* sentinel for error */
+		if ((t = timegm(&tm)) == -1 && tm.tm_wday == -1)
+			return (-1);
+		if (t >= mtim->tv_sec)
 			return (304);
 	}
 
@@ -738,11 +837,11 @@ server_file_modified_since(struct http_descriptor *desc, const struct timespec
 }
 
 int
-parse_ranges(struct client *clt, char *str, size_t file_sz)
+parse_ranges(struct server_request *req, char *str, off_t file_sz)
 {
 	int			 i = 0;
 	char			*p, *q;
-	struct range_data	*r = &clt->clt_ranges;
+	struct range_data	*r = &req->req_ranges;
 
 	memset(r, 0, sizeof(*r));
 
@@ -778,9 +877,10 @@ parse_ranges(struct client *clt, char *str, size_t file_sz)
 }
 
 int
-parse_range_spec(char *str, size_t size, struct range *r)
+parse_range_spec(char *str, off_t size, struct range *r)
 {
 	size_t		 start_str_len, end_str_len;
+	off_t		 value;
 	char		*p, *start_str, *end_str;
 	const char	*errstr;
 
@@ -797,27 +897,41 @@ parse_range_spec(char *str, size_t size, struct range *r)
 	if ((start_str_len == 0) && (end_str_len == 0))
 		return (0);
 
-	if (end_str_len) {
-		r->end = strtonum(end_str, 0, LLONG_MAX, &errstr);
-		if (errstr)
-			return (0);
+	if (size == 0)
+		return (0);
 
-		if ((size_t)r->end >= size)
+	if (start_str_len == 0) {
+		if (*end_str < '0' || *end_str > '9')
+			return (0);
+		value = strtonum(end_str, 0, size, &errstr);
+		if (errstr != NULL && errno != ERANGE)
+			return (0);
+		if (errstr != NULL)
+			r->start = 0;
+		else if (value == 0)
+			return (0);
+		else
+			r->start = size - value;
+		r->end = size - 1;
+		return (1);
+	}
+
+	if (*start_str < '0' || *start_str > '9')
+		return (0);
+	r->start = strtonum(start_str, 0, size - 1, &errstr);
+	if (errstr != NULL)
+		return (0);
+
+	if (end_str_len) {
+		if (*end_str < '0' || *end_str > '9')
+			return (0);
+		r->end = strtonum(end_str, 0, size - 1, &errstr);
+		if (errstr != NULL && errno != ERANGE)
+			return (0);
+		if (errstr != NULL)
 			r->end = size - 1;
 	} else
 		r->end = size - 1;
-
-	if (start_str_len) {
-		r->start = strtonum(start_str, 0, LLONG_MAX, &errstr);
-		if (errstr)
-			return (0);
-
-		if ((size_t)r->start >= size)
-			return (0);
-	} else {
-		r->start = size - r->end;
-		r->end = size - 1;
-	}
 
 	if (r->end < r->start)
 		return (0);

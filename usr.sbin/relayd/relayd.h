@@ -1,4 +1,4 @@
-/*	$OpenBSD: relayd.h,v 1.287 2026/06/15 11:02:13 rsadowski Exp $	*/
+/*	$OpenBSD: relayd.h,v 1.302 2026/11/22 19:10:11 rsadowski Exp $	*/
 
 /*
  * Copyright (c) 2006 - 2016 Reyk Floeter <reyk@openbsd.org>
@@ -323,6 +323,15 @@ enum digest_type {
 TAILQ_HEAD(kvlist, kv);
 RB_HEAD(kvtree, kv);
 
+#define KV_FLAG_MACRO			0x01
+#define KV_FLAG_INVALID			0x02
+#define KV_FLAG_KEY_PATTERN		0x04
+#define KV_FLAG_KEY_GLOBBING		0x08
+#define KV_FLAG_KEY_GLOBBING_ICASE	0x10
+#define KV_FLAG_VAL_PATTERN		0x20
+#define KV_FLAG_VAL_GLOBBING		0x40
+#define KV_FLAG_VAL_GLOBBING_ICASE	0x80
+
 struct kv {
 	char			*kv_key;
 	char			*kv_value;
@@ -331,10 +340,8 @@ struct kv {
 	enum key_option		 kv_option;
 	enum digest_type	 kv_digest;
 
-#define KV_FLAG_MACRO		 0x01
-#define KV_FLAG_INVALID		 0x02
-#define KV_FLAG_GLOBBING	 0x04
-	u_int8_t		 kv_flags;
+	/* KV_FLAG_*, no matching flag means literal */
+	u_int16_t		 kv_flags;
 
 	struct kvlist		 kv_children;
 	struct kv		*kv_parent;
@@ -373,7 +380,7 @@ union hashkey {
 };
 
 #define F_DISABLE		0x00000001
-#define F_BACKUP		0x00000002
+#define F_BACKUP		0x00000002 /* unused */
 #define F_USED			0x00000004
 #define F_DOWN			0x00000008
 #define F_ADD			0x00000010
@@ -446,6 +453,7 @@ struct host {
 	int			 idx;
 	u_int16_t		 he;
 	int			 code;
+	u_int16_t		 icmp_ident;
 	struct ctl_tcp_event	 cte;
 };
 TAILQ_HEAD(hostlist, host);
@@ -645,6 +653,7 @@ struct relay_rule {
 	objid_t			 rule_protoid;
 
 	u_int			 rule_action;
+	u_int			 action_log;
 #define RULE_SKIP_PROTO		 0
 #define RULE_SKIP_DIR		 1
 #define RULE_SKIP_AF		 2
@@ -655,6 +664,7 @@ struct relay_rule {
 	struct relay_rule	*rule_skip[RULE_SKIP_COUNT];
 
 #define RULE_FLAG_QUICK		0x01
+#define RULE_FLAG_LOG		0x02
 	u_int8_t		 rule_flags;
 
 	int			 rule_label;
@@ -711,7 +721,7 @@ TAILQ_HEAD(relay_rules, relay_rule);
 	"\06\01sslv3\02tlsv1.0\03tlsv1.1\04tlsv1.2\05tlsv1.3"	\
 	"\06cipher-server-preference\07client-renegotiation"
 
-#define TLSCIPHERS_DEFAULT	"HIGH:!aNULL"
+#define TLSCIPHERS_DEFAULT	"secure"
 #define TLSECDHECURVES_DEFAULT	"default"
 #define TLSDHPARAM_DEFAULT	"none"
 
@@ -939,11 +949,17 @@ struct ctl_conn {
 };
 TAILQ_HEAD(ctl_connlist, ctl_conn);
 
+struct ctl_logopt {
+	int	opt;
+	int	enable;
+};
+
 enum imsg_type {
 	IMSG_NONE,
 	IMSG_CTL_OK,		/* answer to relayctl requests */
 	IMSG_CTL_FAIL,
-	IMSG_CTL_VERBOSE,
+	IMSG_CTL_LOGLEVEL,
+	IMSG_CTL_LOGOPTION,
 	IMSG_CTL_PROCFD,
 	IMSG_CTL_END,
 	IMSG_CTL_RDR,
@@ -1001,6 +1017,7 @@ enum imsg_type {
 	IMSG_CFG_DONE,
 	IMSG_CA_PRIVENC,
 	IMSG_CA_PRIVDEC,
+	IMSG_CA_ECDSA_SIGN,
 	IMSG_SESS_PUBLISH,	/* from relay to pfe */
 	IMSG_SESS_UNPUBLISH,
 	IMSG_TLSTICKET_REKEY
@@ -1036,7 +1053,6 @@ struct privsep {
 	u_int				 ps_instance;
 
 	struct control_sock		 ps_csock;
-	struct control_socks		 ps_rcsocks;
 
 	/* Event and signal handlers */
 	struct event			 ps_evsigint;
@@ -1078,6 +1094,7 @@ struct relayd_config {
 	struct timeval		 statinterval;
 	u_int16_t		 prefork_relay;
 	u_int16_t		 opts;
+	u_int8_t		 loglevel;
 	u_int32_t		 flags;
 };
 
@@ -1115,7 +1132,6 @@ struct relayd {
 	struct relaycertlist	*sc_certs;
 	struct sessionlist	 sc_sessions;
 	char			 sc_demote_group[IFNAMSIZ];
-	u_int16_t		 sc_id;
 	int			 sc_rtable;
 
 	struct event		 sc_statev;
@@ -1135,12 +1151,15 @@ struct relayd {
 	int			 sc_reload;
 };
 
-#define RELAYD_OPT_VERBOSE		0x01
 #define RELAYD_OPT_NOACTION		0x04
-#define RELAYD_OPT_LOGUPDATE		0x08
-#define RELAYD_OPT_LOGHOSTCHECK		0x10
-#define RELAYD_OPT_LOGCON		0x20
-#define RELAYD_OPT_LOGCONERR		0x40
+#define RELAYD_OPT_LOG_STATE_CHANGE	0x08
+#define RELAYD_OPT_LOG_HOST_CHECKS	0x10
+#define RELAYD_OPT_LOG_CONN		0x20
+#define RELAYD_OPT_LOG_CONN_ERR		0x40
+
+#define RELAYD_OPT_LOG_ALL	(RELAYD_OPT_LOG_STATE_CHANGE | \
+    RELAYD_OPT_LOG_HOST_CHECKS | RELAYD_OPT_LOG_CONN | \
+    RELAYD_OPT_LOG_CONN_ERR)
 
 /* control.c */
 int		 control_init(struct privsep *, struct control_sock *);
@@ -1148,6 +1167,7 @@ int		 control_listen(struct control_sock *);
 void		 control_cleanup(struct control_sock *);
 void		 control_dispatch_imsg(int, short, void *);
 void		 control_imsg_forward(struct imsg *);
+void		 control_imsg_notify(uint32_t, void *, uint16_t);
 struct ctl_conn	*control_connbyfd(int);
 
 /* parse.y */
@@ -1156,20 +1176,24 @@ int	 load_config(const char *, struct relayd *);
 int	 cmdline_symset(char *);
 
 /* util.c */
-const char *host_error(enum host_error);
-const char *host_status(enum host_status);
-const char *table_check(enum table_check);
-#ifdef DEBUG
-const char *relay_state(enum relay_state);
-#endif
+const char	*host_error(enum host_error);
+const char	*host_status(enum host_status);
+const char	*table_check(enum table_check);
+const char	*relay_state(enum relay_state);
 const char	*print_availability(u_long, u_long);
 const char	*print_host(struct sockaddr_storage *, char *, size_t);
 const char	*print_time(struct timeval *, struct timeval *, char *, size_t);
 const char	*printb_flags(const u_int32_t, const char *);
 void		 getmonotime(struct timeval *);
 struct ibuf	*string2binary(const char *);
+#ifdef DEBUG
+void		 print_debug(const char *, ...)
+		__attribute__((__format__ (printf, 1, 2)));
 void		 print_hex(uint8_t *, off_t, size_t);
-void		 print_debug(const char *, ...);
+#else
+#define print_debug(...)	do { } while (0)
+#define print_hex(b, o, l)	do { } while (0)
+#endif
 
 /* pfe.c */
 void	 pfe(struct privsep *, struct privsep_proc *);
@@ -1249,7 +1273,7 @@ void		 relay_abort_http(struct rsession *, u_int, const char *,
     u_int16_t);
 void		 relay_read_http(struct bufferevent *, void *);
 void		 relay_close_http(struct rsession *);
-u_int		 relay_httpmethod_byname(const char *);
+enum httpmethod	 relay_httpmethod_byname(const char *);
 const char	*relay_httpmethod_byid(u_int);
 const char	*relay_httperror_byid(u_int);
 int		 relay_http_priv_init(struct rsession *);
@@ -1332,9 +1356,6 @@ int			 map6to4(struct sockaddr_storage *);
 int			 map4to6(struct sockaddr_storage *,
     struct sockaddr_storage *);
 void			 imsg_event_add(struct imsgev *);
-int			 imsg_compose_event(struct imsgev *, u_int16_t,
-    u_int32_t,
-    pid_t, int, void *, u_int16_t);
 void			 socket_rlimit(int);
 void			*get_data(struct ibuf *, size_t);
 int			 sockaddr_cmp(struct sockaddr *, struct sockaddr *,
@@ -1342,8 +1363,7 @@ int			 sockaddr_cmp(struct sockaddr *, struct sockaddr *,
 struct in6_addr		*prefixlen2mask6(u_int8_t, u_int32_t *);
 u_int32_t		 prefixlen2mask(u_int8_t);
 int			 accept_reserve(int, struct sockaddr *, socklen_t *,
-    int,
-    volatile int *);
+    int, volatile int *);
 struct kv		*kv_add(struct kvtree *, char *, char *, int);
 int			 kv_set(struct kv *, char *, ...)
 	__attribute__((__format__(printf, 2, 3)));
@@ -1359,6 +1379,9 @@ int			 kv_log(struct rsession *, struct kv *, u_int16_t,
 struct kv		*kv_find(struct kvtree *, struct kv *);
 struct kv		*kv_find_value(struct kvtree *, char *, const char *,
     const char *);
+int			 kv_match_key(const struct kv *, const char *);
+int			 kv_match_val(const struct kv *, const char *);
+const char		*kv_key_flag_str(u_int16_t);
 int			 kv_cmp(struct kv *, struct kv *);
 int			 rule_add(struct protocol *, struct relay_rule *,
     const char *);
@@ -1403,7 +1426,7 @@ int			 proc_flush_imsg(struct privsep *, enum privsep_procid,
     int);
 void			 proc_init(struct privsep *, struct privsep_proc *,
     unsigned int, int,
-    int, char **, enum privsep_procid);
+    char *, int, char **, enum privsep_procid);
 void			 proc_kill(struct privsep *);
 void			 proc_connect(struct privsep *);
 void			 proc_dispatch(int, short event, void *);
@@ -1430,12 +1453,13 @@ void			 imsg_event_add(struct imsgev *);
 int			 imsg_compose_event(struct imsgev *, uint16_t, uint32_t,
     pid_t, int, void *, uint16_t);
 int			 imsg_composev_event(struct imsgev *, uint16_t,
-    uint32_t,
-    pid_t, int, const struct iovec *, int);
+    uint32_t, pid_t, int, const struct iovec *, int);
 
 /* config.c */
 int	 config_init(struct relayd *);
 void	 config_purge(struct relayd *, u_int);
+void	 config_setlogoption(struct ctl_logopt *, struct relayd_config *);
+const char *config_getlogopt_str(int);
 int	 config_setreset(struct relayd *, u_int);
 int	 config_getreset(struct relayd *, struct imsg *);
 int	 config_getcfg(struct relayd *, struct imsg *);

@@ -1,4 +1,4 @@
-/* $OpenBSD: channels.h,v 1.166 2026/05/05 06:21:14 djm Exp $ */
+/* $OpenBSD: channels.h,v 1.176 2026/11/28 02:23:05 djm Exp $ */
 
 /*
  * Author: Tatu Ylonen <ylo@cs.hut.fi>
@@ -85,11 +85,12 @@
 /* default pattern-lists used to classify channel types as bulk */
 #define CHANNEL_BULK_TTY	""
 #define CHANNEL_BULK_NOTTY	"direct-*,forwarded-*,dynamic-*," \
-				"tun-*,x11-*,session*"
+				"tun-*,x11-*,session*,stdio-forward"
 
 struct ssh;
 struct Channel;
 typedef struct Channel Channel;
+struct channel_connect;
 
 typedef void channel_open_fn(struct ssh *, int, int, void *);
 typedef void channel_callback_fn(struct ssh *, int, int, void *);
@@ -109,13 +110,6 @@ struct channel_confirm {
 };
 TAILQ_HEAD(channel_confirms, channel_confirm);
 
-/* Context for non-blocking connects */
-struct channel_connect {
-	char *host;
-	int port;
-	struct addrinfo *ai, *aitop;
-};
-
 /* Callbacks for mux channels back into client-specific code */
 typedef int mux_callback_fn(struct ssh *, struct Channel *);
 
@@ -125,7 +119,7 @@ typedef int mux_callback_fn(struct ssh *, struct Channel *);
  * because we use local channel ID -1 for housekeeping. Remote channels have
  * a dedicated "have_remote_id" flag to indicate their validity.
  */
-
+#define CHANNEL_ENTRY_NPOLLFD	5 /* r/w/e/sock/resolver */
 struct Channel {
 	int     type;		/* channel type/state */
 
@@ -142,7 +136,7 @@ struct Channel {
 	int     sock;		/* sock fd */
 	u_int	io_want;	/* bitmask of SSH_CHAN_IO_* */
 	u_int	io_ready;	/* bitmask of SSH_CHAN_IO_* */
-	int	pfds[4];	/* pollfd entries for rfd/wfd/efd/sock */
+	int	pfds[CHANNEL_ENTRY_NPOLLFD];
 	int     ctl_chan;	/* control channel (multiplexed connections) */
 	uint32_t ctl_child_id;	/* child session for mux controllers */
 	int	have_ctl_child_id;/* non-zero if ctl_child_id is valid */
@@ -150,7 +144,7 @@ struct Channel {
 	int     isatty;		/* rfd is a tty */
 	int	client_tty;	/* (client) TTY has been requested */
 	int     force_drain;	/* force close on iEOF */
-	time_t	notbefore;	/* Pause IO until deadline (time_t) */
+	double	notbefore;	/* Pause IO until deadline */
 	int     delayed;	/* post-IO handlers for newly created
 				 * channels are delayed until the first call
 				 * to a matching pre-IO handler.
@@ -168,6 +162,8 @@ struct Channel {
 		/* path for unix domain sockets, or host name for forwards */
 	int     listening_port;	/* port being listened for forwards */
 	char   *listening_addr;	/* addr being listened for forwards */
+	dev_t   listening_dev;	/* identity of the socket file created for */
+	ino_t   listening_ino;	/* a unix domain listener, for later removal */
 	int     host_port;	/* remote port to connect for forwards */
 	char   *remote_name;	/* remote hostname */
 
@@ -179,7 +175,7 @@ struct Channel {
 	u_int	local_consumed;
 	u_int	local_maxpacket;
 	int     extended_usage;
-	int	agent_new;	/* For agent listeners, use RFC XXX reqests */
+	int	agent_new;	/* For agent listeners, use RFC 9987 requests */
 	int	single_connection;
 
 	char   *ctype;		/* const type - NB. not freed on channel_free */
@@ -203,8 +199,7 @@ struct Channel {
 	int			datagram;
 
 	/* non-blocking connect */
-	/* XXX make this a pointer so the structure can be opaque */
-	struct channel_connect	connect_ctx;
+	struct channel_connect	*connect_ctx;
 
 	/* multiplexing protocol hook, called for each packet received */
 	mux_callback_fn		*mux_rcb;
@@ -215,9 +210,9 @@ struct Channel {
 	/* Inactivity timeouts */
 
 	/* Last traffic seen for OPEN channels */
-	time_t			lastused;
+	double			lastused;
 	/* Inactivity timeout deadline in seconds (0 = no timeout) */
-	int			inactive_deadline;
+	double			inactive_deadline;
 };
 
 #define CHAN_EXTENDED_IGNORE		0
@@ -259,6 +254,9 @@ struct Channel {
 #define SSH_CHAN_IO_SOCK_R		0x10
 #define SSH_CHAN_IO_SOCK_W		0x20
 #define SSH_CHAN_IO_SOCK		(SSH_CHAN_IO_SOCK_R|SSH_CHAN_IO_SOCK_W)
+#define SSH_CHAN_IO_RESOLVE_R		0x40
+#define SSH_CHAN_IO_RESOLVE_W		0x80
+#define SSH_CHAN_IO_RESOLVE		(SSH_CHAN_IO_RESOLVE_R|SSH_CHAN_IO_RESOLVE_W)
 
 /* Read buffer size */
 #define CHAN_RBUF	(16*1024)
@@ -316,9 +314,10 @@ void	 channel_cancel_cleanup(struct ssh *, int);
 int	 channel_close_fd(struct ssh *, Channel *, int *);
 void	 channel_send_window_changes(struct ssh *);
 int	 channel_has_bulk(struct ssh *);
+void	 channel_set_tcp_keepalives(struct ssh *, int);
 
 /* channel inactivity timeouts */
-void channel_add_timeout(struct ssh *, const char *, int);
+void channel_add_timeout(struct ssh *, const char *, double);
 void channel_clear_timeouts(struct ssh *);
 
 /* mux proxy support */
@@ -354,6 +353,7 @@ const char *channel_format_extended_usage(const Channel *);
 char	*channel_open_message(struct ssh *);
 void	 channel_report_open(struct ssh *, int);
 int	 channel_find_open(struct ssh *);
+int	 channel_output_closed(struct ssh *, int);
 
 /* tcp forwarding */
 struct Forward;
@@ -364,6 +364,7 @@ void	 channel_add_permission(struct ssh *, int, int, char *, int);
 void	 channel_clear_permission(struct ssh *, int, int);
 void	 channel_disable_admin(struct ssh *, int);
 void	 channel_update_permission(struct ssh *, int, int);
+int	 channel_fwd_refusal_ratelimited(struct ssh *);
 Channel	*channel_connect_to_port(struct ssh *, const char *, u_short,
 	    char *, char *, int *, const char **);
 Channel *channel_connect_to_path(struct ssh *, const char *, char *, char *);
@@ -384,9 +385,11 @@ int	 channel_cancel_lport_listener(struct ssh *, struct Forward *,
 	    int, struct ForwardOptions *);
 int	 permitopen_port(const char *);
 
+int	 channel_fwd_fd(int);
+
 /* x11 forwarding */
 
-void	 channel_set_x11_refuse_time(struct ssh *, time_t);
+void	 channel_set_x11_refuse_time(struct ssh *, double);
 int	 x11_connect_display(struct ssh *);
 int	 x11_create_display_inet(struct ssh *, int, int, int, u_int *, int **);
 void	 x11_request_forwarding_with_spoofing(struct ssh *, int,
@@ -399,7 +402,7 @@ int	 chan_is_dead(struct ssh *, Channel *, int);
 void	 chan_mark_dead(struct ssh *, Channel *);
 
 /* agent forwarding */
-void	 client_channel_reqest_agent_forwarding(struct ssh *, int);
+void	 client_channel_request_agent_forwarding(struct ssh *, int);
 
 /* channel events */
 

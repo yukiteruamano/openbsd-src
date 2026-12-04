@@ -1,4 +1,4 @@
-/* $OpenBSD: input-keys.c,v 1.114 2026/06/15 21:47:01 nicm Exp $ */
+/* $OpenBSD: input-keys.c,v 1.118 2026/11/22 11:08:42 nicm Exp $ */
 
 /*
  * Copyright (c) 2007 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -398,10 +398,8 @@ input_key_build(void)
 int
 input_key_pane(struct window_pane *wp, key_code key, struct mouse_event *m)
 {
-	if (log_get_level() != 0) {
-		log_debug("writing key 0x%llx (%s) to %%%u", key,
-		    key_string_lookup_key(key, 1), wp->id);
-	}
+	log_debug("writing key 0x%llx (%s) to %%%u", key,
+	    key_string_lookup_key(key, 1), wp->id);
 
 	if (KEYC_IS_MOUSE(key)) {
 		if (m != NULL && m->wp != -1 && (u_int)m->wp == wp->id)
@@ -428,7 +426,7 @@ input_key_extended(struct bufferevent *bev, key_code key)
 {
 	char		 tmp[64], modifier;
 	struct utf8_data ud;
-	wchar_t		 wc;
+	int		 wc;
 
 	switch (key & KEYC_MASK_MODIFIERS) {
 	case KEYC_SHIFT:
@@ -578,6 +576,9 @@ input_key(struct screen *s, struct bufferevent *bev, key_code key)
 	key_code		 newkey;
 	struct utf8_data	 ud;
 
+	/* Send keys are like any other key here. */
+	key &= ~KEYC_SENT;
+
 	/* Mouse keys need a pane. */
 	if (KEYC_IS_MOUSE(key))
 		return (0);
@@ -621,7 +622,7 @@ input_key(struct screen *s, struct bufferevent *bev, key_code key)
 			key = '\011' | (key & ~KEYC_MASK_KEY) | KEYC_SHIFT;
 		} else {
 			/* Otherwise clear modifiers. */
-			key &= ~KEYC_MASK_MODIFIERS;
+			key &= ~(KEYC_MASK_MODIFIERS|KEYC_IMPLIED_META);
 		}
 	}
 

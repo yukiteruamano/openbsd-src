@@ -297,6 +297,27 @@ xfrd_sig_process(void)
 	} else if(xfrd->nsd->signal_hint_reload_hup) {
 		log_msg(LOG_WARNING, "SIGHUP received, reloading...");
 		xfrd->nsd->signal_hint_reload_hup = 0;
+#ifdef HAVE_SYSTEMD
+		if(1) {
+			/* Notify systemd that SIGHUP was received and the
+			 * reload has started. But a reload can take, for
+			 * large zone data, a long time, and systemd would
+			 * then kill a process on a timer. We notify that the
+			 * reload is ready straight away. */
+			char relmsg[256];
+			struct timespec tp;
+			uint64_t us;
+			memset(&tp, 0, sizeof(tp));
+			if(clock_gettime(CLOCK_MONOTONIC, &tp) < 0)
+				log_msg(LOG_ERR, "clock_gettime: %s", strerror(errno));
+			us = (uint64_t)tp.tv_sec*1000000ULL +
+				(uint64_t)tp.tv_nsec/1000ULL;
+			snprintf(relmsg, sizeof(relmsg),
+				"RELOADING=1\nMONOTONIC_USEC=%" PRIu64, us);
+			sd_notify(0, relmsg);
+			sd_notify(0, "READY=1");
+		}
+#endif
 		if(xfrd->nsd->options->reload_config) {
 			xfrd_reload_config(xfrd);
 		}
@@ -620,7 +641,8 @@ xfrd_init_zones()
 		(int)xfrd->catalog_consumer_zones->count));
 }
 
-static void
+/* returns 1 on failure, 0 on success */
+static int
 apply_xfrs_to_consumer_zone(struct xfrd_catalog_consumer_zone* consumer_zone,
 		zone_type* dbzone, xfrd_xfr_type* xfr)
 {
@@ -629,6 +651,7 @@ apply_xfrs_to_consumer_zone(struct xfrd_catalog_consumer_zone* consumer_zone,
 	if(xfr->msg_is_ixfr) {
 		uint32_t soa_serial=0, after_serial=0;
 		xfrd_xfr_type* prev;
+		int ret = 0;
 
 		if(dbzone->soa_rrset == NULL
 #ifndef PACKED_STRUCTS
@@ -642,7 +665,7 @@ apply_xfrs_to_consumer_zone(struct xfrd_catalog_consumer_zone* consumer_zone,
 			       "could not apply ixfr on catalog consumer zone "
 			       "\'%s\': invalid SOA resource record",
 			       consumer_zone->options->name);
-			return;
+			return 1;
 		}
 		if(soa_serial == xfr->msg_old_serial) 
 			goto apply_xfr;
@@ -651,19 +674,20 @@ apply_xfrs_to_consumer_zone(struct xfrd_catalog_consumer_zone* consumer_zone,
 				continue;
 			if(xfr->msg_old_serial != prev->msg_new_serial)
 				continue;
-			apply_xfrs_to_consumer_zone(consumer_zone, dbzone, prev);
+			ret |= apply_xfrs_to_consumer_zone(consumer_zone, dbzone, prev);
 			break;
 		}
 		if(!prev
-		|| !retrieve_soa_rdata_serial(dbzone->soa_rrset->rrs[0],
-			&after_serial)
-		|| xfr->msg_old_serial != after_serial) {
+		|| !retrieve_soa_rdata_serial( dbzone->soa_rrset->rrs[0]
+		                             , &after_serial)
+		|| xfr->msg_old_serial != after_serial
+		|| ret) {
 			make_catalog_consumer_invalid(consumer_zone,
 			       "could not find and/or apply xfrs for catalog "
 			       "consumer zone \'%s\': to update to serial %u",
 			       consumer_zone->options->name,
 			       xfr->msg_new_serial);
-			return;
+			return 1;
 		}
 	}
 apply_xfr:
@@ -675,13 +699,16 @@ apply_xfr:
 		make_catalog_consumer_invalid(consumer_zone,
 		       "could not open transfer file %lld: %s",
 		       (long long)xfr->xfrfilenumber, strerror(errno));
+		return 1;
 
 	} else if(0 >= apply_ixfr_for_zone(xfrd->nsd, dbzone, df,
 			xfrd->nsd->options, NULL, xfr->xfrfilenumber)) {
 		make_catalog_consumer_invalid(consumer_zone,
-			"error processing transfer file %lld",
-			(long long)xfr->xfrfilenumber);
+			"error applying %sXFR %u -> %u",
+			(xfr->msg_is_ixfr ? "I" : "A"),
+			xfr->msg_old_serial, xfr->msg_new_serial);
 		fclose(df);
+		return 1;
 	} else {
 		/* Make valid for reprocessing */
 		make_catalog_consumer_valid(consumer_zone);
@@ -690,6 +717,7 @@ apply_xfr:
 			"applied", (xfr->msg_is_ixfr ? "I" : "A"), xfr->msg_old_serial,
 			xfr->msg_new_serial, consumer_zone->options->name));
 	}
+	return 0;
 }
 
 static void
@@ -700,9 +728,11 @@ xfrd_process_soa_info_task(struct task_list_d* task)
 	xfrd_zone_type* zone;
 	struct xfrd_catalog_producer_zone* producer_zone;
 	struct xfrd_catalog_consumer_zone* consumer_zone = NULL;
-	zone_type* dbzone = NULL;
+	zone_type* consumer_dbzone = NULL;
+	int retry_consumer = 0;
 	xfrd_xfr_type* xfr;
 	xfrd_xfr_type* prev_xfr;
+	int xfr_was_ixfr = 0;
 	enum soainfo_hint hint;
 #ifndef NDEBUG
 	time_t before;
@@ -822,9 +852,13 @@ xfrd_process_soa_info_task(struct task_list_d* task)
 #endif
 	&& (consumer_zone = (struct xfrd_catalog_consumer_zone*)rbtree_search(
 			xfrd->catalog_consumer_zones, task->zname))) {
-		dbzone = namedb_find_or_create_zone( xfrd->nsd->db, task->zname
-		                                   , consumer_zone->options);
+		consumer_dbzone = namedb_find_or_create_zone(
+			xfrd->nsd->db, task->zname, consumer_zone->options);
 	}
+	if(zone->latest_xfr) {
+		xfr_was_ixfr = (zone->latest_xfr->query_type == TYPE_IXFR);
+	}
+
 	/* soainfo_gone and soainfo_bad are straightforward, delete all updates
 	   that were transfered, i.e. acquired != 0. soainfo_ok is more
 	   complicated as it is possible that there are subsequent corrupt or
@@ -862,11 +896,12 @@ xfrd_process_soa_info_task(struct task_list_d* task)
 					xfrd->nsd, xfr->xfrfilenumber);
 				return;
 			}
-			if(consumer_zone && dbzone &&
-				/* Call consumer apply for most recent update*/
-				(soa_ptr && soa_ptr->serial == htonl(xfr->msg_new_serial)))
-				apply_xfrs_to_consumer_zone(
-					consumer_zone, dbzone, xfr);
+			/* Call consumer apply for most recent update*/
+			if(consumer_dbzone && soa_ptr
+			&& soa_ptr->serial == htonl(xfr->msg_new_serial)) {
+				retry_consumer |= apply_xfrs_to_consumer_zone(
+					consumer_zone, consumer_dbzone, xfr);
+			}
 		}
 		DEBUG(DEBUG_IPC, 1,
 			(LOG_INFO, "xfrd: zone %s delete update to serial %u",
@@ -911,8 +946,37 @@ xfrd_process_soa_info_task(struct task_list_d* task)
 	case soainfo_ok:
 		if(xfrd->reload_failed)
 			break;
+		if(retry_consumer && xfr_was_ixfr) {
+			/* A full transfer of the catalog zone might fix it */
+			zone->soa_disk_acquired = 0;
+			zone->soa_nsd_acquired = 0;
+			xfrd_handle_notify_and_start_xfr(zone, NULL);
+			break;
+		}
 		/* fall through */
 	case soainfo_gone:
+		if(hint == soainfo_gone) {
+			/* "rollback" on-disk soa information */
+			zone->soa_disk_acquired = zone->soa_nsd_acquired;
+			zone->soa_disk = zone->soa_nsd;
+		}
+		if(hint == soainfo_gone && !soa_ptr) {
+			if(xfr_was_ixfr) {
+				/* Attempt without IXFR, maybe AXFR works. */
+				xfrd_disable_ixfr(zone);
+				xfrd_set_zone_state(zone, xfrd_zone_refreshing);
+				xfrd_set_refresh_now(zone);
+				break;
+			}
+			/* The zone transfer update failed to apply.
+			 * Okay to fallback from IXFR to AXFR, but after failed
+			 * AXFR, wait for retry instead of immediate fetch */
+			VERBOSITY(2, (LOG_INFO, "xfrd: zone %s transfer "
+				"failed to apply, waiting for retry",
+				zone->apex_str));
+			xfrd_set_timer_retry(zone);
+			break;
+		}
 		xfrd_handle_incoming_soa(zone, soa_ptr, acquired);
 		break;
 	}
@@ -1019,24 +1083,8 @@ xfrd_deactivate_zone(xfrd_zone_type* z)
 }
 
 void
-xfrd_del_slave_zone(xfrd_state_type* xfrd, const dname_type* dname)
+udp_zone_waiting_list_remove(xfrd_zone_type* z)
 {
-	xfrd_zone_type* z = (xfrd_zone_type*)rbtree_delete(xfrd->zones, dname);
-	if(!z) return;
-	
-	/* io */
-	if(z->tcp_waiting) {
-		/* delete from tcp waiting list */
-		if(z->tcp_waiting_prev)
-			z->tcp_waiting_prev->tcp_waiting_next =
-				z->tcp_waiting_next;
-		else xfrd->tcp_set->tcp_waiting_first = z->tcp_waiting_next;
-		if(z->tcp_waiting_next)
-			z->tcp_waiting_next->tcp_waiting_prev =
-				z->tcp_waiting_prev;
-		else xfrd->tcp_set->tcp_waiting_last = z->tcp_waiting_prev;
-		z->tcp_waiting = 0;
-	}
 	if(z->udp_waiting) {
 		/* delete from udp waiting list */
 		if(z->udp_waiting_prev)
@@ -1048,6 +1096,23 @@ xfrd_del_slave_zone(xfrd_state_type* xfrd, const dname_type* dname)
 				z->udp_waiting_prev;
 		else	xfrd->udp_waiting_last = z->udp_waiting_prev;
 		z->udp_waiting = 0;
+	}
+}
+
+void
+xfrd_del_slave_zone(xfrd_state_type* xfrd, const dname_type* dname)
+{
+	xfrd_zone_type* z = (xfrd_zone_type*)rbtree_delete(xfrd->zones, dname);
+	if(!z) return;
+
+	/* io */
+	if(z->tcp_waiting) {
+		/* delete from tcp waiting list */
+		tcp_zone_waiting_list_remove(z);
+	}
+	if(z->udp_waiting) {
+		/* delete from udp waiting list */
+		udp_zone_waiting_list_remove(z);
 	}
 	xfrd_deactivate_zone(z);
 	if(z->tcp_conn != -1) {
@@ -1251,6 +1316,16 @@ xfrd_make_request(xfrd_zone_type* zone)
 		if(zone->round_num >= XFRD_MAX_ROUNDS) {
 			/* tried all servers that many times, wait */
 			zone->round_num = -1;
+			/* Discard NOTIFY serial hint. After one round of
+			 * searching for it, at the upstream primaries, the
+			 * notify hint need no longer be used. The retry
+			 * timer is used, for one, earlier re-attempt. This
+			 * is useful if the upstream is in-progress of loading
+			 * the zone information. After the brief wait it may
+			 * have completed that task. And this may catch the
+			 * case where it notify is sent before the load
+			 * activity has completed at the primary. */
+			zone->soa_notified_acquired = 0;
 			xfrd_set_timer_retry(zone);
 			DEBUG(DEBUG_XFRD,1, (LOG_INFO,
 				"xfrd zone %s makereq wait_retry, rd %d mr %d nx %d",
@@ -1629,6 +1704,9 @@ xfrd_udp_read_packet(buffer_type* packet, int fd, struct sockaddr* src,
 		log_msg(LOG_ERR, "xfrd: recvfrom failed: %s",
 			strerror(errno));
 		return 0;
+	} else if(received < QHEADERSZ) {
+		log_msg(LOG_ERR, "xfrd: UDP packet too small");
+		return 0;
 	}
 	buffer_set_limit(packet, received);
 	return 1;
@@ -1984,6 +2062,8 @@ static int xfrd_parse_soa_info(buffer_type* packet, xfrd_soa_type* soa)
 	{
 		return 0;
 	}
+	if(!buffer_available(packet, 20))
+		return 0;
 	soa->serial = htonl(buffer_read_u32(packet));
 	soa->refresh = htonl(buffer_read_u32(packet));
 	soa->retry = htonl(buffer_read_u32(packet));
@@ -2008,12 +2088,13 @@ xfrd_xfr_check_rrs(xfrd_zone_type* zone, buffer_type* packet, size_t count,
 	/* first RR has already been checked */
 	const struct nsd_type_descriptor *descriptor;
 	uint32_t tmp_serial = 0;
-	uint16_t type, rrlen;
+	uint16_t type, klass, rrlen;
 	size_t i, soapos, mempos;
 	const dname_type* dname;
 	struct rr* rr;
 	int32_t code;
 	domain_table_type* owners;
+	enum { DELETING_RRs = 0, ADDING_RRs } ixfr_state = DELETING_RRs;
 
 	for(i=0; i<count; ++i,++zone->latest_xfr->msg_rr_count)
 	{
@@ -2038,7 +2119,15 @@ xfrd_xfr_check_rrs(xfrd_zone_type* zone, buffer_type* packet, size_t count,
 		}
 		soapos = buffer_position(packet);
 		type = buffer_read_u16(packet);
-		(void)buffer_read_u16(packet); /* class */
+		klass = buffer_read_u16(packet);
+		if(klass != CLASS_IN && type != TYPE_OPT) {
+			log_msg(LOG_ERR, "xfrd: zone %s xfr "
+				"non-IN-class RR (%s type=%s class=%s), rejected",
+				zone->apex_str, dname_to_string(dname,0),
+				rrtype_to_string(type),
+				rrclass_to_string(klass));
+			return 0;
+		}
 		(void)buffer_read_u32(packet); /* ttl */
 		rrlen = buffer_read_u16(packet);
 		if(!buffer_available(packet, rrlen)) {
@@ -2082,6 +2171,7 @@ xfrd_xfr_check_rrs(xfrd_zone_type* zone, buffer_type* packet, size_t count,
 				}
 				zone->latest_xfr->msg_old_serial = ntohl(soa->serial);
 				tmp_serial = ntohl(soa->serial);
+				ixfr_state = DELETING_RRs;
 			}
 			else if(ntohl(soa->serial) == zone->latest_xfr->msg_new_serial) {
 				/* saw another SOA of new serial. */
@@ -2104,12 +2194,43 @@ xfrd_xfr_check_rrs(xfrd_zone_type* zone, buffer_type* packet, size_t count,
 						"serial decreasing not allowed", zone->apex_str));
 					return 0; /* middle serial decreases in IXFR */
 				}
+				if(ntohl(soa->serial) == tmp_serial) {
+					if(ixfr_state == DELETING_RRs) {
+						DEBUG(DEBUG_XFRD,1, ( LOG_ERR, "xfrd: zone %s xfr serial duplicate "
+							  "not allowed for serial %"PRIu32" while %s",
+							  zone->apex_str, tmp_serial,
+							  ( ixfr_state == DELETING_RRs
+							  ? "deleting RRs" : "adding RRs")));
+						return 0; /* middle serial is the same as the previous in IXFR */
+					}
+					ixfr_state = DELETING_RRs;
+				} else {
+					assert(ntohl(soa->serial) > tmp_serial);
+					ixfr_state = ADDING_RRs;
+				}
 				/* serial ok, update tmp serial */
 				tmp_serial = ntohl(soa->serial);
+			}
+			else {
+				/* AXFR mode, rr_count>1, serial!=new_serial,
+				 * RFC 5936 s2.2 forbids SOA in a non-terminal
+				 * position with a different serial. Reject
+				 * the stream. */
+				DEBUG(DEBUG_XFRD,1, (LOG_ERR, "xfrd: zone %s axfr "
+					"unexpected mid-stream SOA serial %u",
+					zone->apex_str,
+					(unsigned)ntohl(soa->serial)));
+				return 0; /* SOA in middle of AXFR */
 			}
 		}
 		buffer_set_position(packet, mempos);
 		buffer_skip(packet, rrlen);
+	}
+	if(buffer_position(packet) != buffer_limit(packet)) {
+		DEBUG(DEBUG_XFRD,1, (LOG_ERR, "xfrd: zone %s xfr bad, "
+			"trailing data %d bytes", zone->apex_str,
+			(int)(buffer_limit(packet)-buffer_position(packet))));
+		return 0; /* trailing data */
 	}
 	/* packet seems to have a valid DNS RR structure */
 	return 1;
@@ -2628,6 +2749,7 @@ xfrd_handle_received_xfr_packet(xfrd_zone_type* zone, buffer_type* packet)
 			zone->latest_xfr->xfrfilenumber))
 	{
 		zone->latest_xfr->sent = xfrd->nsd->mytask + 1;
+		xfrd->num_xfrs_in_reload++;
 	}
 	/* reset msg seq nr, so if that is nonnull we know xfr file exists */
 	zone->latest_xfr->msg_seq_nr = 0;
@@ -2730,6 +2852,12 @@ xfrd_handle_notify_and_start_xfr(xfrd_zone_type* zone, xfrd_soa_type* soa)
 		if(zone->soa_disk_acquired == 0)
 			zone->fresh_xfr_timeout = XFRD_TRANSFER_TIMEOUT_START;
 	}
+}
+
+struct xfrd_zone*
+xfrd_find_zone(xfrd_state_type* xfrd, const dname_type* dname)
+{
+	return (xfrd_zone_type*)rbtree_search(xfrd->zones, dname);
 }
 
 void
@@ -2942,6 +3070,8 @@ xfrd_prepare_zones_for_reload(void)
 					xfr->msg_old_serial,
 					xfr->msg_new_serial,
 					xfr->xfrfilenumber);
+				if(send)
+					xfrd->num_xfrs_in_reload++;
 				if(send && !reload) {
 					reload = 1;
 					xfrd_set_reload_timeout();

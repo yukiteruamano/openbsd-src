@@ -1,4 +1,4 @@
-/*	$OpenBSD: ps.c,v 1.84 2025/07/02 13:24:48 deraadt Exp $	*/
+/*	$OpenBSD: ps.c,v 1.86 2026/10/14 16:37:35 deraadt Exp $	*/
 /*	$NetBSD: ps.c,v 1.15 1995/05/18 20:33:25 mycroft Exp $	*/
 
 /*-
@@ -215,7 +215,7 @@ main(int argc, char *argv[])
 				int r = snprintf(pathbuf, sizeof(pathbuf), "%s%s",
 				    _PATH_TTY, optarg);
 				if (r < 0 || r > sizeof(pathbuf))
-					errx(1, "%s: too long\n", optarg);
+					errx(1, "%s: too long", optarg);
 				ttypath = pathbuf;
 			} else
 				ttypath = optarg;
@@ -234,7 +234,7 @@ main(int argc, char *argv[])
 			else {
 				const char *errstr;
 
-				uid = strtonum(optarg, 0, UID_MAX, &errstr);
+				uid = strtonum(optarg, 0, UINT_MAX - 1, &errstr);
 				if (errstr == NULL &&
 				    user_from_uid(uid, 1) != NULL)
 					found = 1;

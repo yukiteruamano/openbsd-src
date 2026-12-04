@@ -1,4 +1,4 @@
-/* $OpenBSD: kex.c,v 1.194 2026/05/31 04:44:38 djm Exp $ */
+/* $OpenBSD: kex.c,v 1.199 2026/11/25 06:57:05 djm Exp $ */
 /*
  * Copyright (c) 2000, 2001 Markus Friedl.  All rights reserved.
  *
@@ -234,11 +234,12 @@ kex_protocol_error(int type, uint32_t seq, struct ssh *ssh)
 
 	/* If in strict mode, any unexpected message is an error */
 	if ((ssh->kex->flags & KEX_INITIAL) && ssh->kex->kex_strict) {
-		ssh_packet_disconnect(ssh, "strict KEX violation: "
+		return sshpkt_protocol_error(ssh, "strict KEX violation: "
 		    "unexpected packet type %u (seqnr %u)", type, seq);
 	}
 	error_f("type %u seq %u", type, seq);
-	if ((r = sshpkt_start(ssh, SSH2_MSG_UNIMPLEMENTED)) != 0 ||
+	if ((r = sshpkt_record_unimplemented(ssh, type, seq)) != 0 ||
+	    (r = sshpkt_start(ssh, SSH2_MSG_UNIMPLEMENTED)) != 0 ||
 	    (r = sshpkt_put_u32(ssh, seq)) != 0 ||
 	    (r = sshpkt_send(ssh)) != 0)
 		return r;
@@ -286,6 +287,40 @@ kex_set_server_sig_algs(struct ssh *ssh, const char *allowed_algs)
 	free(sigalgs);
 	if (ssh->kex->server_sig_algs == NULL)
 		ssh->kex->server_sig_algs = xstrdup("");
+}
+
+void
+kex_set_warn_weak_crypto(struct ssh *ssh, int warn_weak_crypto)
+{
+	if (ssh != NULL && ssh->kex != NULL)
+		ssh->kex->warn_weak_crypto = warn_weak_crypto != 0;
+}
+
+void
+kex_check_warn_weak_crypto(struct ssh *ssh)
+{
+	char remote_id[512];
+	int rekeyed = 0;
+
+	if (ssh == NULL || ssh->kex == NULL || ssh->kex->name == NULL ||
+	    !ssh->kex->warn_weak_crypto || ssh->kex->non_pq_kex_warned)
+		return;
+	if (kex_is_pq_from_name(ssh->kex->name)) {
+		ssh->kex->pq_kex_negotiated = 1;
+		return;
+	}
+
+	if (ssh->kex->pq_kex_negotiated)
+		rekeyed = 1;
+	if (!rekeyed && !ssh->kex->server)
+		return; /* client logs initial KEX warning separately */
+
+	sshpkt_fmt_connection_id(ssh, remote_id, sizeof(remote_id));
+	logit("WARNING: %sconnection%s%s is not using a post-quantum "
+	    "key exchange algorithm: \"%s\"", rekeyed ? "rekeyed " : "",
+	    ssh->kex->server ? " from " : "",
+	    ssh->kex->server ? remote_id : "", ssh->kex->name);
+	ssh->kex->non_pq_kex_warned = 1;
 }
 
 static int
@@ -566,6 +601,7 @@ kex_input_newkeys(int type, uint32_t seq, struct ssh *ssh)
 	kex->flags &= ~KEX_INITIAL;
 	sshbuf_reset(kex->peer);
 	kex->flags &= ~(KEX_INIT_SENT|KEX_INIT_RECVD);
+	kex_check_warn_weak_crypto(ssh);
 	return 0;
 }
 
@@ -624,7 +660,7 @@ kex_input_kexinit(int type, uint32_t seq, struct ssh *ssh)
 	free(kex->name);
 	kex->name = NULL;
 	if ((kex->flags & KEX_INIT_RECVD) != 0) {
-		ssh_packet_disconnect(ssh,
+		return sshpkt_protocol_error(ssh,
 		    "multiple KEXINIT received from peer");
 	}
 	kex->flags |= KEX_INIT_RECVD;
@@ -968,10 +1004,12 @@ kex_choose_conf(struct ssh *ssh, uint32_t seq)
 		}
 		if (kex->kex_strict) {
 			debug3_f("will use strict KEX ordering");
-			if (seq != 0)
-				ssh_packet_disconnect(ssh,
+			if (seq != 0) {
+				r = sshpkt_protocol_error(ssh,
 				    "strict KEX violation: "
 				    "KEXINIT was not the first packet");
+				goto out;
+			}
 		}
 	}
 
@@ -1243,6 +1281,8 @@ kex_exchange_identification(struct ssh *ssh, int timeout_ms,
     const char *version_addendum)
 {
 	int remote_major, remote_minor, mismatch, oerrno = 0;
+	int have_timeout = timeout_ms > 0;
+	struct timespec now, remain, deadline;
 	size_t len, n;
 	int r, expect_nl;
 	u_char c;
@@ -1252,6 +1292,13 @@ kex_exchange_identification(struct ssh *ssh, int timeout_ms,
 	    ssh->kex->client_version : ssh->kex->server_version;
 	char *our_version_string = NULL, *peer_version_string = NULL;
 	char *cp, *remote_version = NULL;
+
+	/* The timeout applies to the whole exchange, not to each read */
+	if (have_timeout) {
+		monotime_ts(&now);
+		ms_to_timespec(&remain, timeout_ms);
+		timespecadd(&now, &remain, &deadline);
+	}
 
 	/* Prepare and send our banner */
 	sshbuf_reset(our_version);
@@ -1300,7 +1347,11 @@ kex_exchange_identification(struct ssh *ssh, int timeout_ms,
 		sshbuf_reset(peer_version);
 		expect_nl = 0;
 		for (;;) {
-			if (timeout_ms > 0) {
+			if (have_timeout) {
+				ptimeout_init(&remain);
+				ptimeout_deadline_monotime_tsp(&remain,
+				    &deadline);
+				timeout_ms = ptimeout_get_ms(&remain);
 				r = waitrfd(ssh_packet_get_connection_in(ssh),
 				    &timeout_ms, NULL);
 				if (r == -1 && errno == ETIMEDOUT) {
@@ -1437,7 +1488,7 @@ kex_exchange_identification(struct ssh *ssh, int timeout_ms,
  out:
 	free(our_version_string);
 	free(peer_version_string);
-	free(remote_version);
+	ssh->remote_version = remote_version;  /* transferred */
 	if (r == SSH_ERR_SYSTEM_ERROR)
 		errno = oerrno;
 	return r;

@@ -1000,7 +1000,7 @@ void i915_driver_shutdown(struct drm_i915_private *i915)
 	intel_runtime_pm_disable(&i915->runtime_pm);
 	intel_power_domains_disable(display);
 
-	drm_client_dev_suspend(&i915->drm, false);
+	drm_client_dev_suspend(&i915->drm);
 	if (intel_display_device_present(display)) {
 		drm_kms_helper_poll_disable(&i915->drm);
 		intel_display_driver_disable_user_access(display);
@@ -1083,7 +1083,7 @@ static int i915_drm_suspend(struct drm_device *dev)
 	/* We do a lot of poking in a lot of registers, make sure they work
 	 * properly. */
 	intel_power_domains_disable(display);
-	drm_client_dev_suspend(dev, false);
+	drm_client_dev_suspend(dev);
 	if (intel_display_device_present(display)) {
 		drm_kms_helper_poll_disable(dev);
 		intel_display_driver_disable_user_access(display);
@@ -1269,7 +1269,7 @@ static int i915_drm_resume(struct drm_device *dev)
 
 	intel_opregion_resume(display);
 
-	drm_client_dev_resume(dev, false);
+	drm_client_dev_resume(dev);
 
 	intel_power_domains_enable(display);
 
@@ -1872,6 +1872,8 @@ static const struct drm_driver i915_drm_driver = {
 #include "display/intel_display_types.h"
 #include "display/intel_display_core.h"
 
+#include <linux/backlight.h>
+
 #ifdef __amd64__
 #include "efifb.h"
 #include <machine/biosvar.h>
@@ -2078,7 +2080,7 @@ inteldrm_doswitch(void *v)
 	struct rasops_info *ri = &dev_priv->ro;
 
 	rasops_show_screen(ri, dev_priv->switchcookie, 0, NULL, NULL);
-	drm_client_dev_restore(dev);
+	drm_client_dev_restore(dev, false);
 
 	if (dev_priv->switchcb)
 		(*dev_priv->switchcb)(dev_priv->switchcbarg, 0, 0);
@@ -2095,7 +2097,7 @@ inteldrm_enter_ddb(void *v, void *cookie)
 		return;
 
 	rasops_show_screen(ri, cookie, 0, NULL, NULL);
-	drm_client_dev_restore(dev);
+	drm_client_dev_restore(dev, true);
 }
 
 int
@@ -2314,22 +2316,6 @@ inteldrm_attach(struct device *parent, struct device *self, void *aux)
 	/* Set up device info and initial runtime info. */
 	intel_device_info_driver_create(dev_priv, dev->pdev->device, info);
 
-	display = intel_display_device_probe(dev->pdev);
-	if (IS_ERR(display)) {
-		printf("%s: display probe failed\n", dev_priv->sc_dev.dv_xname);
-		return;
-	}
-
-	dev_priv->display = display;
-
-	/*
-	 * with GuC submission, init sometimes fails on Alder Lake-P
-	 * and Raptor Lake-S, too early for IS_ALDERLAKE
-	 */
-	if (info->platform == INTEL_ALDERLAKE_P ||
-	    info->platform == INTEL_ALDERLAKE_S)
-		dev_priv->params.enable_guc = ENABLE_GUC_LOAD_HUC;
-
 	mmio_bar = (GRAPHICS_VER(dev_priv) == 2) ? 0x14 : 0x10;
 
 	/* from intel_uncore_setup_mmio() */
@@ -2366,6 +2352,22 @@ inteldrm_attach(struct device *parent, struct device *self, void *aux)
 		    dev_priv->sc_dev.dv_xname);
 		return;
 	}
+
+	display = intel_display_device_probe(dev->pdev);
+	if (IS_ERR(display)) {
+		printf("%s: display probe failed\n", dev_priv->sc_dev.dv_xname);
+		return;
+	}
+
+	dev_priv->display = display;
+
+	/*
+	 * with GuC submission, init sometimes fails on Alder Lake-P
+	 * and Raptor Lake-S, too early for IS_ALDERLAKE
+	 */
+	if (info->platform == INTEL_ALDERLAKE_P ||
+	    info->platform == INTEL_ALDERLAKE_S)
+		dev_priv->params.enable_guc = ENABLE_GUC_LOAD_HUC;
 
 #if NINTAGP > 0
 	if (GRAPHICS_VER(dev_priv) <= 5) {
@@ -2568,7 +2570,7 @@ inteldrm_activate(struct device *self, int act)
 			i915_pm_resume(self);
 		}
 		rasops_show_screen(ri, ri->ri_active, 0, NULL, NULL);
-		drm_client_dev_restore(dev);
+		drm_client_dev_restore(dev, false);
 		rv = config_suspend(dev->dev, act);
 		break;
 	}
@@ -2580,8 +2582,13 @@ void
 inteldrm_native_backlight(struct drm_i915_private *dev_priv)
 {
 	struct drm_device *dev = &dev_priv->drm;
+	struct intel_display *display = dev_priv->display;
 	struct drm_connector_list_iter conn_iter;
 	struct drm_connector *connector;
+
+	/* connector state not initialised with no crtc */
+	if (!intel_display_device_present(display))
+		return;
 
 	drm_connector_list_iter_begin(dev, &conn_iter);
 	drm_for_each_connector_iter(connector, &conn_iter) {
@@ -2626,10 +2633,15 @@ inteldrm_firmware_backlight(struct drm_i915_private *dev_priv,
     struct wsdisplay_param *dp)
 {
 	struct drm_device *dev = &dev_priv->drm;
+	struct intel_display *display = dev_priv->display;
 	struct drm_connector_list_iter conn_iter;
 	struct drm_connector *connector;
 	struct backlight_properties props;
 	struct backlight_device *bd;
+
+	/* connector state not initialised with no crtc */
+	if (!intel_display_device_present(display))
+		return;
 
 	memset(&props, 0, sizeof(props));
 	props.type = BACKLIGHT_FIRMWARE;

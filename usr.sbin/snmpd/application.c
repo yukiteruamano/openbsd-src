@@ -1,4 +1,4 @@
-/*	$OpenBSD: application.c,v 1.44 2025/11/27 10:17:19 martijn Exp $	*/
+/*	$OpenBSD: application.c,v 1.47 2026/11/06 10:25:12 martijn Exp $	*/
 
 /*
  * Copyright (c) 2021 Martijn van Duren <martijn@openbsd.org>
@@ -658,7 +658,7 @@ appl_register(const char *ctxname, uint32_t timeout, uint8_t priority,
 	search.ar_oid = *oid;
 	if (search.ar_oid.bo_id[range_subid] == lower_bound)
 		return error;
-	
+
 	for (search.ar_oid.bo_id[range_subid]--;
 	    search.ar_oid.bo_id[range_subid] != lower_bound;
 	    search.ar_oid.bo_id[range_subid]--) {
@@ -730,7 +730,7 @@ appl_unregister(const char *ctxname, uint8_t priority, struct ber_oid *oid,
 
 	range_subid--;
 	if (range_subid >= oid->bo_n) {
-		log_warnx("%s: Can't unregiser %s: range_subid too large",
+		log_warnx("%s: Can't unregister %s: range_subid too large",
 		    backend->ab_name, oidbuf);
 		return APPL_ERROR_PARSEERROR;
 	}
@@ -914,6 +914,9 @@ appl_processpdu(struct snmp_message *statereference, const char *ctxname,
 
 	if ((ureq = malloc(sizeof(*ureq))) == NULL)
 		fatal("malloc");
+
+	if (maxrepetitions > SNMPD_MAXREPETITIONS)
+		maxrepetitions = SNMPD_MAXREPETITIONS;
 
 	ureq->aru_ctx = ctx;
 	ureq->aru_statereference = statereference;
@@ -1840,7 +1843,7 @@ appl_report(struct snmp_message *statereference, int32_t requestid,
 	ureq->aru_vblist[0].avi_request_downstream = NULL;
 	ureq->aru_vblist[0].avi_next = NULL;
 	ureq->aru_vblist[0].avi_sub = NULL;
-	
+
 	appl_request_upstream_resolve(ureq);
 }
 

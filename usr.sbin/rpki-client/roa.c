@@ -1,4 +1,4 @@
-/*	$OpenBSD: roa.c,v 1.89 2026/06/17 08:47:28 tb Exp $ */
+/*	$OpenBSD: roa.c,v 1.102 2026/12/01 14:34:15 tb Exp $ */
 /*
  * Copyright (c) 2022 Theo Buehler <tb@openbsd.org>
  * Copyright (c) 2019 Kristaps Dzonsons <kristaps@bsd.lv>
@@ -59,6 +59,38 @@ ASN1_SEQUENCE(ROAIPAddress) = {
 	ASN1_OPT(ROAIPAddress, maxLength, ASN1_INTEGER),
 } ASN1_SEQUENCE_END(ROAIPAddress);
 
+/* XXX - very similar to vrpcmp() below apart from prefixlen. Can we dedup? */
+static int
+roa_ip_cmp(const struct roa_ip *a, const struct roa_ip *b)
+{
+	int cmp, length;
+
+	if (a->afi < b->afi)
+		return -1;
+	if (a->afi > b->afi)
+		return 1;
+
+	length = a->afi == AFI_IPV4 ? 4 : 16;
+	if ((cmp = memcmp(a->addr.addr, b->addr.addr, length)) != 0) {
+		if (cmp < 0)
+			return -1;
+		else
+			return 1;
+	}
+
+	if (a->addr.prefixlen < b->addr.prefixlen)
+		return -1;
+	if (a->addr.prefixlen > b->addr.prefixlen)
+		return 1;
+
+	if (a->maxlength < b->maxlength)
+		return -1;
+	if (a->maxlength > b->maxlength)
+		return 1;
+
+	return 0;
+}
+
 /*
  * Parses the eContent section of an ROA file, RFC 9582, section 4.
  * Returns zero on failure, non-zero on success.
@@ -77,8 +109,8 @@ roa_parse_econtent(const char *fn, void *obj, const unsigned char *d,
 	const ROAIPAddress		*addr;
 	uint64_t			 maxlen;
 	struct ip_addr			 ipaddr;
-	struct roa_ip			*res;
-	int				 ipaddrblocksz;
+	struct roa_ip			*res, *last = NULL;
+	int				 ipaddrblocksz, superfluous, warned = 0;
 	int				 i, j, rc = 0;
 
 	oder = d;
@@ -133,6 +165,11 @@ roa_parse_econtent(const char *fn, void *obj, const unsigned char *d,
 				    "IPv4 appears twice", fn);
 				goto out;
 			}
+			if (ipv6_seen) {
+				warnx("%s: RFC 9582 section 4.3.3.1: "
+				    "IPv4 should precede IPv6", fn);
+				roa->noncanonical = 1;
+			}
 			break;
 		case AFI_IPV6:
 			if (ipv6_seen++ > 0) {
@@ -159,6 +196,7 @@ roa_parse_econtent(const char *fn, void *obj, const unsigned char *d,
 		if (roa->ips == NULL)
 			err(1, NULL);
 
+		last = NULL;
 		for (j = 0; j < addrsz; j++) {
 			addr = sk_ROAIPAddress_value(addrs, j);
 
@@ -168,6 +206,7 @@ roa_parse_econtent(const char *fn, void *obj, const unsigned char *d,
 				goto out;
 			}
 			maxlen = ipaddr.prefixlen;
+			superfluous = 0;
 
 			if (addr->maxLength != NULL) {
 				if (!ASN1_INTEGER_get_uint64(&maxlen,
@@ -189,15 +228,32 @@ roa_parse_econtent(const char *fn, void *obj, const unsigned char *d,
 					    fn, (unsigned long long)maxlen);
 					goto out;
 				}
+				if (ipaddr.prefixlen == maxlen) {
+					superfluous = 1;
+					if (!warned && verbose > 1) {
+						warnx("%s: superfluous "
+						    "maxLength encoding", fn);
+						warned = 1;
+					}
+				}
 			}
 
 			res = &roa->ips[roa->num_ips++];
 			res->addr = ipaddr;
 			res->afi = afi;
 			res->maxlength = maxlen;
-			ip_roa_compose_ranges(res);
+			res->superfluous = superfluous;
+
+			if (last != NULL) {
+				if (roa_ip_cmp(last, res) >= 0)
+					roa->noncanonical = 1;
+			}
+			last = res;
 		}
 	}
+
+	if (verbose && roa->noncanonical)
+		warnx("%s: RFC 9582, 4.3.3: non-canonical address order", fn);
 
 	rc = 1;
  out:
@@ -208,7 +264,7 @@ roa_parse_econtent(const char *fn, void *obj, const unsigned char *d,
 static int
 roa_cert_info(const char *fn, void *obj, const struct cert *cert)
 {
-	if (x509_any_inherits(cert->x509)) {
+	if (cert_any_inherits(cert)) {
 		warnx("%s: inherit elements not allowed in EE cert", fn);
 		return 0;
 	}
@@ -230,56 +286,75 @@ static int
 roa_validate(const char *fn, void *obj, struct cert *cert)
 {
 	struct roa *roa = obj;
+	size_t i;
 
-	roa->valid = valid_roa(fn, cert, roa);
+	for (i = 0; i < roa->num_ips; i++) {
+		char buf[64];
+		uint8_t max[16];
+		struct ip_addr *addr = &roa->ips[i].addr;
+		size_t sz = (addr->prefixlen + 7) / 8;
 
-	return 1; /* XXX */
+		memset(max, 0xff, sizeof(max));
+		memcpy(max, addr->addr, sz);
+		if (sz > 0 && addr->prefixlen % 8 != 0)
+			max[sz - 1] |= (1 << (8 - addr->prefixlen % 8)) - 1;
+
+		if (ip_addr_check_covered(roa->ips[i].afi, addr->addr, max,
+		    cert->ips, cert->num_ips) > 0)
+			continue;
+
+		ip_addr_print(addr, roa->ips[i].afi, buf, sizeof(buf));
+		warnx("%s: RFC 9582: uncovered IP: %s", fn, buf);
+		goto out;
+	}
+
+	roa->valid = 1;
+
+ out:
+	/* return success for filemode and accounting in the main process */
+	return 1;
 }
 
-/*
- * Parse a full RFC 9582 file.
- * Returns the ROA or NULL if the document was malformed.
- */
-struct roa *
-roa_parse(struct cert **out_cert, const char *fn, int talid,
-    const unsigned char *der, size_t len)
+static const ASN1_OBJECT *
+roa_obj_oid(void)
 {
-	struct roa	*roa;
-	struct cert	*cert = NULL;
-	size_t		 cmsz;
-	unsigned char	*cms;
-	time_t		 signtime = 0;
-	int		 rc = 0;
+	return roa_oid;
+}
 
-	assert(*out_cert == NULL);
+static void *
+roa_obj_new(size_t der_len, time_t signtime)
+{
+	struct roa *roa;
 
-	cms = cms_parse_validate(&cert, fn, talid, der, len, roa_oid, &cmsz,
-	    &signtime);
-	if (cms == NULL)
-		return NULL;
-
-	if ((roa = calloc(1, sizeof(struct roa))) == NULL)
+	if ((roa = calloc(1, sizeof(*roa))) == NULL)
 		err(1, NULL);
 	roa->signtime = signtime;
 
-	if (!roa_cert_info(fn, roa, cert))
-		goto out;
-	if (!roa_parse_econtent(fn, roa, cms, cmsz))
-		goto out;
-	(void)roa_validate(fn, roa, cert);
-
-	*out_cert = cert;
-	cert = NULL;
-
-	rc = 1;
- out:
-	if (rc == 0) {
-		roa_free(roa);
-		roa = NULL;
-	}
-	cert_free(cert);
-	free(cms);
 	return roa;
+}
+
+static void
+roa_obj_free(void *obj)
+{
+	roa_free(obj);
+}
+
+static const struct signed_obj roa_signed_obj = {
+	.rtype = RTYPE_ROA,
+
+	.new = roa_obj_new,
+	.free = roa_obj_free,
+	.cert_info = roa_cert_info,
+	.parse_econtent = roa_parse_econtent,
+	.validate = roa_validate,
+
+	.oid = roa_obj_oid,
+};
+
+const struct signed_obj *
+roa_obj(void)
+{
+	return &roa_signed_obj;
 }
 
 /*
@@ -287,13 +362,13 @@ roa_parse(struct cert **out_cert, const char *fn, int talid,
  * Safe to call with NULL.
  */
 void
-roa_free(struct roa *p)
+roa_free(struct roa *roa)
 {
 
-	if (p == NULL)
+	if (roa == NULL)
 		return;
-	free(p->ips);
-	free(p);
+	free(roa->ips);
+	free(roa);
 }
 
 /*
@@ -301,15 +376,16 @@ roa_free(struct roa *p)
  * See roa_read() for reader.
  */
 void
-roa_buffer(struct ibuf *b, const struct roa *p)
+roa_buffer(struct ibuf *b, const struct roa *roa)
 {
-	io_simple_buffer(b, &p->valid, sizeof(p->valid));
-	io_simple_buffer(b, &p->asid, sizeof(p->asid));
-	io_simple_buffer(b, &p->talid, sizeof(p->talid));
-	io_simple_buffer(b, &p->num_ips, sizeof(p->num_ips));
-	io_simple_buffer(b, &p->expires, sizeof(p->expires));
+	io_simple_buffer(b, &roa->valid, sizeof(roa->valid));
+	io_simple_buffer(b, &roa->asid, sizeof(roa->asid));
+	io_simple_buffer(b, &roa->talid, sizeof(roa->talid));
+	io_simple_buffer(b, &roa->issuerid, sizeof(roa->issuerid));
+	io_simple_buffer(b, &roa->num_ips, sizeof(roa->num_ips));
+	io_simple_buffer(b, &roa->expires, sizeof(roa->expires));
 
-	io_simple_buffer(b, p->ips, p->num_ips * sizeof(p->ips[0]));
+	io_simple_buffer(b, roa->ips, roa->num_ips * sizeof(roa->ips[0]));
 }
 
 /*
@@ -320,24 +396,26 @@ roa_buffer(struct ibuf *b, const struct roa *p)
 struct roa *
 roa_read(struct ibuf *b)
 {
-	struct roa	*p;
+	struct roa	*roa;
 
-	if ((p = calloc(1, sizeof(struct roa))) == NULL)
+	if ((roa = calloc(1, sizeof(struct roa))) == NULL)
 		err(1, NULL);
 
-	io_read_buf(b, &p->valid, sizeof(p->valid));
-	io_read_buf(b, &p->asid, sizeof(p->asid));
-	io_read_buf(b, &p->talid, sizeof(p->talid));
-	io_read_buf(b, &p->num_ips, sizeof(p->num_ips));
-	io_read_buf(b, &p->expires, sizeof(p->expires));
+	io_read_buf(b, &roa->valid, sizeof(roa->valid));
+	io_read_buf(b, &roa->asid, sizeof(roa->asid));
+	io_read_buf(b, &roa->talid, sizeof(roa->talid));
+	io_read_buf(b, &roa->issuerid, sizeof(roa->issuerid));
+	io_read_buf(b, &roa->num_ips, sizeof(roa->num_ips));
+	io_read_buf(b, &roa->expires, sizeof(roa->expires));
 
-	if (p->num_ips > 0) {
-		if ((p->ips = calloc(p->num_ips, sizeof(p->ips[0]))) == NULL)
+	if (roa->num_ips > 0) {
+		if ((roa->ips = calloc(roa->num_ips,
+		    sizeof(roa->ips[0]))) == NULL)
 			err(1, NULL);
-		io_read_buf(b, p->ips, p->num_ips * sizeof(p->ips[0]));
+		io_read_buf(b, roa->ips, roa->num_ips * sizeof(roa->ips[0]));
 	}
 
-	return p;
+	return roa;
 }
 
 /*
@@ -388,6 +466,7 @@ roa_insert_vrps(struct vrp_tree *tree, struct roa *roa, struct repo *rp)
 	}
 }
 
+/* XXX - can we dedup with ccr_vrp_cmp()? asid priority and prefixlen differ. */
 static inline int
 vrpcmp(struct vrp *a, struct vrp *b)
 {
@@ -397,6 +476,7 @@ vrpcmp(struct vrp *a, struct vrp *b)
 		return 1;
 	if (a->afi < b->afi)
 		return -1;
+
 	switch (a->afi) {
 	case AFI_IPV4:
 		rv = memcmp(&a->addr.addr, &b->addr.addr, 4);
@@ -416,6 +496,7 @@ vrpcmp(struct vrp *a, struct vrp *b)
 		return 1;
 	if (a->addr.prefixlen > b->addr.prefixlen)
 		return -1;
+
 	if (a->maxlength < b->maxlength)
 		return 1;
 	if (a->maxlength > b->maxlength)

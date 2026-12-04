@@ -1,4 +1,4 @@
-/*	$OpenBSD: chash.c,v 1.13 2026/05/18 12:34:51 claudio Exp $	*/
+/*	$OpenBSD: chash.c,v 1.16 2026/08/30 23:43:22 jsg Exp $	*/
 /*
  * Copyright (c) 2025 Claudio Jeker <claudio@openbsd.org>
  *
@@ -92,7 +92,7 @@ struct ch_ext {
  *   cg_meta_get_flags: Return flags section as uint8_t.
  *   cg_meta_check_flags: Return true if flag is set in flags section.
  *   cg_meta_set_hash: Set one of the 7 hash bytes according to slot and hash.
- *   ch_meta_locate: find possible canidates.
+ *   ch_meta_locate: find possible candidates.
  */
 static inline int
 cg_meta_set_flags(struct ch_group *g, uint8_t flag)
@@ -136,6 +136,27 @@ cg_meta_set_hash(struct ch_group *g, int slot, uint64_t hash)
 }
 
 /*
+ * Set the bit in the output for every byte in lookup where its
+ * byte was zero.
+ */
+static inline uint8_t
+ch_haszero(uint64_t lookup)
+{
+	uint64_t a, b;
+
+	/* set high bit for every byte that is 0 or negative */
+	a = lookup - 0x0101010101010101ULL;
+	/* set high bit for every byte that is not negative */
+	b = ~lookup & 0x8080808080808080ULL;
+	/* and a and b which excludes all negative bytes in lookup */
+	lookup = a & b;
+
+	/* now compress lookup by multiplication into high byte */
+	lookup *= 0x0002040810204080ULL;
+	return lookup >> 56;
+}
+
+/*
  * Find possible candidates in the group where both the mask matches with
  * the hash of the slot and where the flag bit for the slot is set.
  * Additionally set CH_EVER_FULL in the return value if it is set in
@@ -145,17 +166,13 @@ static uint8_t
 ch_meta_locate(struct ch_group *g, uint64_t mask)
 {
 	uint64_t lookup;
-	uint8_t flags, i, hits;
+	uint8_t flags, hits;
 
 	lookup = g->cg_meta ^ mask;
 	flags = cg_meta_get_flags(g);
-	hits = flags & CH_EVER_FULL;
+	hits = ch_haszero(lookup);
 
-	for (i = 0; i < 7; i++) {
-		if (((lookup >> i * 8) & CH_H3_MASK) == 0)
-			hits |= flags & (1 << i);
-	}
-	return hits;
+	return flags & (CH_EVER_FULL | hits);
 }
 
 /*
@@ -174,7 +191,7 @@ ch_meta_locate(struct ch_group *g, uint64_t mask)
  * free (not set).
  *
  * Sub tables are automatically split in two when the maximum loadfactor is
- * reached. If the fill factor drops below a threashold then buddy tables
+ * reached. If the fill factor drops below a threshold then buddy tables
  * may be joined back together.
  */
 
@@ -209,18 +226,18 @@ ch_sub_insert(const struct ch_type *type, struct ch_group *table,
 	uint64_t mask;
 	uint32_t bucket = CH_H2(h);
 	int i;
-	uint8_t empties, hits, ins_i;
+	uint8_t empties, hits, ins_i, slots;
 	struct ch_group *g = &table[bucket], *ins_g = NULL;
 
-	memset(&mask, CH_H3(h), sizeof(mask));
+	mask = CH_H3(h) * 0x0101010101010101ULL;
 	while (1) {
 		/* first check if object already present */
 		hits = ch_meta_locate(g, mask);
-		for (i = 0; i < 7; i++) {
-			if (hits & (1 << i)) {
-				if (type->t_equal(g->cg_data[i], elm))
-					return g->cg_data[i];
-			}
+		for (slots = hits & CH_SLOT_MASK; slots != 0;
+		    slots &= slots - 1) {
+			i = ffs(slots) - 1;
+			if (type->t_equal(g->cg_data[i], elm))
+				return g->cg_data[i];
 		}
 		/* at the same time remember the first empty spot */
 		empties = ~cg_meta_get_flags(g) & CH_SLOT_MASK;
@@ -265,25 +282,25 @@ ch_sub_remove(const struct ch_type *type, struct ch_group *table,
 	uint64_t mask;
 	uint32_t bucket = CH_H2(h);
 	int i;
-	uint8_t hits;
+	uint8_t hits, slots;
 	struct ch_group *g = &table[bucket];
 
-	memset(&mask, CH_H3(h), sizeof(mask));
+	mask = CH_H3(h) * 0x0101010101010101ULL;
 	while (1) {
 		hits = ch_meta_locate(g, mask);
-		for (i = 0; i < 7; i++) {
-			if (hits & (1 << i)) {
-				/* most porbably a hit */
-				if (type->t_equal(g->cg_data[i], needle)) {
-					void *elm = g->cg_data[i];
-					g->cg_data[i] = NULL;
-					cg_meta_set_hash(g, i, 0);
-					cg_meta_clear_flags(g, 1 << i);
-					if (hits & CH_EVER_FULL)
-						meta->cs_num_tomb++;
-					meta->cs_num_elm--;
-					return elm;
-				}
+		for (slots = hits & CH_SLOT_MASK; slots != 0;
+		    slots &= slots - 1) {
+			i = ffs(slots) - 1;
+			/* most probably a hit */
+			if (type->t_equal(g->cg_data[i], needle)) {
+				void *elm = g->cg_data[i];
+				g->cg_data[i] = NULL;
+				cg_meta_set_hash(g, i, 0);
+				cg_meta_clear_flags(g, 1 << i);
+				if (hits & CH_EVER_FULL)
+					meta->cs_num_tomb++;
+				meta->cs_num_elm--;
+				return elm;
 			}
 		}
 		if ((hits & CH_EVER_FULL) == 0)
@@ -303,18 +320,18 @@ ch_sub_find(const struct ch_type *type, struct ch_group *table, uint64_t h,
 	uint64_t mask;
 	uint32_t bucket = CH_H2(h);
 	int i;
-	uint8_t hits;
+	uint8_t hits, slots;
 	struct ch_group *g = &table[bucket];
 
-	memset(&mask, CH_H3(h), sizeof(mask));
+	mask = CH_H3(h) * 0x0101010101010101ULL;
 	while (1) {
 		hits = ch_meta_locate(g, mask);
-		for (i = 0; i < 7; i++) {
-			if (hits & (1 << i)) {
-				/* most porbably a hit */
-				if (type->t_equal(g->cg_data[i], needle))
-					return g->cg_data[i];
-			}
+		for (slots = hits & CH_SLOT_MASK; slots != 0;
+		    slots &= slots - 1) {
+			i = ffs(slots) - 1;
+			/* most probably a hit */
+			if (type->t_equal(g->cg_data[i], needle))
+				return g->cg_data[i];
 		}
 		if ((hits & CH_EVER_FULL) == 0)
 			return NULL;
@@ -333,18 +350,18 @@ ch_sub_locate(const struct ch_type *type, struct ch_group *table, uint64_t h,
 	uint64_t mask;
 	uint32_t bucket = CH_H2(h);
 	int i;
-	uint8_t hits;
+	uint8_t hits, slots;
 	struct ch_group *g = &table[bucket];
 
-	memset(&mask, CH_H3(h), sizeof(mask));
+	mask = CH_H3(h) * 0x0101010101010101ULL;
 	while (1) {
 		hits = ch_meta_locate(g, mask);
-		for (i = 0; i < 7; i++) {
-			if (hits & (1 << i)) {
-				/* most porbably a hit */
-				if (eq(g->cg_data[i], arg))
-					return g->cg_data[i];
-			}
+		for (slots = hits & CH_SLOT_MASK; slots != 0;
+		    slots &= slots - 1) {
+			i = ffs(slots) - 1;
+			/* most probably a hit */
+			if (eq(g->cg_data[i], arg))
+				return g->cg_data[i];
 		}
 		if ((hits & CH_EVER_FULL) == 0)
 			return NULL;
@@ -612,7 +629,7 @@ ch_table_buddy(struct ch_table *t, uint64_t idx, uint32_t local_level)
 }
 
 /*
- * Grow the hash table by spliting a sub group and if needed by doubling
+ * Grow the hash table by splitting a sub group and if needed by doubling
  * the extendible hash of the primary table.
  * Return 0 on success, -1 on failure and set errno.
  */

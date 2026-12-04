@@ -1,10 +1,14 @@
-#	$OpenBSD: Makefile,v 1.40 2026/05/01 11:22:24 tb Exp $
+#	$OpenBSD: Makefile,v 1.45 2026/11/03 14:33:14 tb Exp $
 
 PROG=	rpki-client
 
 SRCS+=	as.c
 SRCS+=	asn1_bit_string.c
 SRCS+=	aspa.c
+SRCS+=	bs_ber.c
+SRCS+=	bs_cbb.c
+SRCS+=	bs_cbs.c
+SRCS+=	ca.c
 SRCS+=	ccr.c
 SRCS+=	cert.c
 SRCS+=	cms.c
@@ -25,12 +29,14 @@ SRCS+=	output-bird.c
 SRCS+=	output-csv.c
 SRCS+=	output-json.c
 SRCS+=	output-ometric.c
+SRCS+=	output-rtrx.c
 SRCS+=	output.c
 SRCS+=	parser.c
 SRCS+=	print.c
 SRCS+=	repo.c
 SRCS+=	rfc3779.c
 SRCS+=	roa.c
+SRCS+=	rpki-der.c
 SRCS+=	rrdp.c
 SRCS+=	rrdp_delta.c
 SRCS+=	rrdp_notification.c

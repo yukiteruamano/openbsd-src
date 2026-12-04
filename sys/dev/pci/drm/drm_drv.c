@@ -98,12 +98,6 @@ DEFINE_STATIC_SRCU(drm_unplug_srcu);
  */
 int drm_refcnt; 
 
-struct drm_softc {
-	struct device		sc_dev;
-	struct drm_device 	*sc_drm;
-	int			sc_allocated;
-};
-
 struct drm_attach_args {
 	struct drm_device		*drm;
 	const struct drm_driver		*driver;
@@ -549,6 +543,24 @@ void drm_dev_exit(int idx)
 }
 EXPORT_SYMBOL(drm_dev_exit);
 
+/*
+ * Mark the device as unplugged and wait for any in-flight drm_dev_enter()
+ * critical sections to complete.
+ */
+static void drm_dev_synchronize_unplug(struct drm_device *dev)
+{
+	/*
+	 * After synchronizing any critical read section is guaranteed to see
+	 * the new value of ->unplugged, and any critical section which might
+	 * still have seen the old value of ->unplugged is guaranteed to have
+	 * finished.
+	 */
+	dev->unplugged = true;
+#ifdef notyet
+	synchronize_srcu(&drm_unplug_srcu);
+#endif
+}
+
 /**
  * drm_dev_unplug - unplug a DRM device
  * @dev: DRM device
@@ -561,19 +573,11 @@ EXPORT_SYMBOL(drm_dev_exit);
  */
 void drm_dev_unplug(struct drm_device *dev)
 {
-	STUB();
-#ifdef notyet
-	/*
-	 * After synchronizing any critical read section is guaranteed to see
-	 * the new value of ->unplugged, and any critical section which might
-	 * still have seen the old value of ->unplugged is guaranteed to have
-	 * finished.
-	 */
-	dev->unplugged = true;
-	synchronize_srcu(&drm_unplug_srcu);
-
+	drm_dev_synchronize_unplug(dev);
 	drm_dev_unregister(dev);
 
+	STUB();
+#ifdef notyet
 	/* Clear all CPU mappings pointing to this device */
 	unmap_mapping_range(dev->anon_inode->i_mapping, 0, 0, 1);
 #endif
@@ -1192,6 +1196,7 @@ int drm_dev_register(struct drm_device *dev, unsigned long flags)
 		goto err_minors;
 
 	dev->registered = true;
+	dev->unplugged = false;
 
 	if (driver->load) {
 		ret = driver->load(dev, flags);
@@ -1218,6 +1223,13 @@ err_unload:
 	if (dev->driver->unload)
 		dev->driver->unload(dev);
 err_minors:
+	/*
+	 * If a minor was registered before the failure, userspace could have
+	 * opened it and entered a drm_dev_enter() critical section. Ensure all
+	 * such sections complete before we clean up.
+	 */
+	drm_dev_synchronize_unplug(dev);
+
 	remove_compat_control_link(dev);
 	drm_minor_unregister(dev, DRM_MINOR_ACCEL);
 	drm_minor_unregister(dev, DRM_MINOR_PRIMARY);
@@ -1491,8 +1503,8 @@ drm_probe(struct device *parent, void *match, void *aux)
 	return (1);
 }
 
-int drm_buddy_module_init(void);
-void drm_buddy_module_exit(void);
+int gpu_buddy_module_init(void);
+void gpu_buddy_module_exit(void);
 
 void
 drm_attach(struct device *parent, struct device *self, void *aux)
@@ -1505,7 +1517,7 @@ drm_attach(struct device *parent, struct device *self, void *aux)
 	if (drm_refcnt == 0) {
 		drm_linux_init();
 		drm_core_init();
-		drm_buddy_module_init();
+		gpu_buddy_module_init();
 	}
 	drm_refcnt++;
 
@@ -1649,7 +1661,7 @@ drm_detach(struct device *self, int flags)
 
 	drm_refcnt--;
 	if (drm_refcnt == 0) {
-		drm_buddy_module_exit();
+		gpu_buddy_module_exit();
 		drm_core_exit();
 		drm_linux_exit();
 	}
@@ -1992,6 +2004,9 @@ drmclose(dev_t kdev, int flags, int fmt, struct proc *p)
 		mutex_unlock(&dev->filelist_mutex);
 		goto done;
 	}
+
+	if (dev->driver->file_close)
+		dev->driver->file_close(file_priv);
 
 	SPLAY_REMOVE(drm_file_tree, &dev->files, file_priv);
 	mutex_unlock(&dev->filelist_mutex);

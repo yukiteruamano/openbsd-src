@@ -1,4 +1,4 @@
-/*	$OpenBSD: exec_elf.c,v 1.201 2026/06/02 09:45:08 kettenis Exp $	*/
+/*	$OpenBSD: exec_elf.c,v 1.208 2026/10/13 12:24:11 deraadt Exp $	*/
 
 /*
  * Copyright (c) 1996 Per Fogelstrom
@@ -90,8 +90,7 @@
 #include <machine/reg.h>
 #include <machine/elf.h>
 
-int	elf_load_file(struct proc *, char *, struct exec_package *,
-	    struct elf_args *);
+int	elf_load_file(struct proc *, char *, struct exec_package *);
 int	elf_check_header(Elf_Ehdr *);
 int	elf_read_from(struct proc *, struct vnode *, u_long, void *, int);
 void	elf_load_psection(struct exec_vmcmd_set *, struct vnode *,
@@ -339,8 +338,7 @@ bad:
  * coff_load_shlib()]. Made slightly generic so it might be used externally.
  */
 int
-elf_load_file(struct proc *p, char *path, struct exec_package *epp,
-    struct elf_args *ap)
+elf_load_file(struct proc *p, char *path, struct exec_package *epp)
 {
 	int error, i;
 	struct nameidata nd;
@@ -510,7 +508,7 @@ elf_load_file(struct proc *p, char *path, struct exec_package *epp,
 				    ELF_TRUNC(ph[i].p_vaddr,ph[i].p_align);
 				if (flags == VMCMD_RELATIVE)
 					epp->ep_entry += pos;
-				ap->arg_interp = pos;
+				epp->ep_interpaddr = pos;
 			}
 			if (prot & PROT_EXEC) {
 				if (addr < text_start)
@@ -889,25 +887,10 @@ exec_elf_makecmds(struct proc *p, struct exec_package *epp)
 	}
 
 	epp->ep_interp = interp;
-	epp->ep_entry = eh->e_entry + exe_base;
-
-	/*
-	 * Check if we found a dynamically linked binary and arrange to load
-	 * its interpreter when the exec file is released.
-	 */
-	if (interp || eh->e_type == ET_DYN) {
-		struct elf_args *ap;
-
-		ap = malloc(sizeof(*ap), M_TEMP, M_WAITOK);
-
-		ap->arg_phaddr = phdr;
-		ap->arg_phentsize = eh->e_phentsize;
-		ap->arg_phnum = eh->e_phnum;
-		ap->arg_entry = eh->e_entry + exe_base;
-		ap->arg_interp = exe_base;
-
-		epp->ep_args = ap;
-	}
+	epp->ep_entry = eh->e_entry + exe_base; /* updated if ld.so loads */
+	epp->ep_entrymain = eh->e_entry + exe_base;
+	epp->ep_phdraddr = phdr;
+	epp->ep_interpaddr = exe_base;
 
 	free(ph, M_TEMP, phsize);
 	vn_marktext(epp->ep_vp);
@@ -938,10 +921,10 @@ unsigned long hwcap2;
 int
 exec_elf_fixup(struct proc *p, struct exec_package *epp)
 {
-	char	*interp;
-	int	error = 0;
-	struct	elf_args *ap;
-	AuxInfo ai[ELF_AUX_ENTRIES], *a;
+	char	*interp = NULL;
+	int	error = 0, i = 0;
+	Elf_Ehdr *eh = epp->ep_hdr;
+	AuxInfo ai[ELF_AUX_ENTRIES];
 
 	interp = epp->ep_interp;
 
@@ -951,14 +934,7 @@ exec_elf_fixup(struct proc *p, struct exec_package *epp)
 		p->p_vmspace->vm_map.flags |= VM_MAP_PINSYSCALL_ONCE;
 	}
 
-	ap = epp->ep_args;
-	if (ap == NULL) {
-		return (0);
-	}
-
-	if (interp &&
-	    (error = elf_load_file(p, interp, epp, ap)) != 0) {
-		free(ap, M_TEMP, sizeof *ap);
+	if (interp && (error = elf_load_file(p, interp, epp)) != 0) {
 		pool_put(&namei_pool, interp);
 		kill_vmcmds(&epp->ep_vmcmds);
 		return (error);
@@ -974,59 +950,78 @@ exec_elf_fixup(struct proc *p, struct exec_package *epp)
 	 */
 	if (error == 0) {
 		memset(&ai, 0, sizeof ai);
-		a = ai;
 
-		a->au_id = AUX_phdr;
-		a->au_v = ap->arg_phaddr;
-		a++;
+		KASSERT(i < nitems(ai));
+		ai[i].au_id = AUX_phdr;
+		ai[i].au_v = epp->ep_phdraddr;
+		i++;
 
-		a->au_id = AUX_phent;
-		a->au_v = ap->arg_phentsize;
-		a++;
+		KASSERT(i < nitems(ai));
+		ai[i].au_id = AUX_phent;
+		ai[i].au_v = eh->e_phentsize;
+		i++;
 
-		a->au_id = AUX_phnum;
-		a->au_v = ap->arg_phnum;
-		a++;
+		KASSERT(i < nitems(ai));
+		ai[i].au_id = AUX_phnum;
+		ai[i].au_v = eh->e_phnum;
+		i++;
 
-		a->au_id = AUX_pagesz;
-		a->au_v = PAGE_SIZE;
-		a++;
+		KASSERT(i < nitems(ai));
+		ai[i].au_id = AUX_pagesz;
+		ai[i].au_v = PAGE_SIZE;
+		i++;
 
-		a->au_id = AUX_base;
-		a->au_v = ap->arg_interp;
-		a++;
+		KASSERT(i < nitems(ai));
+		ai[i].au_id = AUX_base;
+		ai[i].au_v = epp->ep_interpaddr;
+		i++;
 
-		a->au_id = AUX_flags;
-		a->au_v = 0;
-		a++;
+		KASSERT(i < nitems(ai));
+		ai[i].au_id = AUX_flags;
+		ai[i].au_v = 0;
+		i++;
 
-		a->au_id = AUX_entry;
-		a->au_v = ap->arg_entry;
-		a++;
+		KASSERT(i < nitems(ai));
+		ai[i].au_id = AUX_entry;
+		ai[i].au_v = epp->ep_entrymain;
+		i++;
 
 #ifdef __HAVE_CPU_HWCAP
-		a->au_id = AUX_hwcap;
-		a->au_v = hwcap;
-		a++;
+		KASSERT(i < nitems(ai));
+		ai[i].au_id = AUX_hwcap;
+		ai[i].au_v = hwcap;
+		i++;
 #endif /* __HAVE_CPU_HWCAP */
 
 #ifdef __HAVE_CPU_HWCAP2
-		a->au_id = AUX_hwcap2;
-		a->au_v = hwcap2;
-		a++;
+		KASSERT(i < nitems(ai));
+		ai[i].au_id = AUX_hwcap2;
+		ai[i].au_v = hwcap2;
+		i++;
 #endif /* __HAVE_CPU_HWCAP2 */
 
-		a->au_id = AUX_openbsd_timekeep;
-		a->au_v = p->p_p->ps_timekeep;
-		a++;
+		KASSERT(i < nitems(ai));
+		ai[i].au_id = AUX_openbsd_timekeep;
+		ai[i].au_v = p->p_p->ps_timekeep;
+		i++;
 
-		a->au_id = AUX_null;
-		a->au_v = 0;
-		a++;
+		KASSERT(i < nitems(ai));
+		ai[i].au_id = AUX_openbsd_execpath;
+		ai[i].au_v = (vaddr_t)epp->ep_execpath;
+		i++;
 
-		error = copyout(ai, epp->ep_auxinfo, sizeof ai);
+		KASSERT(i < nitems(ai));
+		ai[i].au_id = AUX_openbsd_execmode;
+		ai[i].au_v = (mode_t)epp->ep_execmode;
+		i++;
+
+		KASSERT(i < nitems(ai));
+		ai[i].au_id = AUX_null;
+		ai[i].au_v = 0;
+		i++;
+
+		error = copyout(ai, epp->ep_auxinfo, i * sizeof(AuxInfo));
 	}
-	free(ap, M_TEMP, sizeof *ap);
 	if (interp)
 		pool_put(&namei_pool, interp);
 	return (error);

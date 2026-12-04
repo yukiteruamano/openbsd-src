@@ -1,4 +1,4 @@
-/*	$OpenBSD: dhcp6leased.c,v 1.21 2025/10/15 11:25:13 florian Exp $	*/
+/*	$OpenBSD: dhcp6leased.c,v 1.24 2026/09/06 18:45:29 deraadt Exp $	*/
 
 /*
  * Copyright (c) 2017, 2021, 2024 Florian Obser <florian@openbsd.org>
@@ -138,7 +138,7 @@ main(int argc, char *argv[])
 	int		 ch;
 	int		 debug = 0, engine_flag = 0, frontend_flag = 0;
 	int		 verbose = 0, no_action = 0;
-	char		*saved_argv0;
+	char		 execpath[PATH_MAX];
 	int		 pipe_main2frontend[2];
 	int		 pipe_main2engine[2];
 	int		 frontend_routesock, rtfilter, lockfd;
@@ -150,9 +150,8 @@ main(int argc, char *argv[])
 	log_init(1, LOG_DAEMON);	/* Log to stderr until daemonized. */
 	log_setverbose(1);
 
-	saved_argv0 = argv[0];
-	if (saved_argv0 == NULL)
-		saved_argv0 = "dhcp6leased";
+	if (getexecpath(execpath, sizeof execpath) != 0)
+		errx(1, "getexecpath");
 
 	while ((ch = getopt(argc, argv, "dEFf:ns:v")) != -1) {
 		switch (ch) {
@@ -233,9 +232,9 @@ main(int argc, char *argv[])
 		fatal("main2engine socketpair");
 
 	/* Start children. */
-	engine_pid = start_child(PROC_ENGINE, saved_argv0, pipe_main2engine[1],
+	engine_pid = start_child(PROC_ENGINE, execpath, pipe_main2engine[1],
 	    debug, verbose);
-	frontend_pid = start_child(PROC_FRONTEND, saved_argv0,
+	frontend_pid = start_child(PROC_FRONTEND, execpath,
 	    pipe_main2frontend[1], debug, verbose);
 
 	log_procinit("main");
@@ -370,7 +369,7 @@ main_shutdown(void)
 }
 
 static pid_t
-start_child(enum dhcp6leased_process p, char *argv0, int fd, int debug, int
+start_child(enum dhcp6leased_process p, char *execpath, int fd, int debug, int
     verbose)
 {
 	char	*argv[7];
@@ -393,7 +392,7 @@ start_child(enum dhcp6leased_process p, char *argv0, int fd, int debug, int
 	} else if (fcntl(fd, F_SETFD, 0) == -1)
 		fatal("cannot setup imsg fd");
 
-	argv[argc++] = argv0;
+	argv[argc++] = execpath;
 	switch (p) {
 	case PROC_MAIN:
 		fatalx("Can not start main process");
@@ -412,8 +411,8 @@ start_child(enum dhcp6leased_process p, char *argv0, int fd, int debug, int
 		argv[argc++] = "-v";
 	argv[argc++] = NULL;
 
-	execvp(argv0, argv);
-	fatal("execvp");
+	execv(execpath, argv);
+	fatal("execv");
 }
 
 void
@@ -423,8 +422,7 @@ main_dispatch_frontend(int fd, short event, void *bula)
 	struct imsgbuf		*ibuf;
 	struct imsg		 imsg;
 	struct imsg_ifinfo	 imsg_ifinfo;
-	ssize_t			 n;
-	int			 shut = 0;
+	int			 n, shut = 0;
 	uint32_t		 if_index;
 	int			 verbose;
 
@@ -446,8 +444,8 @@ main_dispatch_frontend(int fd, short event, void *bula)
 	}
 
 	for (;;) {
-		if ((n = imsg_get(ibuf, &imsg)) == -1)
-			fatal("imsg_get");
+		if ((n = imsgbuf_get(ibuf, &imsg)) == -1)
+			fatal("imsgbuf_get");
 		if (n == 0)	/* No more messages. */
 			break;
 
@@ -503,8 +501,7 @@ main_dispatch_engine(int fd, short event, void *bula)
 	struct imsgev			*iev = bula;
 	struct imsgbuf			*ibuf;
 	struct imsg			 imsg;
-	ssize_t				 n;
-	int				 shut = 0;
+	int				 n, shut = 0;
 
 	ibuf = &iev->ibuf;
 
@@ -524,8 +521,8 @@ main_dispatch_engine(int fd, short event, void *bula)
 	}
 
 	for (;;) {
-		if ((n = imsg_get(ibuf, &imsg)) == -1)
-			fatal("imsg_get");
+		if ((n = imsgbuf_get(ibuf, &imsg)) == -1)
+			fatal("imsgbuf_get");
 		if (n == 0)	/* No more messages. */
 			break;
 

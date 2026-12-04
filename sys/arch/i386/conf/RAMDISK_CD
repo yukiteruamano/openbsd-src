@@ -1,4 +1,4 @@
-#	$OpenBSD: RAMDISK_CD,v 1.255 2026/04/18 18:23:50 gnezdo Exp $
+#	$OpenBSD: RAMDISK_CD,v 1.257 2026/10/07 03:46:12 sthen Exp $
 
 machine		i386
 maxusers	4
@@ -103,6 +103,8 @@ url*		at uhub?		# Realtek RTL8150L based adapters
 ure*		at uhub?		# Realtek RTL8152 based adapters
 wi*		at uhub?		# WaveLAN IEEE 802.11DS
 ural*		at uhub?		# Ralink RT2500
+urndis*		at uhub?		# Remote NDIS Ethernet
+uncm*		at uhub?		# Network Control Model
 rum*		at uhub?		# Ralink RT2501USB/RT2601USB
 run*		at uhub?		# Ralink RT2700U/RT2800U/RT3000U
 mtw*		at uhub?		# MediaTek MT7601U
@@ -290,6 +292,7 @@ iwi*		at pci?				# Intel PRO/Wireless 2200BG/2915ABG
 wpi*		at pci?				# Intel PRO/Wireless 3945ABG
 iwn*		at pci?				# Intel Wireless WiFi Link 4965AGN
 iwm*		at pci?				# Intel WiFi Link 7xxx
+iwx*		at pci?				# Intel WiFi Link 22xxx
 ral*		at pci?				# Ralink RT2500/RT2501/RT2600
 ral*		at cardbus?			# Ralink RT2500/RT2501/RT2600
 rtw*		at pci?				# Realtek 8180

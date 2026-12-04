@@ -1,4 +1,4 @@
-/*	$OpenBSD: pfctl.c,v 1.404 2026/05/17 14:11:57 sashan Exp $ */
+/*	$OpenBSD: pfctl.c,v 1.406 2026/08/30 12:27:27 jsg Exp $ */
 
 /*
  * Copyright (c) 2001 Daniel Hartmeier
@@ -2928,7 +2928,7 @@ pfctl_lookup_option(char *cmd, const char **list)
 				if (item == NULL)
 					item = *list;
 				else
-					errx(1, "%s is ambigious", cmd);
+					errx(1, "%s is ambiguous", cmd);
 			}
 
 	return (item);
@@ -3339,6 +3339,7 @@ main(int argc, char *argv[])
 		pfctl_show_limits(dev, opts);
 		break;
 	case SHOWOPT_ALL:
+		opts |= PF_OPT_SHOWALL;
 		pfctl_init_show_rules(&show_rules_pf, dev, opts);
 		pfctl_load_fingerprints(dev, opts);
 		pfctl_show_rules(&show_rules_pf, path, PFCTL_SHOW_RULES,

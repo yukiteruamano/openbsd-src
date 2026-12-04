@@ -1,4 +1,4 @@
-/* 	$OpenBSD: tests.c,v 1.5 2025/11/20 05:07:57 dtucker Exp $ */
+/* 	$OpenBSD: tests.c,v 1.8 2026/11/20 22:53:47 djm Exp $ */
 
 /*
  * Regress test for keys options functions.
@@ -100,6 +100,7 @@ compare_opts(const struct sshauthopt *opts,
 	FLAG_EQ(restricted);
 	FLAG_EQ(cert_authority);
 #undef FLAG_EQ
+	ASSERT_U64_EQ(opts->valid_before, expected->valid_before);
 
 #define STR_EQ(x) \
 	do { \
@@ -416,13 +417,15 @@ test_merge(void)
 	} while (0)
 
 	/* Check a single case of merging of flag options */
-#define FLAG_CASE(keybase, label, keyname, keywords, mostly_off, var, val) \
+#define FLAG_CASE(keybase, label, keyname, keywords, mostly_off, \
+	    rflag, var, val) \
 	do { \
 		PREPARE(keybase " " label, keyname, keywords); \
 		expected = mostly_off ? \
 		    sshauthopt_new() : default_authkey_opts(); \
-		expected->var = val; \
 		ASSERT_PTR_NE(expected, NULL); \
+		expected->restricted = rflag; \
+		expected->var = val; \
 		CHECK_SUCCESS_AND_CLEANUP(); \
 		TEST_DONE(); \
 	} while (0)
@@ -435,40 +438,40 @@ test_merge(void)
 #define FLAG_TEST(keybase, keyword, var) \
 	do { \
 		FLAG_CASE(keybase, "keys:default,yes cert:default,no", \
-		    "no_" keybase, keyword, 0, var, 0); \
+		    "no_" keybase, keyword, 0, 0, var, 0); \
 		FLAG_CASE(keybase,"keys:-*,yes cert:default,no", \
-		    "no_" keybase, "restrict," keyword, 1, var, 0); \
+		    "no_" keybase, "restrict," keyword, 1, 1, var, 0); \
 		FLAG_CASE(keybase, "keys:default,no cert:default,no", \
-		    "no_" keybase, "no-" keyword, 0, var, 0); \
+		    "no_" keybase, "no-" keyword, 0, 0, var, 0); \
 		FLAG_CASE(keybase, "keys:-*,no cert:default,no", \
-		    "no_" keybase, "restrict,no-" keyword, 1, var, 0); \
+		    "no_" keybase, "restrict,no-" keyword, 1, 1, var, 0); \
 		\
 		FLAG_CASE(keybase, "keys:default,yes cert:-*,yes", \
-		    "only_" keybase, keyword, 1, var, 1); \
+		    "only_" keybase, keyword, 1, 0, var, 1); \
 		FLAG_CASE(keybase,"keys:-*,yes cert:-*,yes", \
-		    "only_" keybase, "restrict," keyword, 1, var, 1); \
+		    "only_" keybase, "restrict," keyword, 1, 1, var, 1); \
 		FLAG_CASE(keybase, "keys:default,no cert:-*,yes", \
-		    "only_" keybase, "no-" keyword, 1, var, 0); \
+		    "only_" keybase, "no-" keyword, 1, 0, var, 0); \
 		FLAG_CASE(keybase, "keys:-*,no cert:-*,yes", \
-		    "only_" keybase, "restrict,no-" keyword, 1, var, 0); \
+		    "only_" keybase, "restrict,no-" keyword, 1, 1, var, 0); \
 		\
 		FLAG_CASE(keybase, "keys:default,yes cert:-*", \
-		    "no_permit", keyword, 1, var, 0); \
+		    "no_permit", keyword, 1, 0, var, 0); \
 		FLAG_CASE(keybase,"keys:-*,yes cert:-*", \
-		    "no_permit", "restrict," keyword, 1, var, 0); \
+		    "no_permit", "restrict," keyword, 1, 1, var, 0); \
 		FLAG_CASE(keybase, "keys:default,no cert:-*", \
-		    "no_permit", "no-" keyword, 1, var, 0); \
+		    "no_permit", "no-" keyword, 1, 0, var, 0); \
 		FLAG_CASE(keybase, "keys:-*,no cert:-*", \
-		    "no_permit", "restrict,no-" keyword, 1, var, 0); \
+		    "no_permit", "restrict,no-" keyword, 1, 1, var, 0); \
 		\
 		FLAG_CASE(keybase, "keys:default,yes cert:*", \
-		    "all_permit", keyword, 0, var, 1); \
+		    "all_permit", keyword, 0, 0, var, 1); \
 		FLAG_CASE(keybase,"keys:-*,yes cert:*", \
-		    "all_permit", "restrict," keyword, 1, var, 1); \
+		    "all_permit", "restrict," keyword, 1, 1, var, 1); \
 		FLAG_CASE(keybase, "keys:default,no cert:*", \
-		    "all_permit", "no-" keyword, 0, var, 0); \
+		    "all_permit", "no-" keyword, 0, 0, var, 0); \
 		FLAG_CASE(keybase, "keys:-*,no cert:*", \
-		    "all_permit", "restrict,no-" keyword, 1, var, 0); \
+		    "all_permit", "restrict,no-" keyword, 1, 1, var, 0); \
 		\
 	} while (0)
 	FLAG_TEST("portfwd", "port-forwarding", permit_port_forwarding_flag);
@@ -556,6 +559,46 @@ test_merge(void)
 	expected = default_authkey_opts();
 	expected->env = commasplit("foo=a,bar=b", &expected->nenv);
 	CHECK_SUCCESS_AND_CLEANUP();
+	TEST_DONE();
+
+	PREPARE("expiry-time primary only", "all_permit",
+	    "expiry-time=\"20300101\"");
+	expected = default_authkey_opts();
+	expected->valid_before = key_opts->valid_before;
+	ASSERT_U64_NE(expected->valid_before, 0);
+	CHECK_SUCCESS_AND_CLEANUP();
+	TEST_DONE();
+
+	TEST_START("sshauthopt_merge expiry-time additional only");
+	key_opts = default_authkey_opts();
+	cert_opts = sshauthopt_parse("expiry-time=\"20300101\"", &errstr);
+	ASSERT_PTR_NE(cert_opts, NULL);
+	merge_opts = sshauthopt_merge(key_opts, cert_opts, &errstr);
+	expected = default_authkey_opts();
+	expected->valid_before = cert_opts->valid_before;
+	compare_opts(merge_opts, expected);
+	sshauthopt_free(expected);
+	sshauthopt_free(merge_opts);
+	sshauthopt_free(key_opts);
+	sshauthopt_free(cert_opts);
+	TEST_DONE();
+
+	TEST_START("sshauthopt_merge expiry-time earliest wins");
+	key_opts = sshauthopt_parse("expiry-time=\"20310101\"", &errstr);
+	ASSERT_PTR_NE(key_opts, NULL);
+	cert_opts = sshauthopt_parse("expiry-time=\"20300101\"", &errstr);
+	ASSERT_PTR_NE(cert_opts, NULL);
+	merge_opts = sshauthopt_merge(key_opts, cert_opts, &errstr);
+	expected = default_authkey_opts();
+	expected->valid_before = cert_opts->valid_before;
+	compare_opts(merge_opts, expected);
+	sshauthopt_free(merge_opts);
+	merge_opts = sshauthopt_merge(cert_opts, key_opts, &errstr);
+	compare_opts(merge_opts, expected);
+	sshauthopt_free(expected);
+	sshauthopt_free(merge_opts);
+	sshauthopt_free(key_opts);
+	sshauthopt_free(cert_opts);
 	TEST_DONE();
 }
 

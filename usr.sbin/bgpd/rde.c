@@ -1,4 +1,4 @@
-/*	$OpenBSD: rde.c,v 1.706 2026/06/02 08:23:56 claudio Exp $ */
+/*	$OpenBSD: rde.c,v 1.718 2026/11/24 12:12:57 claudio Exp $ */
 
 /*
  * Copyright (c) 2003, 2004 Henning Brauer <henning@openbsd.org>
@@ -464,15 +464,15 @@ rde_dispatch_imsg_session(struct imsgbuf *imsgbuf)
 	struct rde_aspath	*asp;
 	struct as_set		*aset;
 	struct rde_prefixset	*pset;
-	ssize_t			 n;
+	int			 n;
 	uint32_t		 peerid;
 	pid_t			 pid;
 	int			 verbose;
 	u_int			 aid;
 
 	while (imsgbuf) {
-		if ((n = imsg_get(imsgbuf, &imsg)) == -1)
-			fatal("rde_dispatch_imsg_session: imsg_get error");
+		if ((n = imsgbuf_get(imsgbuf, &imsg)) == -1)
+			fatal("rde_dispatch_imsg_session: imsgbuf_get error");
 		if (n == 0)
 			break;
 
@@ -850,13 +850,11 @@ badnetdel:
 			    -1, NULL, 0);
 			break;
 		case IMSG_CTL_LOG_VERBOSE:
-			/* already checked by SE */
 			if (imsg_get_data(&imsg, &verbose, sizeof(verbose)) ==
-			    -1) {
+			    -1)
 				log_warnx("rde_dispatch: wrong imsg len");
-				break;
-			}
-			log_setverbose(verbose);
+			else
+				log_setverbose(verbose);
 			break;
 		case IMSG_CTL_END:
 			imsg_compose(ibuf_se_ctl, IMSG_CTL_END, 0, pid,
@@ -921,8 +919,8 @@ rde_dispatch_imsg_parent(struct imsgbuf *imsgbuf)
 	uint16_t		 rid;
 
 	while (imsgbuf) {
-		if ((n = imsg_get(imsgbuf, &imsg)) == -1)
-			fatal("rde_dispatch_imsg_parent: imsg_get error");
+		if ((n = imsgbuf_get(imsgbuf, &imsg)) == -1)
+			fatal("rde_dispatch_imsg_parent: imsgbuf_get error");
 		if (n == 0)
 			break;
 
@@ -1338,8 +1336,8 @@ rde_dispatch_imsg_rtr(struct imsgbuf *imsgbuf)
 	int			 n;
 
 	while (imsgbuf) {
-		if ((n = imsg_get(imsgbuf, &imsg)) == -1)
-			fatal("rde_dispatch_imsg_parent: imsg_get error");
+		if ((n = imsgbuf_get(imsgbuf, &imsg)) == -1)
+			fatal("rde_dispatch_imsg_parent: imsgbuf_get error");
 		if (n == 0)
 			break;
 
@@ -2142,8 +2140,8 @@ rde_attr_parse(struct ibuf *buf, struct rde_peer *peer,
 			goto bad_list;
 		error = aspath_verify(&attrbuf, peer_has_as4byte(peer),
 		    peer_permit_as_set(peer));
-		if (error != 0 && error != AS_ERR_SOFT) {
-			log_peer_warnx(&peer->conf, "bad ASPATH, %s",
+		if (AS_IS_HARD_ERROR(error)) {
+			log_peer_warnx(&peer->conf, "bad ASPATH: %s",
 			    log_aspath_error(error));
 			rde_update_err(peer, ERR_UPDATE, ERR_UPD_ASPATH,
 			    NULL);
@@ -2156,9 +2154,7 @@ rde_attr_parse(struct ibuf *buf, struct rde_peer *peer,
 				fatal("aspath_inflate");
 			ibuf_from_ibuf(&tmpbuf, npath);
 		}
-		if (error == AS_ERR_SOFT) {
-			char *str;
-
+		if (error != 0) {
 			/*
 			 * soft errors like unexpected segment types are
 			 * not considered fatal and the path is just
@@ -2166,11 +2162,21 @@ rde_attr_parse(struct ibuf *buf, struct rde_peer *peer,
 			 */
 			a->flags |= F_ATTR_PARSE_ERR;
 
-			aspath_asprint(&str, &tmpbuf);
-			log_peer_warnx(&peer->conf, "bad ASPATH %s, "
-			    "path invalidated and prefix withdrawn",
-			    str ? str : "(bad aspath)");
-			free(str);
+			if (error == AS_ERR_MAX) {
+				/* do not print overly long paths */
+				log_peer_warnx(&peer->conf, "bad ASPATH: %s, "
+				    "path invalidated and prefix withdrawn",
+				    log_aspath_error(error));
+			} else {
+				char *str;
+
+				aspath_asprint(&str, &tmpbuf);
+				log_peer_warnx(&peer->conf, "bad ASPATH: %s, "
+				    "%s, path invalidated and prefix withdrawn",
+				    log_aspath_error(error),
+				    str ? str : "(formatting failed)");
+				free(str);
+			}
 		}
 		a->flags |= F_ATTR_ASPATH;
 		a->aspath = aspath_get(ibuf_data(&tmpbuf), ibuf_size(&tmpbuf));
@@ -2325,8 +2331,22 @@ rde_attr_parse(struct ibuf *buf, struct rde_peer *peer,
 	case ATTR_ORIGINATOR_ID:
 		if (!CHECK_FLAGS(flags, ATTR_OPTIONAL, 0))
 			goto bad_flags;
-		if (ibuf_size(&attrbuf) != 4)
-			goto bad_len;
+		if (peer->conf.ebgp) {
+			/* As per RFC7606 use "attribute discard" here. */
+			log_peer_warnx(&peer->conf, "bad ORIGINATOR_ID, "
+			    "received from external peer, attribute discarded");
+			break;
+		}
+		if (ibuf_size(&attrbuf) != 4) {
+			/*
+			 * mark update as bad and withdraw all routes as per
+			 * RFC 7606
+			 */
+			a->flags |= F_ATTR_PARSE_ERR;
+			log_peer_warnx(&peer->conf, "bad ORIGINATOR_ID, "
+			    "path invalidated and prefix withdrawn");
+			break;
+		}
 		goto optattr;
 	case ATTR_CLUSTER_LIST:
 		if (!CHECK_FLAGS(flags, ATTR_OPTIONAL, 0))
@@ -2400,8 +2420,8 @@ rde_attr_parse(struct ibuf *buf, struct rde_peer *peer,
 		if ((error = aspath_verify(&attrbuf, 1,
 		    peer_permit_as_set(peer))) != 0) {
 			/* As per RFC6793 use "attribute discard" here. */
-			log_peer_warnx(&peer->conf, "bad AS4_PATH, "
-			    "attribute discarded");
+			log_peer_warnx(&peer->conf, "bad AS4_PATH: %s, "
+			    "attribute discarded", log_aspath_error(error));
 			break;
 		}
 		a->flags |= F_ATTR_AS4BYTE_NEW;
@@ -2423,6 +2443,7 @@ rde_attr_parse(struct ibuf *buf, struct rde_peer *peer,
 			a->flags |= F_ATTR_OTC_LEAK;
 			break;
 		case ROLE_PEER:
+		case ROLE_RS_CLIENT:
 			ibuf_from_ibuf(&tmpbuf, &attrbuf);
 			if (ibuf_get_n32(&tmpbuf, &tmp32) == -1)
 				goto bad_len;
@@ -2865,8 +2886,14 @@ rde_reflector(struct rde_peer *peer, struct rde_aspath *asp)
 	if (asp->flags & F_ATTR_PARSE_ERR)
 		return;
 
+	a = attr_optget(asp, ATTR_ORIGINATOR_ID);
+	/* drop ORIGINATOR_ID sent from ebgp peers */
+	if (a != NULL && peer->conf.ebgp) {
+		attr_free(asp, a);
+		a = NULL;
+	}
 	/* check for originator id if eq router_id drop */
-	if ((a = attr_optget(asp, ATTR_ORIGINATOR_ID)) != NULL) {
+	if (a != NULL) {
 		id = htonl(conf->bgpid);
 		if (memcmp(&id, a->data, sizeof(id)) == 0) {
 			/* this is coming from myself */
@@ -2886,7 +2913,13 @@ rde_reflector(struct rde_peer *peer, struct rde_aspath *asp)
 	/* check for own id in the cluster list */
 	if (conf->flags & BGPD_FLAG_REFLECTOR) {
 		id = htonl(conf->clusterid);
-		if ((a = attr_optget(asp, ATTR_CLUSTER_LIST)) != NULL) {
+		a = attr_optget(asp, ATTR_CLUSTER_LIST);
+		/* drop CLUSTER_LIST sent from ebgp peers */
+		if (a != NULL && peer->conf.ebgp) {
+			attr_free(asp, a);
+			a = NULL;
+		}
+		if (a != NULL) {
 			for (len = 0; len < a->len; len += sizeof(id))
 				/* check if coming from my cluster */
 				if (memcmp(&id, a->data + len,
@@ -3632,12 +3665,21 @@ rde_send_kroute(struct rib *rib, struct prefix *new, struct prefix *old)
 			break;
 
 		SIMPLEQ_FOREACH(vpn, &conf->l3vpns, entry) {
-			if (!rde_l3vpn_import(prefix_communities(p), vpn))
-				continue;
+			enum imsg_type vpn_type = type;
+
+			if (!rde_l3vpn_import(prefix_communities(p), vpn)) {
+				/* check if old prefix is in the FIB */ 
+				if (type == IMSG_KROUTE_CHANGE && old != NULL &&
+				    rde_l3vpn_import(prefix_communities(old),
+				    vpn))
+					vpn_type = IMSG_KROUTE_DELETE;
+				else
+					continue;
+			}
 			/* XXX not ideal but this will change */
 			kf.ifindex = if_nametoindex(vpn->ifmpe);
-			if (imsg_compose(ibuf_main, type, vpn->rtableid, 0, -1,
-			    &kf, sizeof(kf)) == -1)
+			if (imsg_compose(ibuf_main, vpn_type, vpn->rtableid,
+			    0, -1, &kf, sizeof(kf)) == -1)
 				fatal("%s %d imsg_compose error", __func__,
 				    __LINE__);
 		}
@@ -3671,7 +3713,7 @@ rde_up_flush_upcall(struct pt_entry *pte, struct adjout_prefix *p,
 {
 	struct rde_peer *peer = ptr;
 
-	adjout_prefix_withdraw(peer, pte, p);
+	adjout_prefix_withdraw(peer, pte, p, 0);
 }
 
 int
@@ -4303,7 +4345,7 @@ rde_softreconfig_out(struct rib_entry *re, void *arg)
 		/* no valid path for prefix */
 		return;
 
-	rde_enqueue_updates(re, NULL, 0, EVAL_RECONF);
+	rde_enqueue_updates(re, NULL, NULL, 0, EVAL_REEVAL);
 }
 
 static void
@@ -4541,7 +4583,7 @@ rde_aspa_reload(void)
 	if (rpki_update_pending) {
 		aspa_table_free(aspa_new);	/* can't use new aspa table */
 		aspa_new = NULL;
-		return 1;			/* rpki_client_relaod warns */
+		return 1;			/* rde_rpki_reload warns */
 	}
 
 	aspa_old = rde_aspa;

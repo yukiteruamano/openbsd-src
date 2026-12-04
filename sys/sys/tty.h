@@ -1,4 +1,4 @@
-/*	$OpenBSD: tty.h,v 1.45 2025/09/25 08:46:50 mvs Exp $	*/
+/*	$OpenBSD: tty.h,v 1.48 2026/11/19 16:58:09 miod Exp $	*/
 /*	$NetBSD: tty.h,v 1.30.4.1 1996/06/02 09:08:13 mrg Exp $	*/
 
 /*-
@@ -146,7 +146,7 @@ struct itty {
 	short t_lowat;
 	short t_column;
 	int t_state;
-	struct session *t_session;
+	pid_t t_session_id;
 	pid_t t_pgrp_pg_id;
 	u_char t_line;
 };
@@ -295,9 +295,9 @@ int	 ttywait(struct tty *tp);
 int	 ttywflush(struct tty *tp);
 void	 ttytstamp(struct tty *tp, int octs, int ncts, int odcd, int ndcd);
 
-void	tty_init(void);
 struct tty *ttymalloc(int);
 void	 ttyfree(struct tty *);
+void	 ttydetach(struct tty *);
 
 int	cttyopen(dev_t, int, int, struct proc *);
 int	cttyread(dev_t, struct uio *, int);

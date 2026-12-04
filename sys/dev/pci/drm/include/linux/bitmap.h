@@ -1,4 +1,4 @@
-/*	$OpenBSD: bitmap.h,v 1.10 2026/03/09 23:58:03 jsg Exp $	*/
+/*	$OpenBSD: bitmap.h,v 1.13 2026/10/29 11:30:38 jsg Exp $	*/
 /*
  * Copyright (c) 2013, 2014, 2015 Mark Kettenis
  *
@@ -40,6 +40,26 @@ bitmap_clear(void *p, int b, u_int n)
 
 	for (; b < end; b++)
 		__clear_bit(b, p);
+}
+
+static inline void
+bitmap_write(void *p, u_int v, int b, u_int n)
+{
+	int end = b + n;
+
+	for (; b < end; b++) {
+		if (v & 1)
+			__set_bit(b, p);
+		else
+			__clear_bit(b, p);
+		v >>= 1;
+	}
+}
+
+static inline void
+bitmap_set_value8(void *p, u_int v, int b)
+{
+	bitmap_write(p, v, b, 8);
 }
 
 static inline void
@@ -199,7 +219,25 @@ bitmap_release_region(void *p, u_int b, int o)
 	__clear_bit(b, p);
 }
 
-void *bitmap_zalloc(u_int, gfp_t);
-void bitmap_free(void *);
+static inline void
+bitmap_shift_right(void *dst, const void *src, unsigned int shift,
+    unsigned int n)
+{
+	u_int *d = dst;
+	const u_int *s = src;
+	u_int b, rem = 0, v;
+
+	for (b = 0; b < n; b += 32) {
+		v = rem << (32 - shift);
+		v |= s[b >> 5] >> shift;
+		rem = s[b >> 5] & ((1 << shift) - 1);
+		d[b >> 5] = v;
+	}
+}
+
+void		*bitmap_zalloc(u_int, gfp_t);
+void		 bitmap_free(void *);
+unsigned long	 bitmap_find_next_zero_area(unsigned long *, unsigned long,
+		     unsigned long, unsigned int, unsigned long);
 
 #endif

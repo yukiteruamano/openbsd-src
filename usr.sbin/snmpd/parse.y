@@ -1,4 +1,4 @@
-/*	$OpenBSD: parse.y,v 1.92 2025/12/24 13:36:38 martijn Exp $	*/
+/*	$OpenBSD: parse.y,v 1.95 2026/10/30 16:40:40 martijn Exp $	*/
 
 /*
  * Copyright (c) 2007, 2008, 2012 Reyk Floeter <reyk@openbsd.org>
@@ -186,7 +186,7 @@ typedef struct {
 %token	HANDLE DEFAULT SRCADDR TCP UDP BLOCKLIST PORT
 %token	MIB DIRECTORY
 %token	<v.string>	STRING
-%token	<v.number>	NUMBER
+1%token	<v.number>	NUMBER
 %type	<v.string>	usmuser community optcommunity
 %type	<v.number>	listenproto listenflag listenflags
 %type	<v.string>	srcaddr port
@@ -308,11 +308,11 @@ main		: LISTEN ON listen_udptcp
 			    axm_entry);
 		}
 		| engineid_local {
-			if (conf->sc_engineid.length != 0) {
+			if (conf->sc_engine.id.length != 0) {
 				yyerror("Redefinition of engineid");
 				YYERROR;
 			}
-			conf->sc_engineid = $1;
+			conf->sc_engine.id = $1;
 		}
 		| READONLY COMMUNITY STRING	{
 			if (strlcpy(conf->sc_rdcommunity, $3,
@@ -397,7 +397,7 @@ main		: LISTEN ON listen_udptcp
 		;
 
 listenproto	: /* empty */			{ $$ = SOCK_DGRAM; }
-		| UDP 				{ $$ = SOCK_DGRAM; }
+		| UDP				{ $$ = SOCK_DGRAM; }
 		| TCP				{ $$ = SOCK_STREAM; }
 		;
 
@@ -499,7 +499,7 @@ agentxopt	: PATH STRING			{
 			$$.axm_opts = AXM_PATH;
 		}
 		| OWNER NUMBER			{
-			if ($2 > UID_MAX) {
+			if ($2 >= UINT_MAX) {
 				yyerror("agentx owner: too large");
 				YYERROR;
 			}
@@ -510,7 +510,7 @@ agentxopt	: PATH STRING			{
 			struct passwd *pw;
 			const char *errstr;
 
-			$$.axm_owner = strtonum($2, 0, UID_MAX, &errstr);
+			$$.axm_owner = strtonum($2, 0, UINT_MAX - 1, &errstr);
 			if (errstr != NULL && errno == ERANGE) {
 				yyerror("agentx owner: %s", errstr);
 				YYERROR;
@@ -523,7 +523,7 @@ agentxopt	: PATH STRING			{
 			$$.axm_opts = AXM_OWNER;
 		}
 		| GROUP NUMBER			{
-			if ($2 > GID_MAX) {
+			if ($2 >= UINT_MAX) {
 				yyerror("agentx group: too large");
 				YYERROR;
 			}
@@ -534,7 +534,7 @@ agentxopt	: PATH STRING			{
 			struct group *gr;
 			const char *errstr;
 
-			$$.axm_group = strtonum($2, 0, GID_MAX, &errstr);
+			$$.axm_group = strtonum($2, 0, UINT_MAX - 1, &errstr);
 			if (errstr != NULL && errno == ERANGE) {
 				yyerror("agentx group: %s", errstr);
 				YYERROR;
@@ -903,7 +903,7 @@ sysmib		: CONTACT STRING		{
 		}
 		;
 
-object		: OBJECTID oid NAME STRING optwrite 	{
+object		: OBJECTID oid NAME STRING optwrite	{
 			struct object_sym *tobjects;
 
 			if ((tobjects = recallocarray(objects, nobjects,
@@ -1874,18 +1874,19 @@ parse_config(const char *filename, u_int flags)
 
 
 	/* Must be identical to enginefmt_local:HOSTHASH */
-	if (conf->sc_engineid.length == 0) {
+	if (conf->sc_engine.id.length == 0) {
 		if (gethostname(hostname, sizeof(hostname)) == -1)
 			fatal("gethostname");
-		memcpy(conf->sc_engineid.value, &npen, sizeof(npen));
-		conf->sc_engineid.length += sizeof(npen);
-		conf->sc_engineid.value[conf->sc_engineid.length++] =
+		memcpy(conf->sc_engine.id.value, &npen, sizeof(npen));
+		conf->sc_engine.id.length += sizeof(npen);
+		conf->sc_engine.id.value[conf->sc_engine.id.length++] =
 		    SNMP_ENGINEID_FMT_HH;
-		memcpy(conf->sc_engineid.value + conf->sc_engineid.length,
+		memcpy(conf->sc_engine.id.value + conf->sc_engine.id.length,
 		    SHA256(hostname, strlen(hostname), sha256),
-		    sizeof(conf->sc_engineid.value) - conf->sc_engineid.length);
-		conf->sc_engineid.length = sizeof(conf->sc_engineid.value);
-		conf->sc_engineid.value[0] |= SNMP_ENGINEID_NEW;
+		    sizeof(conf->sc_engine.id.value) -
+		    conf->sc_engine.id.length);
+		conf->sc_engine.id.length = sizeof(conf->sc_engine.id.value);
+		conf->sc_engine.id.value[0] |= SNMP_ENGINEID_NEW;
 	}
 
 	/* Setup default listen addresses */

@@ -1,4 +1,4 @@
-/*	$OpenBSD: parse.y,v 1.135 2026/06/01 09:28:42 claudio Exp $	*/
+/*	$OpenBSD: parse.y,v 1.140 2026/10/23 05:44:54 rsadowski Exp $	*/
 
 /*
  * Copyright (c) 2020 Matthias Pressfreund <mpfr@fn.de>
@@ -56,6 +56,8 @@
 #include "httpd.h"
 #include "http.h"
 #include "log.h"
+
+#define TOKEN_STRING_MAX 16384
 
 TAILQ_HEAD(files, file)		 files = TAILQ_HEAD_INITIALIZER(files);
 static struct file {
@@ -121,6 +123,7 @@ int		 getservice(char *);
 int		 is_if_in_group(const char *, const char *);
 int		 get_fastcgi_dest(struct server_config *, const char *, char *);
 void		 remove_locations(struct server_config *);
+int		 header_name_forbidden(const char *);
 
 typedef struct {
 	union {
@@ -135,19 +138,31 @@ typedef struct {
 
 %}
 
-%token	ACCESS ALIAS AUTO BACKLOG BODY BUFFER CERTIFICATE CHROOT CIPHERS COMMON
-%token	COMBINED CONNECTION DHE DIRECTORY ECDHE ERR FCGI INDEX IP KEY LIFETIME
-%token	LISTEN LOCATION LOG LOGDIR MATCH MAXIMUM NO NODELAY OCSP ON PORT PREFORK
-%token	PROTOCOLS REQUESTS ROOT SACK SERVER SOCKET STRIP STYLE SYSLOG TCP TICKET
-%token	TIMEOUT TLS TYPE TYPES HSTS MAXAGE SUBDOMAINS DEFAULT PRELOAD REQUEST
-%token	ERROR INCLUDE AUTHENTICATE WITH BLOCK DROP RETURN PASS REWRITE
-%token	CA CLIENT CRL OPTIONAL PARAM FORWARDED FOUND NOT
-%token	ERRDOCS GZIPSTATIC BANNER STATIC_CACHE_CONTROL
+%token	ACCESS ADD ALIAS ALWAYS AUTHENTICATE AUTO
+%token	BACKLOG BANNER BLOCK BODY BUFFER
+%token	CA CERTIFICATE CHROOT CIPHERS CLIENT COMBINED COMMON CONNECTION CRL
+%token	DEFAULT DHE DIRECTORY DROP
+%token	ECDHE ERR ERRDOCS ERROR
+%token	FCGI FORWARDED FOUND
+%token	GZIPSTATIC
+%token	HEADER HSTS
+%token	INCLUDE INDEX IP
+%token	KEY
+%token	LIFETIME LISTEN LOCATION LOG LOGDIR
+%token	MATCH MAXAGE MAXIMUM
+%token	NO NODELAY NOT
+%token	OCSP ON OPTIONAL
+%token	PARAM PASS PORT PREFORK PRELOAD PROTOCOLS
+%token	REMOVE REQUEST REQUESTS RETURN REWRITE ROOT
+%token	SACK SERVER SET SOCKET STATIC_CACHE_CONTROL STRIP STYLE SUBDOMAINS
+%token	SYSLOG
+%token	TCP TICKET TIMEOUT TLS TYPE TYPES
+%token	WITH
 %token	<v.string>	STRING
 %token  <v.number>	NUMBER
 %type	<v.port>	port
 %type	<v.string>	fcgiport
-%type	<v.number>	opttls optmatch optfound
+%type	<v.number>	optalways opttls optmatch optfound
 %type	<v.tv>		timeout
 %type	<v.string>	numberstring optstring
 %type	<v.auth>	authopts
@@ -325,6 +340,8 @@ server		: SERVER optmatch STRING	{
 			SPLAY_INIT(&srv->srv_clients);
 			TAILQ_INIT(&srv->srv_hosts);
 			TAILQ_INIT(&srv_conf->fcgiparams);
+			TAILQ_INIT(&srv_conf->headers);
+			TAILQ_INIT(&srv_conf->header_rules);
 
 			TAILQ_INSERT_TAIL(&srv->srv_hosts, srv_conf, entry);
 		} '{' optnl serveropts_l '}'	{
@@ -334,7 +351,7 @@ server		: SERVER optmatch STRING	{
 			srv_conf = &srv->srv_conf;
 
 			/* Check if the new server already exists. */
-			if (server_match(srv, 1) != NULL) {
+			if (server_byname(srv) != NULL) {
 				yyerror("server \"%s\" defined twice",
 				    srv->srv_conf.name);
 				serverconfig_free(srv_conf);
@@ -349,7 +366,7 @@ server		: SERVER optmatch STRING	{
 				YYERROR;
 			}
 
-			if ((s = server_match(srv, 0)) != NULL) {
+			if ((s = server_bysocket(srv)) != NULL) {
 				if ((s->srv_conf.flags & SRVFLAG_TLS) !=
 				    (srv->srv_conf.flags & SRVFLAG_TLS)) {
 					yyerror("server \"%s\": tls and "
@@ -559,6 +576,7 @@ serveroptsl	: LISTEN ON STRING opttls port	{
 		| root
 		| directory
 		| banner
+		| header
 		| static_cache_control
 		| logformat
 		| fastcgi
@@ -646,6 +664,9 @@ serveroptsl	: LISTEN ON STRING opttls port	{
 			srv = s;
 			srv_conf = &srv->srv_conf;
 			SPLAY_INIT(&srv->srv_clients);
+			TAILQ_INIT(&srv_conf->headers);
+			TAILQ_INIT(&srv_conf->header_rules);
+			TAILQ_INIT(&srv_conf->fcgiparams);
 		} '{' optnl serveropts_l '}'	{
 			struct server	*s = NULL;
 			uint64_t	 f;
@@ -710,6 +731,193 @@ banner		: BANNER		{
 				YYERROR;
 			}
 			srv->srv_conf.flags |= SRVFLAG_NO_BANNER;
+		}
+		;
+
+optalways	:
+		/* empty */ { $$ = 0; }
+		| ALWAYS    { $$ = 1; }
+		;
+
+header		: HEADER REMOVE STRING optalways	{
+			struct custom_header	*hdr;
+
+			if (strlen($3) > HTTPD_HEADER_NAME_MAX - 1) {
+				yyerror("header name too long (max %d)",
+				    HTTPD_HEADER_NAME_MAX - 1);
+				free($3);
+				YYERROR;
+			}
+
+			if (header_name_forbidden($3)) {
+				free($3);
+				YYERROR;
+			}
+
+			if ((hdr = calloc(1, sizeof(*hdr))) == NULL)
+				fatal("out of memory");
+
+			hdr->name = $3;
+			if ((hdr->value = strdup("")) == NULL)	/* never NULL */
+				fatal("out of memory");
+
+			hdr->flags = HEADER_REMOVE;
+			if ($4)
+				hdr->flags |= HEADER_ALWAYS;
+			TAILQ_INSERT_TAIL(&srv->srv_conf.headers, hdr, entry);
+		}
+		| HEADER ADD STRING STRING optalways	{
+			struct custom_header	*hdr;
+
+			if (strlen($3) > HTTPD_HEADER_NAME_MAX - 1) {
+				yyerror("header name too long (max %d)",
+				    HTTPD_HEADER_NAME_MAX - 1);
+				free($3);
+				free($4);
+				YYERROR;
+			}
+			if (header_name_forbidden($3)) {
+				free($3);
+				free($4);
+				YYERROR;
+			}
+			if (strlen($4) > HTTPD_HEADER_VAL_MAX - 1) {
+				yyerror("header value too long (max %d)",
+				    HTTPD_HEADER_VAL_MAX - 1);
+				free($3);
+				free($4);
+				YYERROR;
+			}
+
+			if ((hdr = calloc(1, sizeof(*hdr))) == NULL)
+				fatal("out of memory");
+
+			hdr->name = $3;
+			hdr->value = $4;
+
+			hdr->flags = HEADER_ADD;
+			if ($5)
+				hdr->flags |= HEADER_ALWAYS;
+			TAILQ_INSERT_TAIL(&srv->srv_conf.headers, hdr, entry);
+		}
+		| HEADER SET STRING STRING optalways {
+			struct custom_header	*hdr;
+
+			if (strlen($3) > HTTPD_HEADER_NAME_MAX - 1) {
+				yyerror("header name too long (max %d)",
+				    HTTPD_HEADER_NAME_MAX - 1);
+				free($3);
+				free($4);
+				YYERROR;
+			}
+			if (header_name_forbidden($3)) {
+				free($3);
+				free($4);
+				YYERROR;
+			}
+			if (strlen($4) > HTTPD_HEADER_VAL_MAX - 1) {
+				yyerror("header value too long (max %d)",
+				    HTTPD_HEADER_VAL_MAX - 1);
+				free($3);
+				free($4);
+				YYERROR;
+			}
+
+			if ((hdr = calloc(1, sizeof(*hdr))) == NULL)
+				fatal("out of memory");
+
+			hdr->name = $3;
+			hdr->value = $4;
+
+			hdr->flags = HEADER_SET;
+			if ($5)
+				hdr->flags |= HEADER_ALWAYS;
+			TAILQ_INSERT_TAIL(&srv->srv_conf.headers, hdr, entry);
+		}
+		| HEADER BLOCK STRING STRING NUMBER optstring {
+			struct header_rule	*hrule;
+
+			if ((hrule= calloc(1, sizeof(*hrule))) == NULL)
+				fatal("out of memory");
+
+			hrule->action = HEADER_ACTION_RETURN;
+
+			hrule->name = $3;
+			hrule->value = $4;
+
+			if ($5 < 100 || $5 >= 600) {
+				log_warn("header rule return code number is "
+				"outside of a valid range");
+			}
+
+			hrule->return_code = $5;
+
+			if (hrule->return_code >= 300 &&
+			    hrule->return_code <= 399) {
+				hrule->action = HEADER_ACTION_RDR;
+			}
+
+			switch (hrule->action) {
+			case HEADER_ACTION_DROP:
+				/* Handeled in header drop sysntax */
+				break;
+			case HEADER_ACTION_RDR:
+				if ($6 == NULL) {
+					yyerror("missing return URI");
+					free($6);
+					free(hrule->name);
+					free(hrule->value);
+					free(hrule);
+					YYERROR;
+				}
+				hrule->return_uri = $6;
+				break;
+			case HEADER_ACTION_RETURN:
+				hrule->return_uri = ($6 != NULL) ? $6 :
+				strdup("blocked");
+				if (hrule->return_uri == NULL) {
+					yyerror("out of memory");
+					free(hrule->name);
+					free(hrule->value);
+					free(hrule);
+					YYERROR;
+				}
+				break;
+			default:
+				break;
+			}
+
+			if (hrule->action == HEADER_ACTION_RDR &&
+			    (strncmp(hrule->return_uri, "http://", 7) != 0 &&
+			     strncmp(hrule->return_uri, "https://", 8) != 0)) {
+				yyerror("Redirect URI does not start with "
+				"http:// or https://");
+				free(hrule->name);
+				free(hrule->value);
+				free(hrule->return_uri);
+				free(hrule);
+				YYERROR;
+			}
+
+			TAILQ_INSERT_TAIL(&srv->srv_conf.header_rules, hrule, entry);
+		}
+		| HEADER DROP STRING STRING {
+			struct header_rule	*hrule;
+
+			if ((hrule= calloc(1, sizeof(*hrule))) == NULL)
+				fatal("out of memory");
+
+			hrule->action = HEADER_ACTION_DROP;
+			if ((hrule->return_uri = strdup("dropped")) == NULL) {
+				yyerror("out of memory");
+				free(hrule);
+				YYERROR;
+			}
+
+			hrule->name = $3;
+			hrule->value = $4;
+
+			TAILQ_INSERT_TAIL(&srv->srv_conf.header_rules, hrule, entry);
 		}
 		;
 
@@ -799,32 +1007,37 @@ fcgiflags	: SOCKET STRING {
 		| PARAM STRING STRING	{
 			struct fastcgi_param	*param;
 
+			if (strlen($2) > HTTPD_FCGI_NAME_MAX - 1) {
+				yyerror("fastcgi param name too long (max %d)",
+				    HTTPD_FCGI_NAME_MAX - 1);
+				free($2);
+				free($3);
+				YYERROR;
+			}
+
+			if (strlen($3) > HTTPD_FCGI_VAL_MAX - 1) {
+				yyerror("fastcgi param value too long (max %d)",
+				    HTTPD_FCGI_VAL_MAX - 1);
+				free($2);
+				free($3);
+				YYERROR;
+			}
+
 			if ((param = calloc(1, sizeof(*param))) == NULL)
 				fatal("out of memory");
 
-			if (strlcpy(param->name, $2, sizeof(param->name)) >=
-			    sizeof(param->name)) {
-				yyerror("fastcgi_param name truncated");
-				free($2);
-				free($3);
-				free(param);
-				YYERROR;
-			}
-			if (strlcpy(param->value, $3, sizeof(param->value)) >=
-			    sizeof(param->value)) {
-				yyerror("fastcgi_param value truncated");
-				free($2);
-				free($3);
-				free(param);
-				YYERROR;
-			}
+			if ((param->name = strdup($2)) == NULL ||
+			    (param->value = strdup($3)) == NULL)
+				fatal("out of memory");
+
 			free($2);
 			free($3);
 
 			DPRINTF("[%s,%s,%d]: adding param \"%s\" value \"%s\"",
 			    srv_conf->location, srv_conf->name, srv_conf->id,
 			    param->name, param->value);
-			TAILQ_INSERT_HEAD(&srv_conf->fcgiparams, param, entry);
+
+			TAILQ_INSERT_TAIL(&srv_conf->fcgiparams, param, entry);
 		}
 		| STRIP NUMBER			{
 			if ($2 < 0 || $2 > INT_MAX) {
@@ -1472,7 +1685,9 @@ lookup(char *s)
 	/* this has to be sorted always */
 	static const struct keywords keywords[] = {
 		{ "access",		ACCESS },
+		{ "add",		ADD },
 		{ "alias",		ALIAS },
+		{ "always",		ALWAYS },
 		{ "authenticate",	AUTHENTICATE},
 		{ "auto",		AUTO },
 		{ "backlog",		BACKLOG },
@@ -1500,6 +1715,7 @@ lookup(char *s)
 		{ "forwarded",		FORWARDED },
 		{ "found",		FOUND },
 		{ "gzip-static",	GZIPSTATIC },
+		{ "header",		HEADER },
 		{ "hsts",		HSTS },
 		{ "include",		INCLUDE },
 		{ "index",		INDEX },
@@ -1525,6 +1741,7 @@ lookup(char *s)
 		{ "prefork",		PREFORK },
 		{ "preload",		PRELOAD },
 		{ "protocols",		PROTOCOLS },
+		{ "remove",		REMOVE },
 		{ "request",		REQUEST },
 		{ "requests",		REQUESTS },
 		{ "return",		RETURN },
@@ -1532,6 +1749,7 @@ lookup(char *s)
 		{ "root",		ROOT },
 		{ "sack",		SACK },
 		{ "server",		SERVER },
+		{ "set",		SET },
 		{ "socket",		SOCKET },
 		{ "static-cache-control",	STATIC_CACHE_CONTROL },
 		{ "strip",		STRIP },
@@ -1665,7 +1883,7 @@ findeol(void)
 int
 yylex(void)
 {
-	char	 buf[8096];
+	char	 buf[TOKEN_STRING_MAX];
 	char	*p, *val;
 	int	 quotec, next, c;
 	int	 token;
@@ -2319,17 +2537,56 @@ host(const char *s, struct addresslist *al, int max,
 	return (host_dns(s, al, max, port, ifname, ipproto));
 }
 
+int
+header_name_forbidden(const char *name)
+{
+	if (*name == '\0') {
+		yyerror("empty header name");
+		return (1);
+	}
+
+	if (strcasecmp(name, "Content-Length") == 0 ||
+	    strcasecmp(name, "Transfer-Encoding") == 0 ||
+	    strcasecmp(name, "Connection") == 0 ||
+	    strcasecmp(name, "Date") == 0) {
+		yyerror("header \"%s\" is reserved and cannot be used", name);
+		return (1);
+	}
+
+	if (strcasecmp(name, "Server") == 0) {
+		yyerror("header \"Server\" cannot be configured here, "
+		    "use 'no banner' instead");
+		return (1);
+	}
+	return (0);
+}
+
 struct server *
 server_inherit(struct server *src, struct server_config *alias,
     struct server_config *addr)
 {
 	struct server	*dst, *s, *dstl;
+	struct custom_header	*hdr, *nhdr;
+	struct header_rule *rule, *nrule;
 
 	if ((dst = calloc(1, sizeof(*dst))) == NULL)
 		fatal("out of memory");
 
 	/* Copy the source server and assign a new Id */
 	memcpy(&dst->srv_conf, &src->srv_conf, sizeof(dst->srv_conf));
+
+	TAILQ_INIT(&dst->srv_conf.headers);
+	TAILQ_FOREACH(hdr, &src->srv_conf.headers, entry) {
+		nhdr = header_dup(hdr);
+		TAILQ_INSERT_TAIL(&dst->srv_conf.headers, nhdr, entry);
+	}
+
+	TAILQ_INIT(&dst->srv_conf.header_rules);
+	TAILQ_FOREACH(rule, &src->srv_conf.header_rules, entry) {
+		nrule = header_rule_dup(rule);
+		TAILQ_INSERT_TAIL(&dst->srv_conf.header_rules, nrule, entry);
+	}
+
 	if ((dst->srv_conf.tls_cert_file =
 	    strdup(src->srv_conf.tls_cert_file)) == NULL)
 		fatal("out of memory");
@@ -2401,7 +2658,7 @@ server_inherit(struct server *src, struct server_config *alias,
 	}
 
 	/* Check if the new server already exists */
-	if (server_match(dst, 1) != NULL) {
+	if (server_byname(dst) != NULL) {
 		yyerror("server \"%s\" defined twice",
 		    dst->srv_conf.name);
 		serverconfig_free(&dst->srv_conf);
@@ -2419,6 +2676,21 @@ server_inherit(struct server *src, struct server_config *alias,
 			fatal("out of memory");
 
 		memcpy(&dstl->srv_conf, &s->srv_conf, sizeof(dstl->srv_conf));
+
+		/* Copy custom headers from source location */
+		TAILQ_INIT(&dstl->srv_conf.headers);
+		TAILQ_FOREACH(hdr, &s->srv_conf.headers, entry) {
+			nhdr = header_dup(hdr);
+			TAILQ_INSERT_TAIL(&dstl->srv_conf.headers, nhdr, entry);
+		}
+
+		/* Copy header rules from source location */
+		TAILQ_INIT(&dstl->srv_conf.header_rules);
+		TAILQ_FOREACH(rule, &s->srv_conf.header_rules, entry) {
+			nrule = header_rule_dup(rule);
+			TAILQ_INSERT_TAIL(&dstl->srv_conf.header_rules, nrule, entry);
+		}
+
 		strlcpy(dstl->srv_conf.name, alias->name,
 		    sizeof(dstl->srv_conf.name));
 

@@ -1,4 +1,4 @@
-/* $OpenBSD: auth.c,v 1.164 2026/02/11 22:57:16 djm Exp $ */
+/* $OpenBSD: auth.c,v 1.167 2026/11/25 21:16:32 djm Exp $ */
 /*
  * Copyright (c) 2000 Markus Friedl.  All rights reserved.
  *
@@ -71,6 +71,7 @@ extern struct sshauthopt *auth_opts;
 
 /* Debugging messages */
 static struct sshbuf *auth_debug;
+#define AUTH_DEBUG_MAX	(64 * 1024)	/* max bytes of messages to retain */
 
 /*
  * Check if the user is allowed to log in via ssh. If user is listed
@@ -427,7 +428,10 @@ getpwnamallow(struct ssh *ssh, const char *user)
 	log_verbose_reset();
 	for (i = 0; i < options.num_log_verbose; i++)
 		log_verbose_add(options.log_verbose[i]);
+	server_process_channel_timeouts(ssh);
 	server_process_permitopen(ssh);
+	ssh_packet_set_rekey_limits(ssh, options.rekey_limit,
+	    options.rekey_interval);
 
 	pw = getpwnam(user);
 	if (pw == NULL) {
@@ -507,9 +511,14 @@ auth_debug_add(const char *fmt,...)
 	vsnprintf(buf, sizeof(buf), fmt, args);
 	va_end(args);
 	debug3("%s", buf);
-	if (auth_debug != NULL)
-		if ((r = sshbuf_put_cstring(auth_debug, buf)) != 0)
-			fatal_fr(r, "sshbuf_put_cstring");
+	/*
+	 * Messages accumulate until authentication succeeds and many
+	 * originate from user-controlled files, so bound their total size.
+	 */
+	if (auth_debug == NULL || sshbuf_len(auth_debug) >= AUTH_DEBUG_MAX)
+		return;
+	if ((r = sshbuf_put_cstring(auth_debug, buf)) != 0)
+		fatal_fr(r, "sshbuf_put_cstring");
 }
 
 void
@@ -661,14 +670,15 @@ auth_log_authopts(const char *loc, const struct sshauthopt *opts, int do_remote)
 int
 auth_activate_options(struct ssh *ssh, struct sshauthopt *opts)
 {
-	struct sshauthopt *old = auth_opts;
+	struct sshauthopt *old = auth_opts, *merged;
 	const char *emsg = NULL;
 
 	debug_f("setting new authentication options");
-	if ((auth_opts = sshauthopt_merge(old, opts, &emsg)) == NULL) {
+	if ((merged = sshauthopt_merge(old, opts, &emsg)) == NULL) {
 		error("Inconsistent authentication options: %s", emsg);
 		return -1;
 	}
+	auth_opts = merged;
 	sshauthopt_free(old);
 	return 0;
 }

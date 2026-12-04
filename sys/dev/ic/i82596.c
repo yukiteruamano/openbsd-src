@@ -1,4 +1,4 @@
-/*	$OpenBSD: i82596.c,v 1.56 2025/04/06 00:37:07 jsg Exp $	*/
+/*	$OpenBSD: i82596.c,v 1.59 2026/10/24 15:47:55 miod Exp $	*/
 /*	$NetBSD: i82586.c,v 1.18 1998/08/15 04:42:42 mycroft Exp $	*/
 
 /*-
@@ -817,7 +817,7 @@ i82596_get_rbd_list(struct ie_softc *sc, u_int16_t *start, u_int16_t *end,
 #ifdef I82596_DEBUG
 			print_rbd(sc, rbindex);
 #endif
-			log(LOG_ERR,
+			log(LOG_DEBUG,
 			    "%s: receive descriptors out of sync at %d\n",
 			    sc->sc_dev.dv_xname, rbindex);
 			return (0);
@@ -904,7 +904,7 @@ i82596_chk_rx_ring(struct ie_softc *sc)
 		val = sc->ie_bus_read16(sc, off);
 		if ((n == sc->rbtail) ^ ((val & IE_RBD_EOL) != 0)) {
 			/* `rbtail' and EOL flag out of sync */
-			log(LOG_ERR,
+			log(LOG_DEBUG,
 			    "%s: rx buffer descriptors out of sync at %d\n",
 			    sc->sc_dev.dv_xname, n);
 			return (1);
@@ -918,7 +918,7 @@ i82596_chk_rx_ring(struct ie_softc *sc)
 		val = sc->ie_bus_read16(sc, off);
 		if ((n == sc->rftail) ^ ((val & (IE_FD_EOL|IE_FD_SUSP)) != 0)) {
 			/* `rftail' and EOL flag out of sync */
-			log(LOG_ERR,
+			log(LOG_DEBUG,
 			    "%s: rx frame list out of sync at %d\n",
 			    sc->sc_dev.dv_xname, n);
 			return (1);
@@ -1275,43 +1275,6 @@ i82596_start(struct ifnet *ifp)
 	}
 }
 
-/*
- * Probe IE's ram setup   [ Move all this into MD front-end!? ]
- * Use only if SCP and ISCP represent offsets into shared ram space.
- */
-int
-i82596_proberam(struct ie_softc *sc)
-{
-	int result, off;
-
-	/* Put in 16-bit mode */
-	off = IE_SCP_BUS_USE(sc->scp);
-	(sc->ie_bus_write16)(sc, off, 0);
-	bus_space_barrier(sc->bt, sc->bh, off, 2, BUS_SPACE_BARRIER_WRITE);
-
-	/* Set the ISCP `busy' bit */
-	off = IE_ISCP_BUSY(sc->iscp);
-	(sc->ie_bus_write16)(sc, off, 1);
-	bus_space_barrier(sc->bt, sc->bh, off, 2, BUS_SPACE_BARRIER_WRITE);
-
-	if (sc->hwreset)
-		(sc->hwreset)(sc, IE_CHIP_PROBE);
-
-	(sc->chan_attn) (sc);
-
-	DELAY(100);		/* wait a while... */
-
-	/* Read back the ISCP `busy' bit; it should be clear by now */
-	off = IE_ISCP_BUSY(sc->iscp);
-	bus_space_barrier(sc->bt, sc->bh, off, 1, BUS_SPACE_BARRIER_READ);
-	result = (sc->ie_bus_read16)(sc, off) == 0;
-
-	/* Acknowledge any interrupts we may have caused. */
-	ie_ack(sc, IE_ST_WHENCE);
-
-	return (result);
-}
-
 void
 i82596_reset(struct ie_softc *sc, int hard)
 {
@@ -1398,13 +1361,17 @@ ie_run_tdr(struct ie_softc *sc, int cmd)
 #ifdef I82596_DEBUG
 		printf("%s: transceiver problem\n", sc->sc_dev.dv_xname);
 #endif
-	} else if (result & IE_TDR_OPEN)
+	} else if (result & IE_TDR_OPEN) {
+#if 0
 		printf("%s: TDR detected an open %d clock%s away\n",
 		    sc->sc_dev.dv_xname, clocks, clocks == 1? "":"s");
-	else if (result & IE_TDR_SHORT)
+#endif
+	} else if (result & IE_TDR_SHORT) {
+#if 0
 		printf("%s: TDR detected a short %d clock%s away\n",
 		    sc->sc_dev.dv_xname, clocks, clocks == 1? "":"s");
-	else
+#endif
+	} else
 		printf("%s: TDR returned unknown status 0x%x\n",
 		    sc->sc_dev.dv_xname, result);
 }
@@ -1592,7 +1559,7 @@ ie_cfg_setup(struct ie_softc *sc, int cmd, int promiscuous, int manchester)
 	bus_space_write_1(sc->bt, sc->bh, IE_CMD_CFG_SLOT_LOW(cmd), 0);
 	bus_space_write_1(sc->bt, sc->bh, IE_CMD_CFG_SLOT_HIGH(cmd), 0xf2);
 	bus_space_write_1(sc->bt, sc->bh, IE_CMD_CFG_PROMISC(cmd),
-					  !!promiscuous | manchester << 2);
+					  (!!promiscuous) | manchester << 2);
 	bus_space_write_1(sc->bt, sc->bh, IE_CMD_CFG_CRSCDT(cmd), 0);
 	bus_space_write_1(sc->bt, sc->bh, IE_CMD_CFG_MINLEN(cmd), 64);
 	bus_space_write_1(sc->bt, sc->bh, IE_CMD_CFG_JUNK(cmd), 0xff);

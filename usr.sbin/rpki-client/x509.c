@@ -1,4 +1,4 @@
-/*	$OpenBSD: x509.c,v 1.132 2026/05/27 13:57:16 tb Exp $ */
+/*	$OpenBSD: x509.c,v 1.143 2026/11/26 07:27:34 tb Exp $ */
 /*
  * Copyright (c) 2022 Theo Buehler <tb@openbsd.org>
  * Copyright (c) 2021 Claudio Jeker <claudio@openbsd.org>
@@ -202,87 +202,6 @@ x509_pubkey_get_ski(X509_PUBKEY *pubkey, const char *fn)
 }
 
 /*
- * Check whether all RFC 3779 extensions are set to inherit.
- * Return 1 if both AS & IP are set to inherit.
- * Return 0 on failure (such as missing extensions or no inheritance).
- */
-int
-x509_inherits(X509 *x)
-{
-	STACK_OF(IPAddressFamily)	*addrblk = NULL;
-	ASIdentifiers			*asidentifiers = NULL;
-	const IPAddressFamily		*af;
-	int				 crit, i, rc = 0;
-
-	addrblk = X509_get_ext_d2i(x, NID_sbgp_ipAddrBlock, &crit, NULL);
-	if (addrblk == NULL) {
-		if (crit != -1)
-			warnx("error parsing ipAddrBlocks");
-		goto out;
-	}
-
-	/*
-	 * Check by hand, since X509v3_addr_inherits() success only means that
-	 * at least one address family inherits, not all of them.
-	 */
-	for (i = 0; i < sk_IPAddressFamily_num(addrblk); i++) {
-		af = sk_IPAddressFamily_value(addrblk, i);
-		if (af->ipAddressChoice->type != IPAddressChoice_inherit)
-			goto out;
-	}
-
-	asidentifiers = X509_get_ext_d2i(x, NID_sbgp_autonomousSysNum, NULL,
-	    NULL);
-	if (asidentifiers == NULL) {
-		if (crit != -1)
-			warnx("error parsing asIdentifiers");
-		goto out;
-	}
-
-	/* We need to have AS numbers and don't want RDIs. */
-	if (asidentifiers->asnum == NULL || asidentifiers->rdi != NULL)
-		goto out;
-	if (!X509v3_asid_inherits(asidentifiers))
-		goto out;
-
-	rc = 1;
- out:
-	ASIdentifiers_free(asidentifiers);
-	sk_IPAddressFamily_pop_free(addrblk, IPAddressFamily_free);
-	return rc;
-}
-
-/*
- * Check whether at least one RFC 3779 extension is set to inherit.
- * Return 1 if an inherit element is encountered in AS or IP.
- * Return 0 otherwise.
- */
-int
-x509_any_inherits(X509 *x)
-{
-	STACK_OF(IPAddressFamily)	*addrblk = NULL;
-	ASIdentifiers			*asidentifiers = NULL;
-	int				 crit, rc = 0;
-
-	addrblk = X509_get_ext_d2i(x, NID_sbgp_ipAddrBlock, &crit, NULL);
-	if (addrblk == NULL && crit != -1)
-		warnx("error parsing ipAddrBlocks");
-	if (X509v3_addr_inherits(addrblk))
-		rc = 1;
-
-	asidentifiers = X509_get_ext_d2i(x, NID_sbgp_autonomousSysNum, &crit,
-	    NULL);
-	if (asidentifiers == NULL && crit != -1)
-		warnx("error parsing asIdentifiers");
-	if (X509v3_asid_inherits(asidentifiers))
-		rc = 1;
-
-	ASIdentifiers_free(asidentifiers);
-	sk_IPAddressFamily_pop_free(addrblk, IPAddressFamily_free);
-	return rc;
-}
-
-/*
  * Convert passed ASN1_TIME to time_t *t.
  * Returns 1 on success and 0 on failure.
  */
@@ -298,7 +217,7 @@ x509_get_time(const ASN1_TIME *at, time_t *t)
 		return 0;
 	if (!ASN1_TIME_to_tm(at, &tm))
 		return 0;
-	tm.tm_wday = -1;
+	tm.tm_wday = -1;	/* sentinel for error */
 	if ((*t = timegm(&tm)) == -1 && tm.tm_wday == -1)
 		return 0;
 	return 1;
@@ -328,6 +247,7 @@ x509_location(const char *fn, const char *descr, GENERAL_NAME *location,
     char **out)
 {
 	const unsigned char *data;
+	const char *proto;
 	int length;
 
 	assert(*out == NULL);
@@ -345,7 +265,31 @@ x509_location(const char *fn, const char *descr, GENERAL_NAME *location,
 		return 0;
 	}
 
-	if ((*out = strndup(data, length)) == NULL)
+	/*
+	 * Accept unknown protocols without normalizing for simplicity.
+	 * The specification of all accessLocation entries in extensions
+	 * requires the presence of one particular scheme in CA preference
+	 * order, which callers honor by remembering the first match. The
+	 * schemes always are rsync:// or https:// but that might change.
+	 */
+	proto = "";
+
+	/* data may not be NUL terminated, so be careful not to overread. */
+	if ((size_t)length <= RSYNC_PROTO_LEN ||
+	    (size_t)length <= HTTPS_PROTO_LEN) {
+		warnx("%s: RFC 6487 section 4.8: %s short location", fn, descr);
+		return 0;
+	} else if (strncasecmp(data, RSYNC_PROTO, RSYNC_PROTO_LEN) == 0) {
+		proto = RSYNC_PROTO;
+		data += RSYNC_PROTO_LEN;
+		length -= RSYNC_PROTO_LEN;
+	} else if (strncasecmp(data, HTTPS_PROTO, HTTPS_PROTO_LEN) == 0) {
+		proto = HTTPS_PROTO;
+		data += HTTPS_PROTO_LEN;
+		length -= HTTPS_PROTO_LEN;
+	}
+
+	if (asprintf(out, "%s%.*s", proto, length, data) == -1)
 		err(1, NULL);
 
 	return 1;
@@ -371,36 +315,37 @@ valid_printable_octet(const uint8_t u8)
 }
 
 static int
-valid_printable_string(const char *fn, const char *descr, const ASN1_STRING *as)
+valid_printable_string(const char *fn, const char *descr, const char *attr,
+    const ASN1_STRING *as)
 {
 	const unsigned char *data;
 	int i, length;
 
-	/*
-	 * This warning should be an error by default (not gated behind -vv).
-	 * https://lists.afrinic.net/pipermail/dbwg/2023-March/000436.html
-	 * https://lists.afrinic.net/pipermail/dbwg/2025-November/000546.html
-	 */
-	if (verbose > 1 && ASN1_STRING_type(as) != V_ASN1_PRINTABLESTRING) {
-		warnx("%s: RFC 6487 section 4.5: %s commonName is"
-		    " not PrintableString", fn, descr);
-#if 0
+	if (ASN1_STRING_type(as) != V_ASN1_PRINTABLESTRING) {
+		warnx("%s: RFC 6487 section 4.4: %s %s is"
+		    " not PrintableString", fn, descr, attr);
 		return 0;
-#endif
 	}
 
 	data = ASN1_STRING_get0_data(as);
 	length = ASN1_STRING_length(as);
 	for (i = 0; i < length; i++) {
 		if (!valid_printable_octet(data[i])) {
-			warnx("%s: invalid %s: PrintableString contains 0x%02x",
-			    fn, descr, data[i]);
+			warnx("%s: invalid %s %s: PrintableString contains "
+			    "0x%02x", fn, descr, attr, data[i]);
 			return 0;
 		}
 	}
 
 	return 1;
 }
+
+/*
+ * An RSA SPKI is a 2048 bit pubkey with a padding octet and the 10001 exponent:
+ *   SEQUENCE { INTEGER { 257 octets } INTEGER { 3 octets } }
+ * 270 bytes: 3 tag octets, 7 (= 2 * 3 + 1) length octets and 260 value octets.
+ */
+#define RSA_SPKI_HEX_LEN	540
 
 /*
  * Check that subject or issuer only contain commonName and serialNumber.
@@ -413,7 +358,7 @@ x509_valid_name_internal(const char *fn, const char *descr, const X509_NAME *xn)
 	const ASN1_OBJECT *ao;
 	const ASN1_STRING *as;
 	int cn = 0, sn = 0;
-	int i, nid;
+	int i, length, nid;
 
 	for (i = 0; i < X509_NAME_entry_count(xn); i++) {
 		if ((ne = X509_NAME_get_entry(xn, i)) == NULL) {
@@ -438,19 +383,45 @@ x509_valid_name_internal(const char *fn, const char *descr, const X509_NAME *xn)
 				    fn);
 				return 0;
 			}
-			/*
-			 * XXX - For some reason RFC 8209, section 3.1.1 decided
-			 * to allow UTF8String for the subject of BGPsec Router
-			 * Certificates, although RECOMMENDED contents fit in
-			 * a PrintableString.
-			 */
-			if (!valid_printable_string(fn, descr, as))
+			if (!valid_printable_string(fn, descr, "commonName",
+			    as))
 				return 0;
+			length = ASN1_STRING_length(as);
+			/* RFC 5280, Appendix A: SIZE (1..ub-common-name) */
+			if (length < 1 || length > 64) {
+				/*
+				 * XXX - registro.br special: as of Nov 2026,
+				 * ~900 products have CN=`hex(subject pubkey)`:
+				 * https://github.com/NLnetLabs/rpki-rs/pull/165
+				 * https://github.com/NLnetLabs/krill/pull/704
+				 */
+				if (verbose > 1 || length != RSA_SPKI_HEX_LEN)
+					warnx("%s: %s commonName length %d not "
+					    "in [1,64]", fn, descr, length);
+				if (length == RSA_SPKI_HEX_LEN)
+					break;
+				return 0;
+			}
 			break;
 		case NID_serialNumber:
 			if (sn++ > 0) {
 				warnx("%s: duplicate serialNumber in %s",
 				    fn, descr);
+				return 0;
+			}
+			if ((as = X509_NAME_ENTRY_get_data(ne)) == NULL) {
+				warnx("%s: X509_NAME_ENTRY_get_data failed",
+				    fn);
+				return 0;
+			}
+			if (!valid_printable_string(fn, descr, "serialNumber",
+			    as))
+				return 0;
+			length = ASN1_STRING_length(as);
+			/* RFC 5280, Appendix A: SIZE (1..ub-serial-number) */
+			if (length < 1 || length > 64) {
+				warnx("%s: %s serialNumber length %d not "
+				    "in [1,64]", fn, descr, length);
 				return 0;
 			}
 			break;
@@ -486,11 +457,12 @@ x509_valid_issuer_name(const char *fn, const X509_NAME *xn)
 }
 
 /*
- * Check ASN1_INTEGER is non-negative and fits in 20 octets.
+ * Check ASN1_INTEGER is non-negative (or positive) and fits in 20 octets.
  * Returns allocated BIGNUM if true, NULL otherwise.
  */
 static BIGNUM *
-x509_seqnum_to_bn(const char *fn, const char *descr, const ASN1_INTEGER *i)
+x509_seqnum_to_bn(const char *fn, const char *descr, const ASN1_INTEGER *i,
+    int exclude_zero)
 {
 	BIGNUM *bn = NULL;
 
@@ -499,8 +471,9 @@ x509_seqnum_to_bn(const char *fn, const char *descr, const ASN1_INTEGER *i)
 		goto out;
 	}
 
-	if (BN_is_negative(bn)) {
-		warnx("%s: %s should be non-negative", fn, descr);
+	if (BN_is_negative(bn) || (exclude_zero && BN_is_zero(bn))) {
+		warnx("%s: %s should be %s", fn, descr,
+		    exclude_zero ? "positive" : "non-negative");
 		goto out;
 	}
 
@@ -531,7 +504,7 @@ x509_convert_seqnum(const char *fn, const char *descr, const ASN1_INTEGER *i)
 	if (i == NULL)
 		goto out;
 
-	if ((bn = x509_seqnum_to_bn(fn, descr, i)) == NULL)
+	if ((bn = x509_seqnum_to_bn(fn, descr, i, 0)) == NULL)
 		goto out;
 
 	if ((s = BN_bn2hex(bn)) == NULL)
@@ -542,12 +515,32 @@ x509_convert_seqnum(const char *fn, const char *descr, const ASN1_INTEGER *i)
 	return s;
 }
 
+/*
+ * Check seqnum is non-negative and fits into 20 octets:
+ *   RFC 5280: CRLNumber ::= INTEGER (0..MAX)
+ *   RFC 9286: manifestNumber  INTEGER (0..MAX)
+ */
 int
 x509_valid_seqnum(const char *fn, const char *descr, const ASN1_INTEGER *i)
 {
 	BIGNUM *bn;
 
-	if ((bn = x509_seqnum_to_bn(fn, descr, i)) == NULL)
+	if ((bn = x509_seqnum_to_bn(fn, descr, i, 0)) == NULL)
+		return 0;
+
+	BN_free(bn);
+	return 1;
+}
+
+/*
+ * RFC 5280, 4.1.2.2, RFC 6487, serialNumber is positive (also eid3200).
+ */
+int
+x509_valid_serial(const char *fn, const char *descr, const ASN1_INTEGER *i)
+{
+	BIGNUM *bn;
+
+	if ((bn = x509_seqnum_to_bn(fn, descr, i, 1)) == NULL)
 		return 0;
 
 	BN_free(bn);
@@ -585,11 +578,7 @@ x509_check_tbs_sigalg(const char *fn, const X509_ALGOR *tbsalg)
 			    fn, LN_sha256WithRSAEncryption);
 			return 0;
 		}
-		/*
-		 * As of July 2025, there still are ~1600 ROA EE certs with this
-		 * faulty encoding, all issued by ARIN before September 2020.
-		 */
-		if (verbose > 1 && ptype == V_ASN1_UNDEF)
+		if (ptype == V_ASN1_UNDEF)
 			warnx("%s: RFC 4055, 5: %s without ASN.1 parameters",
 			    fn, LN_sha256WithRSAEncryption);
 		return 1;
@@ -615,20 +604,15 @@ x509_check_tbs_sigalg(const char *fn, const X509_ALGOR *tbsalg)
  * Find the closest expiry moment by walking the chain of authorities.
  */
 time_t
-x509_find_expires(time_t notafter, struct auth *a, struct crl_tree *crls)
+x509_find_expires(time_t notafter, struct auth *a, struct crl *crl)
 {
-	struct crl	*crl;
 	time_t		 expires;
 
 	expires = notafter;
-
-	for (; a != NULL; a = a->issuer) {
-		if (expires > a->cert->notafter)
-			expires = a->cert->notafter;
-		crl = crl_get(crls, a);
-		if (crl != NULL && expires > crl->nextupdate)
-			expires = crl->nextupdate;
-	}
+	if (a != NULL && expires > a->cert->expires)
+		expires = a->cert->expires;
+	if (crl != NULL && expires > crl->nextupdate)
+		expires = crl->nextupdate;
 
 	return expires;
 }

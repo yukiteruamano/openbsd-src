@@ -1,4 +1,4 @@
-/*	$OpenBSD: login.c,v 1.75 2025/11/27 17:27:22 jca Exp $	*/
+/*	$OpenBSD: login.c,v 1.78 2026/11/30 08:52:19 yasuoka Exp $	*/
 /*	$NetBSD: login.c,v 1.13 1996/05/15 23:50:16 jtc Exp $	*/
 
 /*-
@@ -144,7 +144,7 @@ main(int argc, char *argv[])
 	char localhost[HOST_NAME_MAX+1], *copyright;
 	char mail[sizeof(_PATH_MAILDIR) + 1 + NAME_MAX];
 	int ask, ch, cnt, fflag, pflag, quietlog, rootlogin, lastchance;
-	int error, homeless, needto, authok, tries, backoff;
+	int error, homeless, needto, authok, tries, backoff, wscons = 0;
 	struct addrinfo *ai, hints;
 	struct rlimit cds, scds;
 	quad_t expire, warning;
@@ -388,6 +388,7 @@ main(int argc, char *argv[])
 		auth_clroption(as, "lastchance");
 
 		lastchance = 0;
+		rootlogin = 0;
 
 		if (ask) {
 			fflag = 0;
@@ -406,12 +407,8 @@ main(int argc, char *argv[])
 			warn(NULL);
 			quickexit(1);
 		}
-		rootlogin = 0;
-		if ((instance = strchr(username, '/')) != NULL) {
-			if (strncmp(instance + 1, "root", 4) == 0)
-				rootlogin = 1;
+		if ((instance = strchr(username, '/')) != NULL)
 			*instance = '\0';
-		}
 
 		if (strlen(username) > UT_NAMESIZE)
 			username[UT_NAMESIZE] = '\0';
@@ -667,7 +664,7 @@ failed:
 		(void)check_failedlogin(pwd->pw_uid);
 	dolastlog(quietlog);
 
-	login_fbtab(tty, pwd->pw_uid, pwd->pw_gid);
+	wscons = login_wscons(tty);
 
 	(void)chown(ttyn, pwd->pw_uid,
 	    (gr = getgrnam(TTYGRPNAME)) ? gr->gr_gid : pwd->pw_gid);
@@ -711,7 +708,8 @@ failed:
 		    "  You must change your password, now!\n");
 
 	if (setusercontext(lc, pwd, rootlogin ? 0 : pwd->pw_uid,
-	    (LOGIN_SETALL & ~LOGIN_SETPATH) | LOGIN_SETXDGENV) < 0) {
+	    (LOGIN_SETALL & ~LOGIN_SETPATH) | LOGIN_SETXDGENV |
+	    (wscons ? LOGIN_SETWSCONSGROUP : 0)) < 0) {
 		warn("unable to set user context");
 		quickexit(1);
 	}

@@ -1,4 +1,4 @@
-/*	$OpenBSD: if_cnmac.c,v 1.91 2026/06/19 15:12:10 kirill Exp $	*/
+/*	$OpenBSD: if_cnmac.c,v 1.94 2026/11/12 16:34:09 visa Exp $	*/
 
 /*
  * Copyright (c) 2007 Internet Initiative Japan, Inc.
@@ -372,7 +372,7 @@ cnmac_attach(struct device *parent, struct device *self, void *aux)
 	strncpy(ifp->if_xname, sc->sc_dev.dv_xname, sizeof(ifp->if_xname));
 	ifp->if_softc = sc;
 	ifp->if_flags = IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST;
-	ifp->if_xflags = IFXF_MPSAFE;
+	ifp->if_xflags = IFXF_MPSAFE | IFXF_MBUF_64BIT;
 #ifndef SMALL_KERNEL
 	ifp->if_xflags |= IFXF_LRO;
 #endif
@@ -382,8 +382,9 @@ cnmac_attach(struct device *parent, struct device *self, void *aux)
 	ifp->if_hardmtu = CNMAC_MAX_MTU;
 	ifq_init_maxlen(&ifp->if_snd, max(GATHER_QUEUE_SIZE, IFQ_MAXLEN));
 
-	ifp->if_capabilities = IFCAP_VLAN_MTU | IFCAP_CSUM_TCPv4 |
-	    IFCAP_CSUM_UDPv4 | IFCAP_CSUM_TCPv6 | IFCAP_CSUM_UDPv6;
+	ifp->if_capabilities = IFCAP_VLAN_MTU | IFCAP_VLAN_HWOFFLOAD |
+	    IFCAP_CSUM_TCPv4 | IFCAP_CSUM_UDPv4 |
+	    IFCAP_CSUM_TCPv6 | IFCAP_CSUM_UDPv6;
 #ifndef SMALL_KERNEL
 	ifp->if_capabilities |= IFCAP_LRO;
 #endif
@@ -868,8 +869,9 @@ int
 cnmac_send_makecmd(struct cnmac_softc *sc, struct mbuf *m,
     uint64_t *gbuf, uint64_t *rpko_cmd_w0, uint64_t *rpko_cmd_w1)
 {
+	struct ether_extracted ext;
 	uint64_t pko_cmd_w0, pko_cmd_w1;
-	int ipoffp1;
+	int ipoffp1 = 0;
 	int segs;
 	int result = 0;
 
@@ -881,8 +883,16 @@ cnmac_send_makecmd(struct cnmac_softc *sc, struct mbuf *m,
 	}
 
 	/* Get the IP packet offset for TCP/UDP checksum offloading. */
-	ipoffp1 = (m->m_pkthdr.csum_flags & (M_TCP_CSUM_OUT | M_UDP_CSUM_OUT))
-	    ? (ETHER_HDR_LEN + 1) : 0;
+	if (m->m_pkthdr.csum_flags & (M_TCP_CSUM_OUT | M_UDP_CSUM_OUT)) {
+		ether_extract_headers(m, &ext);
+
+		if (ext.tcp || ext.udp) {
+			if (ext.evh)
+				ipoffp1 = sizeof(*ext.evh) + 1;
+			else
+				ipoffp1 = sizeof(*ext.eh) + 1;
+		}
+	}
 
 	/*
 	 * segs == 1	-> link mode (single continuous buffer)

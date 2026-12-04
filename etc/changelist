@@ -1,4 +1,4 @@
-#	$OpenBSD: changelist,v 1.143 2025/05/25 02:31:14 tb Exp $
+#	$OpenBSD: changelist,v 1.146 2026/11/12 14:54:54 sthen Exp $
 #
 # List of files which the security script backs up and checks
 # for modifications.
@@ -41,7 +41,6 @@
 /etc/eigrpd.conf
 /etc/ethers
 /etc/exports
-/etc/fbtab
 /etc/fstab
 /etc/ftpchroot
 /etc/ftpusers
@@ -145,9 +144,12 @@
 /etc/ssh/ssh_host_ed25519_key.pub
 +/etc/ssh/ssh_host_key
 /etc/ssh/ssh_host_key.pub
++/etc/ssh/ssh_host_mldsa44_ed25519_key
+/etc/ssh/ssh_host_mldsa44_ed25519_key.pub
 +/etc/ssh/ssh_host_rsa_key
 /etc/ssh/ssh_host_rsa_key.pub
 /etc/ssh/sshd_config
+/etc/ssl/cert.local.pem
 /etc/ssl/cert.pem
 /etc/suid_profile
 /etc/sysctl.conf

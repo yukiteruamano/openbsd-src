@@ -1426,6 +1426,9 @@ enum {
   STT_LOPROC = 13,    // Lowest processor-specific symbol type
   STT_HIPROC = 15,    // Highest processor-specific symbol type
 
+  // SPARC symbol types
+  STT_SPARC_REGISTER = 13,
+
   // AMDGPU symbol types
   STT_AMDGPU_HSA_KERNEL = 10
 };
@@ -1961,6 +1964,7 @@ enum {
   NT_OPENBSD_FPREGS = 21,
   NT_OPENBSD_XFPREGS = 22,
   NT_OPENBSD_WCOOKIE = 23,
+  NT_OPENBSD_PACMASK = 24,
 };
 
 // AMDGPU-specific section indices.

@@ -1,4 +1,4 @@
-/*	$OpenBSD: pcap-int.h,v 1.14 2018/04/05 03:47:27 lteo Exp $	*/
+/*	$OpenBSD: pcap-int.h,v 1.17 2026/12/03 12:17:04 claudio Exp $	*/
 
 /*
  * Copyright (c) 1994, 1995, 1996
@@ -144,7 +144,7 @@ int	yylex(void);
     (isdigit((unsigned char)((name)[2])) || (name)[2] == '\0'))
 #endif
 
-/* XXX should these be in pcap.h? */
+__BEGIN_HIDDEN_DECLS
 int	pcap_offline_read(pcap_t *, int, pcap_handler, u_char *);
 int	pcap_read(pcap_t *, int cnt, pcap_handler, u_char *);
 
@@ -153,11 +153,11 @@ void	pcap_add_to_pcaps_to_close(pcap_t *);
 void	pcap_remove_from_pcaps_to_close(pcap_t *);
 int	pcap_check_activated(pcap_t *);
 
-/* Ultrix pads to make everything line up on a nice boundary */
-#if defined(ultrix) || defined(__alpha)
-#define       PCAP_FDDIPAD 3
-#endif
 
-/* XXX */
-extern int pcap_fddipad;
+/* for bpf_filter.c */
+u_int	bpf_filter(const struct bpf_insn *, u_int, const u_char *, u_int,
+	    u_int) __bounded((__buffer__, 3, 5));
+int	bpf_validate(struct bpf_insn *, u_int);
+__END_HIDDEN_DECLS
+
 #endif

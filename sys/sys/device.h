@@ -1,4 +1,4 @@
-/*	$OpenBSD: device.h,v 1.71 2026/03/11 16:18:42 kettenis Exp $	*/
+/*	$OpenBSD: device.h,v 1.74 2026/11/08 08:42:55 miod Exp $	*/
 /*	$NetBSD: device.h,v 1.15 1996/04/09 20:55:24 cgd Exp $	*/
 
 /*
@@ -61,6 +61,7 @@ enum devclass {
 
 /*
  * Actions for ca_activate.
+ * *** SLEEP IS NOT ALLOWED DURING DVACT_SUSPEND or DVACT_RESUME ***
  */
 #define	DVACT_DEACTIVATE	1	/* deactivate the device */
 #define	DVACT_QUIESCE		2	/* warn the device about suspend */
@@ -181,7 +182,6 @@ extern struct devicelist alldevs;	/* list of all devices */
 extern int autoconf_verbose;
 extern volatile int config_pending;	/* semaphore for mountroot */
 
-void config_init(void);
 void *config_search(cfmatch_t, struct device *, void *);
 struct device *config_found_sm(struct device *, void *, cfprint_t,
     cfmatch_t);
@@ -202,11 +202,13 @@ void config_pending_decr(void);
 void config_mountroot(struct device *, void (*)(struct device *));
 void config_process_deferred_mountroot(void);
 
-int	request_sleep(int);
-int	sleep_state(void *, int);
+extern int sleep_mode;
 #define SLEEP_RESUME	0
 #define SLEEP_SUSPEND	1
 #define SLEEP_HIBERNATE	2
+
+int	request_sleep(int);
+int	sleep_state(void *, int);
 void	sleep_mp(void);
 void	resume_mp(void);
 int	sleep_showstate(void *v, int sleepmode);

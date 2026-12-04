@@ -1,4 +1,4 @@
-/*	$OpenBSD: session_bgp.c,v 1.9 2026/05/08 12:03:50 tb Exp $ */
+/*	$OpenBSD: session_bgp.c,v 1.14 2026/09/25 20:45:41 claudio Exp $ */
 
 /*
  * Copyright (c) 2004 - 2025 Claudio Jeker <claudio@openbsd.org>
@@ -480,7 +480,7 @@ session_notification(struct peer *p, uint8_t errcode, uint8_t subcode,
 		if (ibuf_size(ibuf) >
 		    MAX_PKTSIZE - MSGSIZE_NOTIFICATION_MIN - datalen) {
 			log_peer_warnx(&p->conf,
-			    "oversized notification, data trunkated");
+			    "oversized notification, data truncated");
 			ibuf_truncate(ibuf, MAX_PKTSIZE -
 			    MSGSIZE_NOTIFICATION_MIN - datalen);
 		}
@@ -769,16 +769,12 @@ parse_capabilities(struct peer *peer, struct ibuf *buf, uint32_t *as)
 			peer->remote_role = capa2role(role);
 			break;
 		case CAPA_RESTART:
-			if (capa_len == 2) {
-				/* peer only supports EoR marker */
-				peer->capa.peer.grestart.restart = 1;
-				peer->capa.peer.grestart.timeout = 0;
-				break;
-			} else if (capa_len % 4 != 2) {
+			memset(&peer->capa.peer.grestart, 0,
+			    sizeof(peer->capa.peer.grestart));
+
+			if (capa_len % 4 != 2) {
 				log_peer_warnx(&peer->conf,
 				    "Bad graceful restart capability");
-				peer->capa.peer.grestart.restart = 0;
-				peer->capa.peer.grestart.timeout = 0;
 				break;
 			}
 
@@ -786,8 +782,17 @@ parse_capabilities(struct peer *peer, struct ibuf *buf, uint32_t *as)
  bad_gr_restart:
 				log_peer_warnx(&peer->conf,
 				    "Bad graceful restart capability");
-				peer->capa.peer.grestart.restart = 0;
-				peer->capa.peer.grestart.timeout = 0;
+				memset(&peer->capa.peer.grestart, 0,
+				    sizeof(peer->capa.peer.grestart));
+				break;
+			}
+
+			if (gr_header & CAPA_GR_N_FLAG)
+				peer->capa.peer.grestart.grnotification = 1;
+
+			if (capa_len == 2) {
+				/* peer only supports EoR marker */
+				peer->capa.peer.grestart.restart = 1;
 				break;
 			}
 
@@ -796,7 +801,8 @@ parse_capabilities(struct peer *peer, struct ibuf *buf, uint32_t *as)
 			if (peer->capa.peer.grestart.timeout == 0) {
 				log_peer_warnx(&peer->conf, "Received "
 				    "graceful restart with zero timeout");
-				peer->capa.peer.grestart.restart = 0;
+				memset(&peer->capa.peer.grestart, 0,
+				    sizeof(peer->capa.peer.grestart));
 				break;
 			}
 
@@ -812,7 +818,7 @@ parse_capabilities(struct peer *peer, struct ibuf *buf, uint32_t *as)
 					    afi, safi);
 					continue;
 				}
-				peer->capa.peer.grestart.flags[aid] |=
+				peer->capa.peer.grestart.flags[aid] =
 				    CAPA_GR_PRESENT;
 				if (flags & CAPA_GR_F_FLAG)
 					peer->capa.peer.grestart.flags[aid] |=
@@ -822,8 +828,6 @@ parse_capabilities(struct peer *peer, struct ibuf *buf, uint32_t *as)
 					    CAPA_GR_RESTART;
 				peer->capa.peer.grestart.restart = 2;
 			}
-			if (gr_header & CAPA_GR_N_FLAG)
-				peer->capa.peer.grestart.grnotification = 1;
 			break;
 		case CAPA_AS4BYTE:
 			if (capa_len != 4 ||
@@ -1186,7 +1190,6 @@ parse_notification(struct peer *peer, struct ibuf *msg)
 		}
 	}
 
-	peer->errcnt++;
 	peer->stats.last_rcvd_errcode = errcode;
 	peer->stats.last_rcvd_suberr = subcode;
 
@@ -1319,24 +1322,26 @@ capa_neg_calc(struct peer *p)
 	 */
 
 	for (i = AID_MIN; i < AID_MAX; i++) {
-		int8_t	negflags;
+		int8_t	negflags, peerflags;
 
 		/* disable GR if the AFI/SAFI is not present */
-		if ((p->capa.peer.grestart.flags[i] & CAPA_GR_PRESENT &&
-		    p->capa.neg.mp[i] == 0))
+		if (p->capa.peer.grestart.flags[i] & CAPA_GR_PRESENT &&
+		    p->capa.neg.mp[i] == 0)
 			p->capa.peer.grestart.flags[i] = 0;	/* disable */
 		/* look at current GR state and decide what to do */
 		negflags = p->capa.neg.grestart.flags[i];
-		p->capa.neg.grestart.flags[i] = p->capa.peer.grestart.flags[i];
-		if (negflags & CAPA_GR_RESTARTING) {
+		peerflags = p->capa.peer.grestart.flags[i];
+		if ((negflags & (CAPA_GR_RESTARTING | CAPA_GR_FINISHED)) ==
+		    CAPA_GR_RESTARTING) {
 			if (p->capa.ann.grestart.restart != 0 &&
-			    p->capa.peer.grestart.flags[i] & CAPA_GR_FORWARD) {
-				p->capa.neg.grestart.flags[i] |=
-				    CAPA_GR_RESTARTING;
+			    peerflags & CAPA_GR_FORWARD) {
+				peerflags |= CAPA_GR_RESTARTING;
 			} else {
 				session_graceful_flush(p, i, "not restarted");
 			}
 		}
+		if (p->capa.ann.grestart.restart != 0)
+			p->capa.neg.grestart.flags[i] = peerflags;
 	}
 	p->capa.neg.grestart.timeout = p->capa.peer.grestart.timeout;
 	p->capa.neg.grestart.restart = p->capa.peer.grestart.restart;
@@ -1555,19 +1560,26 @@ bgp_fsm(struct peer *peer, enum session_events event, struct ibuf *msg)
 			timer_stop(&peer->timers, Timer_Keepalive);
 			timer_stop(&peer->timers, Timer_IdleHold);
 
-			if (!peer->depend_ok)
+			if (!peer->depend_ok) {
 				timer_stop(&peer->timers, Timer_ConnectRetry);
-			else if (peer->passive || peer->conf.passive ||
-			    peer->conf.template) {
+			} else if (peer->conf.passive || peer->conf.template) {
 				change_state(peer, STATE_ACTIVE, event);
 				timer_stop(&peer->timers, Timer_ConnectRetry);
+			} else if (peer->prev_state == STATE_NONE ||
+			    peer->IdleHoldTime == INTERVAL_IDLE_HOLD_INITIAL) {
+				u_int holdtime = INTERVAL_IDLE_HOLD_INITIAL;
+
+				if (peer->prev_state == STATE_NONE)
+					holdtime = SESSION_CLEAR_DELAY;
+				change_state(peer, STATE_ACTIVE, event);
+				timer_set(&peer->timers, Timer_ConnectRetry,
+				    holdtime);
 			} else {
 				change_state(peer, STATE_CONNECT, event);
 				timer_set(&peer->timers, Timer_ConnectRetry,
 				    peer->conf.connectretry);
 				session_connect(peer);
 			}
-			peer->passive = 0;
 			break;
 		case EVNT_STOP:
 			timer_stop(&peer->timers, Timer_IdleHold);
@@ -1609,7 +1621,12 @@ bgp_fsm(struct peer *peer, enum session_events event, struct ibuf *msg)
 	case STATE_ACTIVE:
 		switch (event) {
 		case EVNT_START:
-			/* ignore */
+			if (!peer->depend_ok || peer->conf.template)
+				break;
+			timer_set(&peer->timers, Timer_ConnectRetry,
+			    peer->holdtime);
+			change_state(peer, STATE_CONNECT, event);
+			session_connect(peer);
 			break;
 		case EVNT_CON_OPEN:
 			session_tcp_established(peer);
@@ -1829,8 +1846,6 @@ change_state(struct peer *peer, enum session_state state,
 		 * session was not established successfully before, the
 		 * starttimerinterval needs to be exponentially increased
 		 */
-		if (peer->IdleHoldTime == 0)
-			peer->IdleHoldTime = INTERVAL_IDLE_HOLD_INITIAL;
 		peer->holdtime = INTERVAL_HOLD_INITIAL;
 		timer_stop(&peer->timers, Timer_ConnectRetry);
 		timer_stop(&peer->timers, Timer_Keepalive);
@@ -1844,7 +1859,22 @@ change_state(struct peer *peer, enum session_state state,
 		memset(&peer->capa.peer, 0, sizeof(peer->capa.peer));
 		session_md5_reload(peer);
 
+		if (peer->prev_state == STATE_NONE ||
+		    peer->prev_state == STATE_ESTABLISHED) {
+			/* initialize capability negotiation structures */
+			memcpy(&peer->capa.ann, &peer->conf.capabilities,
+			    sizeof(peer->capa.ann));
+		}
+
+		/* called from init_peer for basic setup. */
+		if (peer->prev_state == STATE_NONE)
+			break;
+
 		if (peer->prev_state == STATE_ESTABLISHED) {
+			if (event == EVNT_STOP) {
+				session_down(peer);
+				break;
+			}
 			if (peer->capa.neg.grestart.restart == 2 &&
 			    (event == EVNT_CON_CLOSED ||
 			    event == EVNT_CON_FATAL ||
@@ -1855,30 +1885,22 @@ change_state(struct peer *peer, enum session_state state,
 				/* don't punish graceful restart */
 				timer_set(&peer->timers, Timer_IdleHold, 0);
 				session_graceful_restart(peer);
-			} else if (event != EVNT_STOP) {
+				break;
+			} else {
 				timer_set(&peer->timers, Timer_IdleHold,
 				    peer->IdleHoldTime);
-				if (event != EVNT_NONE &&
-				    peer->IdleHoldTime < MAX_IDLE_HOLD / 2)
-					peer->IdleHoldTime *= 2;
-				session_down(peer);
-			} else {
 				session_down(peer);
 			}
 		} else if (event != EVNT_STOP) {
 			timer_set(&peer->timers, Timer_IdleHold,
 			    peer->IdleHoldTime);
-			if (event != EVNT_NONE &&
-			    peer->IdleHoldTime < MAX_IDLE_HOLD / 2)
-				peer->IdleHoldTime *= 2;
 		}
 
-		if (peer->prev_state == STATE_NONE ||
-		    peer->prev_state == STATE_ESTABLISHED) {
-			/* initialize capability negotiation structures */
-			memcpy(&peer->capa.ann, &peer->conf.capabilities,
-			    sizeof(peer->capa.ann));
-		}
+		peer->IdleHoldTime *= 2;
+		if (peer->IdleHoldTime == 0)
+			peer->IdleHoldTime = INTERVAL_IDLE_HOLD_INITIAL;
+		if (peer->IdleHoldTime > MAX_IDLE_HOLD)
+			peer->IdleHoldTime = MAX_IDLE_HOLD;
 		break;
 	case STATE_CONNECT:
 		if (peer->prev_state == STATE_ESTABLISHED &&

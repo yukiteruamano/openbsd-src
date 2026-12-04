@@ -1,4 +1,4 @@
-/*	$OpenBSD: qwxvar.h,v 1.37 2026/06/03 06:59:51 stsp Exp $	*/
+/*	$OpenBSD: qwxvar.h,v 1.41 2026/10/29 14:15:02 stsp Exp $	*/
 
 /*
  * Copyright (c) 2018-2019 The Linux Foundation.
@@ -1668,11 +1668,8 @@ struct qwx_vif {
 	uint8_t hal_addr_search_flags;
 	uint8_t search_type;
 
-	struct qwx_softc *sc;
-
 	uint16_t tx_seq_no;
 	struct wmi_wmm_params_all_arg wmm_params;
-	TAILQ_ENTRY(qwx_vif) entry;
 	union {
 		struct {
 			uint32_t uapsd;
@@ -1719,8 +1716,6 @@ struct qwx_vif {
 
 	struct qwx_txmgmt_queue txmgmt;
 };
-
-TAILQ_HEAD(qwx_vif_list, qwx_vif);
 
 struct qwx_survey_info {
 	int8_t noise;
@@ -1953,7 +1948,7 @@ struct qwx_softc {
 
 	uint32_t pktlog_defs_checksum;
 
-	struct qwx_vif_list vif_list;
+	struct qwx_vif	sc_vif;
 	struct qwx_pdev pdevs[MAX_RADIOS];
 	struct {
 		enum WMI_HOST_WLAN_BAND supported_bands;
@@ -1973,7 +1968,7 @@ struct qwx_softc {
 
 	struct qmi_response_type_v01	qmi_resp;
 
-	struct qwx_dmamem		*fwmem;
+	struct qwx_dmamem		*fwmem[ATH11K_QMI_WLANFW_MAX_NUM_MEM_SEG_V01];
 	int				 expect_fwmem_req;
 	int				 fwmem_ready;
 	int				 fw_init_done;
@@ -2022,7 +2017,9 @@ int	qwx_ext_intr(void *);
 int	qwx_dp_service_srng(struct qwx_softc *, int);
 
 int	qwx_init_hw_params(struct qwx_softc *);
-int	qwx_attach(struct qwx_softc *);
+int	qwx_vif_alloc(struct qwx_softc *);
+void	qwx_vif_free(struct qwx_softc *);
+void	qwx_attach(struct qwx_softc *);
 void	qwx_detach(struct qwx_softc *);
 int	qwx_activate(struct device *, int);
 
@@ -2065,6 +2062,10 @@ int	qwx_ampdu_tx_start(struct ieee80211com *, struct ieee80211_node *,
 
 void	qwx_qrtr_recv_msg(struct qwx_softc *, struct mbuf *);
 
+int	qwx_hal_alloc_cont_rdp(struct qwx_softc *);
+void	qwx_hal_free_cont_rdp(struct qwx_softc *);
+int	qwx_hal_alloc_cont_wrp(struct qwx_softc *);
+void	qwx_hal_free_cont_wrp(struct qwx_softc *);
 int	qwx_hal_srng_init(struct qwx_softc *);
 
 int	qwx_ce_alloc_pipes(struct qwx_softc *);

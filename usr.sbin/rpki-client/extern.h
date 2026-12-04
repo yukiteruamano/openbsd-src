@@ -1,4 +1,4 @@
-/*	$OpenBSD: extern.h,v 1.282 2026/06/15 14:30:53 job Exp $ */
+/*	$OpenBSD: extern.h,v 1.338 2026/12/02 09:51:25 tb Exp $ */
 /*
  * Copyright (c) 2019 Kristaps Dzonsons <kristaps@bsd.lv>
  *
@@ -29,6 +29,16 @@
 
 #define MAX_MSG_SIZE	(50 * 1024 * 1024)
 
+struct strlistentry {
+	LIST_ENTRY(strlistentry) entry;
+	char *str;
+	size_t str_len;
+};
+LIST_HEAD(strlist, strlistentry);
+
+void strlist_insert(struct strlist *, const char *);
+int strlist_find(const struct strlist *, const char *, size_t);
+
 enum cert_as_type {
 	CERT_AS_ID, /* single identifier */
 	CERT_AS_INHERIT, /* inherit from issuer */
@@ -51,8 +61,8 @@ struct cert_as_range {
 struct cert_as {
 	enum cert_as_type type; /* type of AS specification */
 	union {
-		uint32_t id; /* singular identifier */
 		struct cert_as_range range; /* range */
+		uint32_t id; /* singular identifier */
 	};
 };
 
@@ -102,8 +112,8 @@ struct cert_ip {
 	unsigned char		min[16]; /* full range minimum */
 	unsigned char		max[16]; /* full range maximum */
 	union {
-		struct ip_addr ip; /* singular address */
 		struct ip_addr_range range; /* range */
+		struct ip_addr ip; /* singular address */
 	};
 };
 
@@ -127,13 +137,14 @@ struct cert {
 	struct cert_as	*ases;	/* list of AS numbers and ranges */
 	size_t		 num_ases;
 	int		 talid; /* cert is covered by which TAL */
+	int		 issuerid; /* certid of the issuer */
 	int		 certid;
 	unsigned int	 repoid; /* repository of this cert file */
 	char		*path; /* filename without .rrdp and .rsync prefix */
 	char		*repo; /* CA repository (rsync:// uri) */
 	char		*mft; /* manifest (rsync:// uri) */
 	char		*notify; /* RRDP notify (https:// uri) */
-	char		*crl; /* CRL location (rsync:// or NULL) */
+	char		*crldp; /* CRL distribution point (rsync:// or NULL) */
 	char		*signedobj; /* rsync access location for EE certs. */
 	char		*aia; /* AIA (or NULL, for trust anchor) */
 	char		*aki; /* AKI (or NULL, for trust anchor) */
@@ -148,25 +159,42 @@ struct cert {
 };
 
 /*
- * Non-functional CA tree element.
- * Initially all CA and TA certs are added to this tree.
- * They are removed once they are the issuer of a valid mft.
+ * CA tree element.
  */
-struct nonfunc_ca {
-	RB_ENTRY(nonfunc_ca)	 entry;
+struct ca {
+	RB_ENTRY(ca)		 entry;
+	struct ca		*issuer;
+	char			*aki;
+	char			*ski;
 	char			*location;
 	char			*carepo;
 	char			*mfturi;
-	char			*ski;
+	char			*baseuri;
+	char			*notify;
 	int			 certid;
+	unsigned int		 repoid;
 	int			 talid;
+	enum cert_purpose	 purpose;
+	int			 bad;
+
+	/* non-functional CA handling */
+	int			 nonfunc;
+	time_t			 since;
+	time_t			 last_attempt;
+	unsigned int		 attempts;
+	int			 defer;
+
+	/* CA confirmation */
+	int			 confirmed;
+	int			 confirmed_in_last_run;
+	time_t			 confirmed_since;
 };
 
 /*
- * Tree of nonfunc CAs, sorted by certid.
+ * Tree of CAs, sorted by certid.
  */
-RB_HEAD(nca_tree, nonfunc_ca);
-RB_PROTOTYPE(nca_tree, nonfunc_ca, entry, ncacmp);
+RB_HEAD(ca_tree, ca);
+RB_PROTOTYPE(ca_tree, ca, entry, certidcmp);
 
 /*
  * The TAL file conforms to RFC 8630.
@@ -211,6 +239,20 @@ enum location {
 	DIR_VALID,
 };
 
+struct signed_obj {
+	enum rtype rtype;
+
+	void *(*new)(size_t, time_t);
+	void (*free)(void *);
+	int (*cert_info)(const char *, void *, const struct cert *);
+	int (*parse_econtent)(const char *, void *, const uint8_t *, size_t);
+	int (*parse_detached)(const char *, void *, BIO *, char *, size_t,
+	    uint8_t **, size_t *);
+	int (*validate)(const char *, void *, struct cert *);
+
+	const ASN1_OBJECT *(*oid)(void);
+};
+
 /*
  * Files specified in an MFT have their bodies hashed with SHA256.
  */
@@ -232,6 +274,7 @@ struct mft {
 	char		*seqnum; /* manifestNumber */
 	char		*aki; /* AKI */
 	char		*sia; /* SIA signedObject */
+	char		*crldp; /* full canonical path rsync://... */
 	char		*crl; /* CRL file name */
 	unsigned char	 mfthash[SHA256_DIGEST_LENGTH];
 	size_t		 mftsize;
@@ -241,23 +284,22 @@ struct mft {
 	time_t		 nextupdate; /* from the eContent */
 	time_t		 expires; /* when the signature path expires */
 	size_t		 filesz; /* number of filenames */
+	size_t		 work_items; /* number of files to validate */
 	unsigned int	 repoid;
 	int		 talid;
-	int		 certid;
+	int		 issuerid; /* certid of the issuer */
 	int		 seqnum_gap; /* was there a gap compared to prev mft? */
 };
 
 /*
  * An IP address prefix for a given ROA.
  * This encodes the maximum length, AFI (v6/v4), and address.
- * FIXME: are the min/max necessary or just used in one place?
  */
 struct roa_ip {
 	enum afi	 afi; /* AFI value */
 	struct ip_addr	 addr; /* the address prefix itself */
-	unsigned char	 min[16]; /* full range minimum */
-	unsigned char	 max[16]; /* full range maximum */
-	unsigned char	 maxlength; /* max length or zero */
+	unsigned char	 maxlength; /* maxLength if present or prefix length */
+	unsigned char    superfluous; /* maxLength SHOULD NOT be encoded */
 };
 
 /*
@@ -269,7 +311,9 @@ struct roa {
 	struct roa_ip	*ips;	/* IP prefixes */
 	size_t		 num_ips;
 	int		 talid; /* ROAs are covered by which TAL */
+	int		 issuerid; /* certid of the issuer */
 	int		 valid; /* validated resources */
+	int		 noncanonical; /* ips not ordered per RFC 9582, 4.3.3 */
 	time_t		 signtime; /* CMS signing-time attribute */
 	time_t		 expires; /* when the signature path expires */
 };
@@ -284,6 +328,7 @@ struct rscfile {
  */
 struct rsc {
 	int		 talid; /* RSC covered by what TAL */
+			 /* No issuerid. RSC aren't distributed through repos */
 	int		 valid; /* eContent resources covered by EE's 3779? */
 	struct cert_ip	*ips;	/* IP prefixes */
 	size_t		 num_ips;
@@ -312,6 +357,7 @@ struct spl {
 	struct spl_pfx	*prefixes;
 	size_t		 num_prefixes;
 	int		 talid;
+	int		 issuerid; /* certid of the issuer */
 	time_t		 signtime; /* CMS signing-time attribute */
 	time_t		 expires; /* when the certification path expires */
 	int		 valid;
@@ -335,6 +381,7 @@ struct takey {
  */
 struct tak {
 	int		 talid; /* TAK covered by what TAL */
+			 /* No issuerid. The issuer is the TA itself. */
 	struct takey	*current;
 	struct takey	*predecessor;
 	struct takey	*successor;
@@ -348,6 +395,7 @@ struct tak {
 struct aspa {
 	int			 valid; /* contained in issuer auth */
 	int			 talid; /* TAL the ASPA is chained up to */
+	int			 issuerid; /* certid of the issuer */
 	uint32_t		 custasid; /* the customerASID */
 	uint32_t		*providers; /* the providers */
 	size_t			 num_providers;
@@ -389,6 +437,7 @@ struct vrp {
 	int		talid; /* covered by which TAL */
 	unsigned int	repoid;
 };
+
 /*
  * Tree of VRP sorted by afi, addr, maxlength and asid
  */
@@ -408,7 +457,9 @@ struct vsp {
 	time_t		 expires;
 	int		 talid;
 	unsigned int	 repoid;
+	int		 overflowed;
 };
+
 /*
  * Tree of VSP sorted by asid
  */
@@ -426,6 +477,7 @@ struct brk {
 	char		*pubkey; /* Subject Public Key Info */
 	time_t		 expires; /* transitive expiry moment */
 };
+
 /*
  * Tree of BRK sorted by asid
  */
@@ -487,7 +539,7 @@ struct validation_data {
 	struct brk_tree	brks;
 	struct vap_tree	vaps;
 	struct vsp_tree	vsps;
-	struct nca_tree ncas;
+	struct ca_tree cas;
 	struct ccr ccr;
 };
 
@@ -498,10 +550,12 @@ struct crl {
 	RB_ENTRY(crl)	 entry;
 	char		*aki;
 	char		*mftpath;
+	char		*mftcrldp;
 	X509_CRL	*x509_crl;
 	time_t		 thisupdate;	/* do not use before */
 	time_t		 nextupdate;	/* do not use after */
 };
+
 /*
  * Tree of CRLs sorted by uri
  */
@@ -519,6 +573,7 @@ struct auth {
 	int		 any_inherits;
 	int		 depth;
 };
+
 /*
  * Tree of auth sorted by ski
  */
@@ -526,7 +581,7 @@ RB_HEAD(auth_tree, auth);
 
 struct auth	*auth_find(struct auth_tree *, int);
 struct auth	*auth_insert(const char *, struct auth_tree *, struct cert *,
-		    struct auth *);
+		    struct auth *, struct crl *);
 
 enum http_result {
 	HTTP_FAILED,	/* anything else */
@@ -577,14 +632,21 @@ enum publish_type {
  */
 struct entity {
 	TAILQ_ENTRY(entity) entries;
-	char		*path;		/* path relative to repository */
-	char		*file;		/* filename or valid repo path */
-	char		*mftaki;	/* expected AKI (taken from Manifest) */
-	unsigned char	*data;		/* optional data blob */
-	size_t		 datasz;	/* length of optional data blob */
+	union {
+		struct {
+			char		*file;		/* filename */
+			char		*mftaki;	/* expected AKI */
+			unsigned char	*data;		/* optional data blob */
+			size_t		 datasz;	/* data blob length */
+			int		 talid;		/* tal identifier */
+			int		 certid;
+		};
+		struct {
+			char		*validpath;
+			char		*tmppath;
+		};
+	};
 	unsigned int	 repoid;	/* repository identifier */
-	int		 talid;		/* tal identifier */
-	int		 certid;
 	enum rtype	 type;		/* type of entity (not RTYPE_EOF) */
 	enum location	 location;	/* which directory the file lives in */
 };
@@ -599,16 +661,14 @@ enum stype {
 	STYPE_UNIQUE,
 	STYPE_DEC_UNIQUE,
 	STYPE_PROVIDERS,
+	STYPE_DEC_PROVIDERS,
 	STYPE_OVERFLOW,
 	STYPE_SEQNUM_GAP,
-	STYPE_FUNC,
-	STYPE_NONFUNC,
 };
 
 struct repo;
 struct filepath;
 RB_HEAD(filepath_tree, filepath);
-
 
 /*
  * Statistics collected during run-time.
@@ -617,6 +677,9 @@ struct repotalstats {
 	uint32_t	 certs; /* certificates */
 	uint32_t	 certs_fail; /* invalid certificate */
 	uint32_t	 certs_nonfunc; /* non-functional CA certificates */
+	uint32_t	 certs_nonfunc_deferred;
+	uint32_t	 certs_unconfirmed;
+	uint32_t	 certs_bad;
 	uint32_t	 mfts; /* total number of manifests */
 	uint32_t	 mfts_gap; /* manifests with sequence gaps */
 	uint32_t	 mfts_fail; /* failing syntactic parse */
@@ -698,6 +761,7 @@ extern int filemode;
 extern int excludeaspa;
 extern int experimental;
 extern int excludeas0;
+extern int retry_all_ncas;
 extern const char *tals[];
 extern const char *taldescs[];
 extern unsigned int talrepocnt[];
@@ -716,7 +780,8 @@ void		 cert_free(struct cert *);
 void		 auth_tree_free(struct auth_tree *);
 struct cert	*cert_parse_ca_or_brk(const char *, const unsigned char *,
 		    size_t);
-struct cert	*cert_parse_ee_cert(const char *, int, X509 *);
+struct cert	*cert_parse_ee_cert(const char *, int, const unsigned char *,
+		    size_t);
 struct cert	*cert_parse_ta(const char *, const unsigned char *, size_t,
 		    const unsigned char *, size_t);
 struct cert	*cert_parse_filemode(const char *, const unsigned char *,
@@ -724,53 +789,61 @@ struct cert	*cert_parse_filemode(const char *, const unsigned char *,
 struct cert	*ta_validate(const char *, struct cert *, const unsigned char *,
 		    size_t);
 struct cert	*cert_read(struct ibuf *);
+int		 cert_any_inherits(const struct cert *);
+int		 cert_inherits(const struct cert *);
+int		 cert_has_one_as(const struct cert *);
 void		 cert_insert_brks(struct brk_tree *, struct cert *);
-void		 cert_insert_nca(struct nca_tree *, const struct cert *,
-		    struct repo *);
-void		 cert_remove_nca(struct nca_tree *, int, struct repo *);
+
+void		 nca_history_load(void);
+void		 nca_history_save(struct ca_tree *, time_t);
+int		 nca_skip_sync(struct ca *);
+void		 ca_clear_nonfunc(struct ca_tree *, int);
+
+void		 ca_state_load(void);
+void		 ca_state_save(struct ca_tree *, time_t);
+struct ca	*ca_tree_insert_cert(struct ca_tree *, const struct cert *);
+int		 ca_confirmed_in_last_run(struct ca_tree *, const struct cert *);
+void		 ca_set_confirmed(struct ca_tree *, int);
+int		 ca_is_bad(struct ca_tree *, int);
+void		 carepo_tree_free(void);
+void		 carepo_increment(const struct cert *);
+unsigned int	 carepo_get_count(const struct cert *);
 
 enum rtype	 rtype_from_file_extension(const char *);
 void		 mft_buffer(struct ibuf *, const struct mft *);
 void		 mft_free(struct mft *);
-struct mft	*mft_parse(struct cert **, const char *, int,
-		    const unsigned char *, size_t);
+const struct signed_obj *mft_obj(void);
 struct mft	*mft_read(struct ibuf *);
 int		 mft_compare_issued(const struct mft *, const struct mft *);
 int		 mft_compare_seqnum(const struct mft *, const struct mft *);
-int		 mft_seqnum_gap_present(const struct mft *, const struct mft *,
-		    BN_CTX *);
+int		 mft_seqnum_gap_present(const struct mft *, const struct mft *);
 
 void		 roa_buffer(struct ibuf *, const struct roa *);
 void		 roa_free(struct roa *);
-struct roa	*roa_parse(struct cert **, const char *, int,
-		    const unsigned char *, size_t);
+const struct signed_obj *roa_obj(void);
 struct roa	*roa_read(struct ibuf *);
 void		 roa_insert_vrps(struct vrp_tree *, struct roa *,
 		    struct repo *);
 
 void		 spl_buffer(struct ibuf *, const struct spl *);
 void		 spl_free(struct spl *);
-struct spl	*spl_parse(struct cert **, const char *, int,
-		    const unsigned char *, size_t);
+const struct signed_obj *spl_obj(void);
 struct spl	*spl_read(struct ibuf *);
-void		 spl_insert_vsps(struct vsp_tree *, struct spl *,
+void		 spl_insert_vsps(const char *, struct vsp_tree *, struct spl *,
 		    struct repo *);
 
 void		 rsc_free(struct rsc *);
-struct rsc	*rsc_parse(struct cert **, const char *, int,
-		    const unsigned char *, size_t);
+const struct signed_obj *rsc_obj(void);
 
 void		 takey_free(struct takey *);
 void		 tak_free(struct tak *);
-struct tak	*tak_parse(struct cert **, const char *, int,
-		    const unsigned char *, size_t);
+const struct signed_obj *tak_obj(void);
 
 void		 aspa_buffer(struct ibuf *, const struct aspa *);
 void		 aspa_free(struct aspa *);
 void		 aspa_insert_vaps(char *, struct vap_tree *, struct aspa *,
 		    struct repo *);
-struct aspa	*aspa_parse(struct cert **, const char *, int,
-		    const unsigned char *, size_t);
+const struct signed_obj *aspa_obj(void);
 struct aspa	*aspa_read(struct ibuf *);
 
 /* crl.c */
@@ -782,26 +855,23 @@ void		 crl_tree_free(struct crl_tree *);
 
 /* Validation of our objects. */
 
-int		 valid_cert(const char *, struct auth *, const struct cert *);
-int		 valid_roa(const char *, struct cert *, struct roa *);
 int		 valid_filehash(int, const char *, size_t);
 int		 valid_hash(unsigned char *, size_t, const char *, size_t);
 int		 valid_filename(const char *, size_t);
 int		 valid_uri(const char *, size_t, const char *);
 int		 valid_origin(const char *, const char *);
-int		 valid_x509(char *, X509_STORE_CTX *, X509 *, struct auth *,
-		    struct crl *, const char **);
+int		 valid_cert(char *, X509_STORE_CTX *, struct cert *,
+		    struct auth *, struct crl *, const char **);
 int		 valid_rsc(const char *, struct cert *, struct rsc *);
 int		 valid_econtent_version(const char *, const ASN1_INTEGER *,
 		    uint64_t);
-int		 valid_aspa(const char *, struct cert *, struct aspa *);
 int		 valid_uuid(const char *);
-int		 valid_spl(const char *, struct cert *, struct spl *);
 
 /* Working with CMS. */
-unsigned char	*cms_parse_validate(struct cert **, const char *, int,
-		    const unsigned char *, size_t, const ASN1_OBJECT *,
-		    size_t *, time_t *);
+void		*signed_object_parse(struct cert **, const char *, enum rtype,
+		    int, const unsigned char *, size_t);
+enum rtype	 cms_rtype_from_der(const char *, const unsigned char *,
+		    size_t);
 
 /* Work with RFC 3779 IP addresses, prefixes, ranges. */
 
@@ -816,7 +886,6 @@ int		 ip_addr_check_overlap(const struct cert_ip *,
 int		 ip_addr_check_covered(enum afi, const unsigned char *,
 		    const unsigned char *, const struct cert_ip *, size_t);
 int		 ip_cert_compose_ranges(struct cert_ip *);
-void		 ip_roa_compose_ranges(struct roa_ip *);
 void		 ip_warn(const char *, const char *, const struct cert_ip *);
 
 int		 sbgp_addr(const char *, struct cert_ip *, size_t *,
@@ -851,6 +920,9 @@ void		 constraints_parse(void);
 int		 constraints_validate(const char *, const struct cert *);
 
 /* Parser-specific */
+struct entity	*entity_new(const char *, enum rtype, enum location,
+		    unsigned int, unsigned char *, size_t, int, int,
+		    const char *);
 void		 entity_free(struct entity *);
 void		 entity_read_req(struct ibuf *, struct entity *);
 void		 entityq_flush(struct entityq *, struct repo *);
@@ -859,7 +931,7 @@ void		 proc_filemode(int) __attribute__((noreturn));
 
 /* Rsync-specific. */
 
-int		 rsync_base_uri(const char *, char **);
+int		 rsync_base_uri(const char *, size_t, char **);
 void		 proc_rsync(char *, char *, int) __attribute__((noreturn));
 
 /* HTTP and RRDP processes. */
@@ -890,11 +962,12 @@ struct repo	*ta_lookup(int, struct tal *);
 struct repo	*repo_lookup(int, const char *, const char *);
 struct repo	*repo_byid(unsigned int);
 int		 repo_queued(struct repo *, struct entity *);
-void		 repo_printinfo(size_t);
+void		 repo_printinfo(size_t, size_t);
 void		 repo_cleanup(struct filepath_tree *, int);
 int		 repo_check_timeout(int);
 void		 repostats_new_files_inc(struct repo *, const char *);
 void		 repo_stat_inc(struct repo *, int, enum rtype, enum stype);
+void		 repo_stat_count_ca(struct ca *);
 void		 repo_tal_stats_collect(void (*)(const struct repo *,
 		    const struct repotalstats *, void *), int, void *);
 void		 repo_stats_collect(void (*)(const struct repo *,
@@ -914,7 +987,6 @@ void		 rrdp_fetch(unsigned int, const char *, const char *,
 void		 rrdp_abort(unsigned int);
 void		 rrdp_http_done(unsigned int, enum http_result, const char *);
 
-
 /* File loading and decompression functions. */
 unsigned char	*load_file(const char *, size_t *);
 unsigned char	*inflate_buffer(uint8_t *, size_t, size_t *);
@@ -923,11 +995,9 @@ unsigned char	*inflate_buffer(uint8_t *, size_t, size_t *);
 int		 base64_decode_len(size_t, size_t *);
 int		 base64_decode(const unsigned char *, size_t,
 		    unsigned char **, size_t *);
-int		 base64_encode_len(size_t, size_t *);
-int		 base64_encode(const unsigned char *, size_t, char **);
+void		 base64_encode(const unsigned char *, size_t, char **);
 char		*hex_encode(const unsigned char *, size_t);
 int		 hex_decode(const char *, char *, size_t);
-
 
 /* Functions for moving data between processes. */
 
@@ -956,20 +1026,19 @@ char		*x509_convert_seqnum(const char *, const char *,
 		    const ASN1_INTEGER *);
 int		 x509_valid_seqnum(const char *, const char *,
 		    const ASN1_INTEGER *);
+int		 x509_valid_serial(const char *, const char *,
+		    const ASN1_INTEGER *);
 int		 x509_check_tbs_sigalg(const char *, const X509_ALGOR *);
 int		 x509_location(const char *, const char *, GENERAL_NAME *,
 		    char **);
-int		 x509_inherits(X509 *);
-int		 x509_any_inherits(X509 *);
 int		 x509_valid_subject_name(const char *, const X509_NAME *);
 int		 x509_valid_issuer_name(const char *, const X509_NAME *);
-time_t		 x509_find_expires(time_t, struct auth *, struct crl_tree *);
+time_t		 x509_find_expires(time_t, struct auth *, struct crl *);
 
 /* printers */
 char		*nid2str(int);
 const char	*purpose2str(enum cert_purpose);
 char		*time2str(time_t);
-void		 x509_print(const X509 *);
 void		 tal_print(const struct tal *);
 void		 cert_print(const struct cert *);
 void		 crl_print(const struct crl *);
@@ -980,9 +1049,10 @@ void		 aspa_print(const struct cert *, const struct aspa *);
 void		 tak_print(const struct cert *, const struct tak *);
 void		 spl_print(const struct cert *, const struct spl *);
 
-/* Missing RFC 3779 API */
-IPAddrBlocks *IPAddrBlocks_new(void);
-void IPAddrBlocks_free(IPAddrBlocks *);
+/* RTRx */
+
+void		 rtrx_connect(void);
+void		 rtrx_close(void);
 
 /* Output! */
 
@@ -993,8 +1063,9 @@ extern int	 outformats;
 #define FORMAT_JSON	0x08
 #define FORMAT_OMETRIC	0x10
 #define FORMAT_CCR	0x20
+#define FORMAT_RTRX	0x40
 
-int		 outputfiles(struct validation_data *, struct stats *);
+int		 outputfiles(struct validation_data *, struct stats *, int);
 int		 outputheader(FILE *, struct validation_data *, struct stats *);
 int		 output_bgpd(FILE *, struct validation_data *, struct stats *);
 int		 output_bird(FILE *, struct validation_data *, struct stats *);
@@ -1003,6 +1074,7 @@ int		 output_csv(FILE *, struct validation_data *, struct stats *);
 int		 output_json(FILE *, struct validation_data *, struct stats *);
 int		 output_ometric(FILE *, struct validation_data *,
 		    struct stats *);
+int		 output_rtrx(FILE *, struct validation_data *, struct stats *);
 
 /*
  * Canonical Cache Representation
@@ -1015,6 +1087,9 @@ void ccr_insert_roa(struct ccr_vrp_tree *, const struct roa *);
 void ccr_insert_tas(struct ccr_tas_tree *, const struct cert *);
 void ccr_insert_mft_sub(struct ccr_mft_tree *, const struct cert *);
 void serialize_ccr_content(struct validation_data *);
+
+/* ASN.1 helpers */
+int	copy_asn1_string(const ASN1_STRING *,  unsigned char *, size_t);
 
 void		 logx(const char *fmt, ...)
 		    __attribute__((format(printf, 1, 2)));
@@ -1048,7 +1123,7 @@ int	mkpathat(int, const char *);
 
 /* Min/Max acceptable file size */
 #define MIN_FILE_SIZE		100
-#define MAX_FILE_SIZE		8000000
+#define MAX_FILE_SIZE		4000000
 
 /* Maximum number of FileNameAndHash entries per RSC checklist. */
 #define MAX_CHECKLIST_ENTRIES	100000
@@ -1081,6 +1156,8 @@ int	mkpathat(int, const char *);
 /* Maximum number of delegated hosting locations (repositories) for each TAL. */
 #define MAX_REPO_PER_TAL	1000
 
+#define MAX_CA_PER_CAREPO	20
+
 #define HTTP_PROTO		"http://"
 #define HTTP_PROTO_LEN		(sizeof(HTTP_PROTO) - 1)
 #define HTTPS_PROTO		"https://"
@@ -1088,8 +1165,15 @@ int	mkpathat(int, const char *);
 #define RSYNC_PROTO		"rsync://"
 #define RSYNC_PROTO_LEN		(sizeof(RSYNC_PROTO) - 1)
 
+#define CA_STATE		".ca_state"
+#define NCA_HISTORY		".nca_history"
+
 /* Compat helpers for OpenSSL < 4 and LibreSSL. */
 int	ASN1_BIT_STRING_get_length(const ASN1_BIT_STRING *, size_t *, int *);
 int	ASN1_BIT_STRING_set1(ASN1_BIT_STRING *, const uint8_t *, size_t, int);
+
+/* Missing RFC 3779 API, needed for OpenSSL < 4.1 and LibreSSL */
+IPAddrBlocks *IPAddrBlocks_new(void);
+void IPAddrBlocks_free(IPAddrBlocks *);
 
 #endif /* ! EXTERN_H */

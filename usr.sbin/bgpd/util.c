@@ -1,4 +1,4 @@
-/*	$OpenBSD: util.c,v 1.102 2026/05/14 11:32:52 claudio Exp $ */
+/*	$OpenBSD: util.c,v 1.106 2026/11/23 12:31:49 claudio Exp $ */
 
 /*
  * Copyright (c) 2006 Claudio Jeker <claudio@openbsd.org>
@@ -273,7 +273,7 @@ log_aspa(struct aspa_set *aspa)
 	uint32_t i;
 
 	/* include enough space for header and trailer */
-	if ((uint64_t)aspa->num > (SIZE_MAX / sizeof(asbuf) - 72))
+	if (aspa->num > MAX_ASPA_SPAS_COUNT)
 		goto fail;
 	needed = aspa->num * sizeof(asbuf) + 72;
 	if (needed > len) {
@@ -318,8 +318,12 @@ log_aspath_error(int error)
 		return "unknown segment type";
 	case AS_ERR_BAD:
 		return "invalid encoding";
-	case AS_ERR_SOFT:
-		return "soft failure";
+	case AS_ERR_ASZERO:
+		return "embedded AS 0";
+	case AS_ERR_ASSET:
+		return "embedded AS_SET";
+	case AS_ERR_CONFED:
+		return "embedded confederations";
 	case AS_ERR_MAX:
 		return "too large";
 	default:
@@ -354,6 +358,16 @@ log_rtr_error(enum rtr_error err)
 		return "Duplicate Announcement Received";
 	case UNEXP_PROTOCOL_VERS:
 		return "Unexpected Protocol Version";
+	case ASPA_LIST_ERR:
+		return "ASPA Provider List Error";
+	case TRANSPORT_ERR:
+		return "Transport Error";
+	case ORDERING_ERR:
+		return "Ordering Error";
+	case CACHE_RESTART:
+		return "Cache Restart";
+	case CACHE_SHUTDOWN:
+		return "Cache Shutdown";
 	default:
 		snprintf(buf, sizeof(buf), "unknown %u", err);
 		return buf;
@@ -603,13 +617,13 @@ aspath_verify(struct ibuf *in, int as4byte, int permit_set)
 		 * bgp session running.
 		 */
 		if (seg_type == AS_CONFED_SEQUENCE || seg_type == AS_CONFED_SET)
-			error = AS_ERR_SOFT;
+			error = AS_ERR_CONFED;
 		/*
 		 * If AS_SET filtering (RFC6472) is on, error out on AS_SET
 		 * as well.
 		 */
 		if (!permit_set && seg_type == AS_SET)
-			error = AS_ERR_SOFT;
+			error = AS_ERR_ASSET;
 		if (seg_type != AS_SET && seg_type != AS_SEQUENCE &&
 		    seg_type != AS_CONFED_SEQUENCE &&
 		    seg_type != AS_CONFED_SET) {
@@ -635,7 +649,7 @@ aspath_verify(struct ibuf *in, int as4byte, int permit_set)
 				as = tmp;
 			}
 			if (as == 0)
-				error = AS_ERR_SOFT;
+				error = AS_ERR_ASZERO;
 
 			count++;
 		}
@@ -1354,4 +1368,11 @@ bin_of_adjout_prefixes(unsigned int count)
 {
 	/* 1, 2, 3, 4, 6, 8, 12, 16, 24, ... */
 	return bin_of(count, 1, 1);
+}
+
+unsigned int
+bin_of_sets(unsigned int count)
+{
+	/* 4, 8, 12, ... 60, 64, 72, 80, ... */
+	return bin_of(count, 5, 3);
 }

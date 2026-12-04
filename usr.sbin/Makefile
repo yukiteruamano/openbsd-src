@@ -1,11 +1,11 @@
-#	$OpenBSD: Makefile,v 1.217 2025/05/07 03:02:55 dlg Exp $
+#	$OpenBSD: Makefile,v 1.219 2026/10/21 01:56:14 deraadt Exp $
 
 .include <bsd.own.mk>
 
 SUBDIR=	ac accton acme-client acpidump adduser amd apm apmd arp authpf \
 	bgpctl bgpd bgplgd bpflogd btrace chroot config cron crunchgen \
-	dev_mkdb dhcp6leasectl dhcpd dhcpleasectl dhcrelay dhcrelay6 \
-	dvmrpctl dvmrpd \
+	dbupdate dev_mkdb dhcp6leasectl dhcpd dhcpleasectl dhcrelay \
+	dhcrelay6 dvmrpctl dvmrpd \
 	edquota eeprom eigrpd eigrpctl fdformat ftp-proxy fw_update gpioctl \
 	hostapd hostctl hotplugd httpd identd ifstated ikectl inetd \
 	installboot iostat iscsictl iscsid kgmon kvm_mkdb ldapd ldapctl \
@@ -17,7 +17,7 @@ SUBDIR=	ac accton acme-client acpidump adduser amd apm apmd arp authpf \
 	quot quotaon ractl rad radiusctl radiusd rarpd rbootd \
 	rcctl rdate rdsetroot relayctl relayd repquota ripctl ripd \
 	rmt route6d rpc.bootparamd rpc.lockd rpc.statd rpki-client \
-	sa sasyncd sensorsd slaacctl slowcgi smtpd \
+	rtrctl rtrd sa sasyncd sensorsd slaacctl slowcgi smtpd \
 	snmpd spamdb syslogc syslogd sysmerge syspatch sysupgrade \
 	tcpdrop tcpdump tftp-proxy tftpd tokenadm tokeninit traceroute \
 	trpt unbound unwindctl usbdevs user vmd vmctl vipw \

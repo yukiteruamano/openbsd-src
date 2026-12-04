@@ -1,4 +1,4 @@
-/*	$OpenBSD: rde_adjout.c,v 1.20 2026/05/28 09:10:22 claudio Exp $ */
+/*	$OpenBSD: rde_adjout.c,v 1.23 2026/12/03 13:58:14 claudio Exp $ */
 
 /*
  * Copyright (c) 2003, 2004, 2025 Claudio Jeker <claudio@openbsd.org>
@@ -412,8 +412,6 @@ static void	 adjout_prefix_unlink(struct adjout_prefix *,
 
 static struct adjout_prefix	*adjout_prefix_alloc(struct pt_entry *,
 				    uint32_t);
-static void			 adjout_prefix_free(struct pt_entry *,
-				    struct adjout_prefix *);
 
 static inline uint32_t
 adjout_prefix_index(struct pt_entry *pte, struct adjout_prefix *p)
@@ -518,11 +516,12 @@ adjout_prefix_next(struct pt_entry *pte, uint32_t bid,
 
 /*
  * Put a prefix from the Adj-RIB-Out onto the update queue.
+ * If force_send is set, ensure an UPDATE is sent in any case to the peer.
  */
 void
 adjout_prefix_update(struct adjout_prefix *p, struct rde_peer *peer,
     struct filterstate *state, struct pt_entry *pte, uint32_t path_id_tx,
-    int force_update)
+    int force_send)
 {
 	struct adjout_attr *attrs;
 
@@ -544,7 +543,7 @@ adjout_prefix_update(struct adjout_prefix *p, struct rde_peer *peer,
 		    attrs->communities) &&
 		    path_equal(&state->aspath, attrs->aspath)) {
 			/* nothing changed */
-			if (force_update && peer_is_up(peer))
+			if (force_send && peer_is_up(peer))
 				pend_prefix_add(peer, attrs, pte, path_id_tx);
 			return;
 		}
@@ -565,15 +564,16 @@ adjout_prefix_update(struct adjout_prefix *p, struct rde_peer *peer,
 /*
  * Withdraw a prefix from the Adj-RIB-Out, this unlinks the aspath but leaves
  * the prefix in the RIB linked to the peer withdraw list.
+ * If skip_send is set there is no need to send a withdraw to the peer.
  */
 void
 adjout_prefix_withdraw(struct rde_peer *peer, struct pt_entry *pte,
-    struct adjout_prefix *p)
+    struct adjout_prefix *p, int skip_send)
 {
 	if (bitmap_test(&p->peermap, peer->adjout_bid) == 0)
 		fatalx("%s: king bula is unhappy", __func__);
 
-	if (peer_is_up(peer))
+	if (peer_is_up(peer) && !skip_send)
 		pend_prefix_add(peer, NULL, pte, p->path_id_tx);
 
 	adjout_prefix_unlink(p, pte, peer);
@@ -644,10 +644,11 @@ adjout_prefix_dump_r(struct rib_context *ctx)
 			ctx->ctx_pt = pt_ref(pte);
 			return;
 		}
-		p = adjout_prefix_first(pte, adjout_bid);
-		if (p == NULL)
-			continue;
-		ctx->ctx_prefix_call(pte, p, adjout_bid, ctx->ctx_arg);
+		for (p = adjout_prefix_first(pte, adjout_bid);
+		    p != NULL;
+		    p = adjout_prefix_next(pte, adjout_bid, p))
+			ctx->ctx_prefix_call(pte, p, adjout_bid, ctx->ctx_arg);
+		adjout_prefix_collect(pte);
 	}
 
  done:
@@ -743,6 +744,17 @@ adjout_prefix_link(struct pt_entry *pte, struct rde_peer *peer,
 		fatal(__func__);
 }
 
+static inline void
+adjout_prefix_destroy(struct adjout_prefix *p)
+{
+	/* destroy all references to other objects */
+	if (p->attrs != NULL)
+		adjout_attr_unref(p->attrs);
+	p->attrs = NULL;
+
+	bitmap_reset(&p->peermap);
+}
+
 /*
  * Unlink a prefix from the different parent objects.
  */
@@ -752,12 +764,34 @@ adjout_prefix_unlink(struct adjout_prefix *p, struct pt_entry *pte,
 {
 	bitmap_clear(&p->peermap, peer->adjout_bid);
 	if (bitmap_empty(&p->peermap)) {
-		/* destroy all references to other objects */
-		adjout_attr_unref(p->attrs);
-		p->attrs = NULL;
-
-		adjout_prefix_free(pte, p);
+		adjout_prefix_destroy(p);
 	}
+}
+
+/* remove all tombstone entries from the pte adjout array */
+void
+adjout_prefix_collect(struct pt_entry *pte)
+{
+	uint32_t i, j;
+
+	/* collect all tombstones and shift array forward */
+	for (i = 0, j = 0; i + j < pte->adjoutlen; i++) {
+		for (; i + j < pte->adjoutlen; j++) {
+			if (pte->adjout[i + j].attrs != NULL)
+				break;
+			adjout_prefix_destroy(&pte->adjout[i + j]);
+		}
+		if (i + j == pte->adjoutlen)
+			break;
+		pte->adjout[i] = pte->adjout[i + j];
+	}
+
+	/* TODO shrink array if X% empty */
+	if (i < pte->adjoutlen)
+		memset(&pte->adjout[i], 0, sizeof(pte->adjout[0]) * j);
+	pte->adjoutlen = i;
+
+	rdemem.adjout_prefix_cnt -= j;
 }
 
 static void
@@ -775,6 +809,23 @@ adjout_prefix_resize(struct pt_entry *pte)
 	memset(&new[avail], 0, sizeof(*new) * (newlen - avail));
 	pte->adjout = new;
 	pte->adjoutavail = newlen;
+}
+
+void
+adjout_prefix_free(struct pt_entry *pte)
+{
+	if (pte->adjoutlen != 0) {
+		uint32_t i;
+
+		log_warnx("freeing prefix with a busy adjout, this is bad");
+		for (i = 0; i < pte->adjoutlen; i++)
+			adjout_prefix_destroy(&pte->adjout[i]);
+		rdemem.adjout_prefix_cnt -= pte->adjoutlen;
+		pte->adjoutlen = 0;
+	}
+		
+	rdemem.adjout_prefix_size -= pte->adjoutavail * sizeof(pte->adjout[0]);
+	free(pte->adjout);
 }
 
 /*
@@ -809,27 +860,6 @@ adjout_prefix_alloc(struct pt_entry *pte, uint32_t path_id_tx)
 	pte->adjoutlen++;
 	rdemem.adjout_prefix_cnt++;
 	return p;
-}
-
-/* remove an entry from the pte adjout array */
-static void
-adjout_prefix_free(struct pt_entry *pte, struct adjout_prefix *p)
-{
-	uint32_t i, idx;
-
-	bitmap_reset(&p->peermap);
-
-	idx = adjout_prefix_index(pte, p);
-	for (i = idx + 1; i < pte->adjoutlen; i++)
-		pte->adjout[i - 1] = pte->adjout[i];
-
-	p = &pte->adjout[pte->adjoutlen - 1];
-	memset(p, 0, sizeof(*p));
-	pte->adjoutlen--;
-
-	/* TODO shrink array if X% empty */
-
-	rdemem.adjout_prefix_cnt--;
 }
 
 void

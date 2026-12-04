@@ -1,4 +1,4 @@
-/*      $OpenBSD: ip_divert.c,v 1.107 2025/07/08 00:47:41 jsg Exp $ */
+/*      $OpenBSD: ip_divert.c,v 1.109 2026/11/12 13:59:44 henning Exp $ */
 
 /*
  * Copyright (c) 2009 Michele Marchetto <michele@openbsd.org>
@@ -126,7 +126,7 @@ divert_output(struct inpcb *inp, struct mbuf *m, struct mbuf *nam,
 		goto fail;
 	}
 
-	m->m_pkthdr.pf.flags |= PF_TAG_DIVERTED_PACKET;
+	m->m_pkthdr.pf.flags |= PF_FLAG_DIVERTED_PACKET;
 
 	if (dir == PF_IN) {
 		struct rtentry *rt;
@@ -178,6 +178,7 @@ divert_packet(struct mbuf *m, int dir, u_int16_t divert_port)
 	struct inpcb *inp = NULL;
 	struct socket *so;
 	struct sockaddr_in sin;
+	u_int rdomain;
 
 	divstat_inc(divs_ipackets);
 
@@ -187,10 +188,13 @@ divert_packet(struct mbuf *m, int dir, u_int16_t divert_port)
 		goto bad;
 	}
 
+	rdomain = rtable_l2(m->m_pkthdr.ph_rtableid);
 	mtx_enter(&divbtable.inpt_mtx);
 	TAILQ_FOREACH(inp, &divbtable.inpt_queue, inp_queue) {
-		if (inp->inp_lport != divert_port)
+		if (inp->inp_lport != divert_port ||
+		    rtable_l2(inp->inp_rtableid) != rdomain) {
 			continue;
+		}
 		in_pcbref(inp);
 		break;
 	}

@@ -1,4 +1,4 @@
-/* $OpenBSD: agintc.c,v 1.65 2025/12/15 12:59:24 dlg Exp $ */
+/* $OpenBSD: agintc.c,v 1.68 2026/11/25 11:31:25 tobhe Exp $ */
 /*
  * Copyright (c) 2007, 2009, 2011, 2017 Dale Rahn <drahn@dalerahn.com>
  * Copyright (c) 2018 Mark Kettenis <kettenis@openbsd.org>
@@ -73,6 +73,7 @@
 #define  GICD_CTLR_ARE_NS		(1 << 4)
 #define  GICD_CTLR_DS			(1 << 6)
 #define GICD_TYPER		0x0004
+#define  GICD_TYPER_ESPI		(1 << 8)
 #define  GICD_TYPER_MBIS		(1 << 16)
 #define  GICD_TYPER_LPIS		(1 << 17)
 #define  GICD_TYPER_ITLINE_M		0x1f
@@ -134,6 +135,8 @@
 
 #define PPI_BASE		16
 #define SPI_BASE		32
+#define ESPI_BASE		4096
+#define ESPI_MAX		5119
 #define LPI_BASE		8192
 
 #define IRQ_TO_REG32(i)		(((i) >> 5) & 0x1f)
@@ -183,11 +186,12 @@ struct agintc_softc {
 	int			 sc_num_redist;
 	int			 sc_num_redist_regions;
 	struct agintc_dmamem	*sc_prop;
-	struct agintc_dmamem	*sc_pend;
+	struct agintc_dmamem	**sc_pend;
 	struct interrupt_controller sc_ic;
 	int			 sc_ipi_num; /* id for ipi */
 	int			 sc_ipi_reason[MAXCPUS]; /* cause of ipi */
 	void			*sc_ipi_irq; /* ipi irqhandle */
+	int			 sc_has_espi;
 };
 struct agintc_softc *agintc_sc;
 
@@ -197,6 +201,7 @@ struct intrhand {
 	void			*ih_arg;		/* arg for handler */
 	int			 ih_ipl;		/* IPL_* */
 	int			 ih_flags;
+	int			 ih_type;		/* trigger type */
 	int			 ih_irq;		/* IRQ number */
 	struct evcount		 ih_count;
 	char			*ih_name;
@@ -230,6 +235,8 @@ void		agintc_dmamem_free(bus_dma_tag_t, struct agintc_dmamem *);
 
 int		agintc_match(struct device *, void *, void *);
 void		agintc_attach(struct device *, struct device *, void *);
+int		agintc_activate(struct device *, int);
+void		agintc_restore(struct agintc_softc *);
 void		agintc_mbiinit(struct agintc_softc *, int, bus_addr_t);
 void		agintc_cpuinit(void);
 int		agintc_spllower(int);
@@ -270,7 +277,8 @@ void		agintc_msi_discard(struct agintc_lpi_info *);
 void		agintc_msi_inv(struct agintc_lpi_info *);
 
 const struct cfattach	agintc_ca = {
-	sizeof (struct agintc_softc), agintc_match, agintc_attach
+	sizeof (struct agintc_softc), agintc_match, agintc_attach,
+	NULL, agintc_activate
 };
 
 struct cfdriver agintc_cd = {
@@ -348,6 +356,37 @@ agintc_attach(struct device *parent, struct device *self, void *aux)
 
 	typer = bus_space_read_4(sc->sc_iot, sc->sc_d_ioh, GICD_TYPER);
 
+	/* find the redistributors. */
+	idx = 0;
+	offset = 0;
+	redist_stride = OF_getpropint64(faa->fa_node, "redistributor-stride", 0);
+	for (nredist = 0; idx < sc->sc_num_redist_regions; nredist++) {
+		uint64_t rtyper;
+		int32_t sz;
+
+		rtyper = bus_space_read_8(sc->sc_iot, sc->sc_rbase_ioh[idx],
+		    offset + GICR_TYPER);
+
+		if (redist_stride == 0) {
+			sz = (64 * 1024 * 2);
+			if (rtyper & GICR_TYPER_VLPIS)
+				sz += (64 * 1024 * 2);
+		} else
+			sz = redist_stride;
+
+#ifdef DEBUG_AGINTC
+		printf("probing redistributor %d %x\n", nredist, offset);
+#endif
+
+		offset += sz;
+		if (offset >= faa->fa_reg[1 + idx].size ||
+		    rtyper & GICR_TYPER_LAST) {
+			offset = 0;
+			idx++;
+		}
+	}
+	sc->sc_num_redist = nredist;
+
 	if (typer & GICD_TYPER_LPIS) {
 		/* Allocate redistributor tables */
 		sc->sc_prop = agintc_dmamem_alloc(sc->sc_dmat,
@@ -356,16 +395,24 @@ agintc_attach(struct device *parent, struct device *self, void *aux)
 			printf(": can't alloc LPI config table\n");
 			goto unmap;
 		}
-		sc->sc_pend = agintc_dmamem_alloc(sc->sc_dmat,
-		    GICR_PEND_SIZE, GICR_PEND_SIZE);
-		if (sc->sc_pend == NULL) {
-			printf(": can't alloc LPI pending table\n");
-			goto unmap;
+		/* Each redistributor needs its own LPI pending table. */
+		sc->sc_pend = mallocarray(sc->sc_num_redist,
+		    sizeof(*sc->sc_pend), M_DEVBUF, M_WAITOK | M_ZERO);
+		for (nredist = 0; nredist < sc->sc_num_redist; nredist++) {
+			sc->sc_pend[nredist] = agintc_dmamem_alloc(sc->sc_dmat,
+			    GICR_PEND_SIZE, GICR_PEND_SIZE);
+			if (sc->sc_pend[nredist] == NULL) {
+				printf(": can't alloc LPI pending table\n");
+				goto unmap;
+			}
 		}
 
 		/* Minimum number of LPIs supported by any implementation. */
 		sc->sc_nlpi = 8192;
 	}
+
+	if (typer & GICD_TYPER_ESPI)
+		sc->sc_has_espi = 1;
 
 	if (typer & GICD_TYPER_MBIS)
 		agintc_mbiinit(sc, faa->fa_node, faa->fa_reg[0].addr);
@@ -444,37 +491,6 @@ agintc_attach(struct device *parent, struct device *self, void *aux)
 
 	agintc_sc = sc; /* save this for global access */
 
-	/* find the redistributors. */
-	idx = 0;
-	offset = 0;
-	redist_stride = OF_getpropint64(faa->fa_node, "redistributor-stride", 0);
-	for (nredist = 0; idx < sc->sc_num_redist_regions; nredist++) {
-		uint64_t typer;
-		int32_t sz;
-
-		typer = bus_space_read_8(sc->sc_iot, sc->sc_rbase_ioh[idx],
-		    offset + GICR_TYPER);
-
-		if (redist_stride == 0) {
-			sz = (64 * 1024 * 2);
-			if (typer & GICR_TYPER_VLPIS)
-				sz += (64 * 1024 * 2);
-		} else
-			sz = redist_stride;
-
-#ifdef DEBUG_AGINTC
-		printf("probing redistributor %d %x\n", nredist, offset);
-#endif
-
-		offset += sz;
-		if (offset >= faa->fa_reg[1 + idx].size ||
-		    typer & GICR_TYPER_LAST) {
-			offset = 0;
-			idx++;
-		}
-	}
-
-	sc->sc_num_redist = nredist;
 	printf(" nirq %d nredist %d", nintr, sc->sc_num_redist);
 	
 	sc->sc_r_ioh = mallocarray(sc->sc_num_redist,
@@ -486,15 +502,15 @@ agintc_attach(struct device *parent, struct device *self, void *aux)
 	idx = 0;
 	offset = 0;
 	for (nredist = 0; nredist < sc->sc_num_redist; nredist++) {
-		uint64_t typer;
+		uint64_t rtyper;
 		int32_t sz;
 
-		typer = bus_space_read_8(sc->sc_iot, sc->sc_rbase_ioh[idx],
+		rtyper = bus_space_read_8(sc->sc_iot, sc->sc_rbase_ioh[idx],
 		    offset + GICR_TYPER);
 
 		if (redist_stride == 0) {
 			sz = (64 * 1024 * 2);
-			if (typer & GICR_TYPER_VLPIS)
+			if (rtyper & GICR_TYPER_VLPIS)
 				sz += (64 * 1024 * 2);
 		} else
 			sz = redist_stride;
@@ -523,7 +539,7 @@ agintc_attach(struct device *parent, struct device *self, void *aux)
 			    fls(LPI_BASE + sc->sc_nlpi - 1) - 1);
 			bus_space_write_8(sc->sc_iot, sc->sc_rbase_ioh[idx],
 			    offset + GICR_PENDBASER,
-			    AGINTC_DMA_DVA(sc->sc_pend) |
+			    AGINTC_DMA_DVA(sc->sc_pend[nredist]) |
 			    GICR_PENDBASER_ISH | GICR_PENDBASER_IC_NORM_NC |
 			    GICR_PENDBASER_PTZ);
 			bus_space_write_4(sc->sc_iot, sc->sc_rbase_ioh[idx],
@@ -532,7 +548,7 @@ agintc_attach(struct device *parent, struct device *self, void *aux)
 
 		offset += sz;
 		if (offset >= faa->fa_reg[1 + idx].size ||
-		    typer & GICR_TYPER_LAST) {
+		    rtyper & GICR_TYPER_LAST) {
 			offset = 0;
 			idx++;
 		}
@@ -667,8 +683,15 @@ unmap:
 		     sc->sc_num_redist * sizeof(*sc->sc_processor));
 	}
 
-	if (sc->sc_pend)
-		agintc_dmamem_free(sc->sc_dmat, sc->sc_pend);
+	if (sc->sc_pend) {
+		for (nredist = 0; nredist < sc->sc_num_redist; nredist++) {
+			if (sc->sc_pend[nredist])
+				agintc_dmamem_free(sc->sc_dmat,
+				    sc->sc_pend[nredist]);
+		}
+		free(sc->sc_pend, M_DEVBUF,
+		    sc->sc_num_redist * sizeof(*sc->sc_pend));
+	}
 	if (sc->sc_prop)
 		agintc_dmamem_free(sc->sc_dmat, sc->sc_prop);
 
@@ -680,6 +703,54 @@ unmap:
 	    sc->sc_num_redist_regions * sizeof(*sc->sc_rbase_ioh));
 
 	bus_space_unmap(sc->sc_iot, sc->sc_d_ioh, faa->fa_reg[0].size);
+}
+
+int
+agintc_activate(struct device *self, int act)
+{
+	struct agintc_softc *sc = (struct agintc_softc *)self;
+
+	switch(act) {
+	case DVACT_RESUME:
+		agintc_restore(sc);
+		break;
+	}
+
+	return config_activate_children(self, act);
+}
+
+void
+agintc_restore(struct agintc_softc *sc)
+{
+	struct intrhand *ih;
+	uint8_t *prop;
+	int irq;
+
+	for (irq = 0; irq < sc->sc_nintr; irq++) {
+		if (TAILQ_EMPTY(&sc->sc_handler[irq].iq_list))
+			continue;
+
+		ih = TAILQ_FIRST(&sc->sc_handler[irq].iq_list);
+		agintc_intr_config(sc, irq, ih->ih_type);
+		agintc_set_priority(sc, irq, sc->sc_handler[irq].iq_irq_min);
+		agintc_route(sc, irq, IRQ_ENABLE, ih->ih_ci);
+		agintc_intr_enable(sc, irq);
+	}
+
+	for (irq = 0; irq < sc->sc_nlpi; irq++) {
+		if (sc->sc_lpi[irq] == NULL)
+			continue;
+		ih = sc->sc_lpi[irq]->li_ih;
+		KASSERT(ih != NULL);
+		prop = AGINTC_DMA_KVA(sc->sc_prop);
+		prop[irq] |= GICR_PROP_ENABLE;
+		/* Make globally visible. */
+		cpu_dcache_wb_range((vaddr_t)&prop[irq],
+		    sizeof(*prop));
+		__asm volatile("dsb sy");
+		/* Invalidate cache */
+		agintc_msi_inv(sc->sc_lpi[irq]);
+	}
 }
 
 void
@@ -849,43 +920,7 @@ agintc_enable_wakeup(void)
 void
 agintc_disable_wakeup(void)
 {
-	struct agintc_softc *sc = agintc_sc;
-	struct intrhand *ih;
-	uint8_t *prop;
-	int irq, wakeup;
-
-	for (irq = 0; irq < sc->sc_nintr; irq++) {
-		/* No handler? Keep disabled. */
-		if (TAILQ_EMPTY(&sc->sc_handler[irq].iq_list))
-			continue;
-		/* WAKEUPs are already enabled. */
-		wakeup = 0;
-		TAILQ_FOREACH(ih, &sc->sc_handler[irq].iq_list, ih_list) {
-			if (ih->ih_flags & IPL_WAKEUP) {
-				wakeup = 1;
-				break;
-			}
-		}
-		if (!wakeup)
-			agintc_intr_enable(sc, irq);
-	}
-
-	for (irq = 0; irq < sc->sc_nlpi; irq++) {
-		if (sc->sc_lpi[irq] == NULL)
-			continue;
-		ih = sc->sc_lpi[irq]->li_ih;
-		KASSERT(ih != NULL);
-		if (ih->ih_flags & IPL_WAKEUP)
-			continue;
-		prop = AGINTC_DMA_KVA(sc->sc_prop);
-		prop[irq] |= GICR_PROP_ENABLE;
-		/* Make globally visible. */
-		cpu_dcache_wb_range((vaddr_t)&prop[irq],
-		    sizeof(*prop));
-		__asm volatile("dsb sy");
-		/* Invalidate cache */
-		agintc_msi_inv(sc->sc_lpi[irq]);
-	}
+	/* All interrupts have already been enabled. */
 }
 
 void
@@ -1206,6 +1241,15 @@ agintc_intr_establish(int irqno, int type, int level, struct cpu_info *ci,
 	struct intrhand		*ih;
 	u_long			 psw;
 
+	/* 
+	 * Silently ignore ESPI interrupts if the IC supports them.
+	 * This makes Qualcomm X2 SoCs boot until we have proper ESPI
+	 * support.
+	 */
+	if (sc->sc_has_espi &&
+	    irqno >= ESPI_BASE && irqno <= ESPI_MAX)
+		return NULL;
+
 	if (irqno < 0 || (irqno >= sc->sc_nintr && irqno < LPI_BASE) ||
 	    irqno >= LPI_BASE + sc->sc_nlpi)
 		panic("agintc_intr_establish: bogus irqnumber %d: %s",
@@ -1219,6 +1263,7 @@ agintc_intr_establish(int irqno, int type, int level, struct cpu_info *ci,
 	ih->ih_arg = arg;
 	ih->ih_ipl = level & IPL_IRQMASK;
 	ih->ih_flags = level & IPL_FLAGMASK;
+	ih->ih_type = type;
 	ih->ih_irq = irqno;
 	ih->ih_name = name;
 	ih->ih_ci = ci;

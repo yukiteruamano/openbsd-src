@@ -1,4 +1,4 @@
-/*	$OpenBSD: sysv_shm.c,v 1.84 2026/05/16 21:18:46 mvs Exp $	*/
+/*	$OpenBSD: sysv_shm.c,v 1.92 2026/10/04 04:45:55 gnezdo Exp $	*/
 /*	$NetBSD: sysv_shm.c,v 1.50 1998/10/21 22:24:29 tron Exp $	*/
 
 /*
@@ -66,12 +66,14 @@
 
 #include <uvm/uvm_extern.h>
 
+struct rwlock sysvshm_lock = RWLOCK_INITIALIZER("shmlk");
+
 extern struct shminfo shminfo;
-struct shmid_ds **shmsegs;	/* linear mapping of shmid -> shmseg */
+struct shmid_ds_kern **shmsegs;	/* linear mapping of shmid -> shmseg */
 struct pool shm_pool;
 unsigned short *shmseqs;	/* array of shm sequence numbers */
 
-struct shmid_ds *shm_find_segment_by_shmid(int);
+struct shmid_ds_kern *shm_find_segment_by_shmid(int);
 
 /*
  * Provides the following externally accessible functions:
@@ -82,7 +84,7 @@ struct shmid_ds *shm_find_segment_by_shmid(int);
  * shmsys(arg1, arg2, arg3, arg4);         shm{at,ctl,dt,get}(arg2, arg3, arg4)
  *
  * Structures:
- * shmsegs (an array of 'struct shmid_ds *')
+ * shmsegs (an array of 'struct shmid_ds_kern *')
  * per proc 'struct shmmap_head' with an array of 'struct shmmap_state'
  */
 
@@ -109,7 +111,7 @@ struct shmmap_head {
 };
 
 int shm_find_segment_by_key(key_t);
-void shm_deallocate_segment(struct shmid_ds *);
+void shm_deallocate_segment(struct shmid_ds_kern *);
 int shm_delete_mapping(struct vmspace *, struct shmmap_state *);
 int shmget_existing(struct proc *, struct sys_shmget_args *,
 			 int, int, register_t *);
@@ -119,7 +121,7 @@ int shmget_allocate_segment(struct proc *, struct sys_shmget_args *,
 int
 shm_find_segment_by_key(key_t key)
 {
-	struct shmid_ds *shmseg;
+	struct shmid_ds_kern *shmseg;
 	int i;
 
 	for (i = 0; i < shminfo.shmmni; i++) {
@@ -130,11 +132,11 @@ shm_find_segment_by_key(key_t key)
 	return (-1);
 }
 
-struct shmid_ds *
+struct shmid_ds_kern *
 shm_find_segment_by_shmid(int shmid)
 {
 	int segnum;
-	struct shmid_ds *shmseg;
+	struct shmid_ds_kern *shmseg;
 
 	segnum = IPCID_TO_IX(shmid);
 	if (segnum < 0 || segnum >= shminfo.shmmni ||
@@ -145,7 +147,7 @@ shm_find_segment_by_shmid(int shmid)
 }
 
 void
-shm_deallocate_segment(struct shmid_ds *shmseg)
+shm_deallocate_segment(struct shmid_ds_kern *shmseg)
 {
 	struct shm_handle *shm_handle;
 	size_t size;
@@ -161,26 +163,24 @@ shm_deallocate_segment(struct shmid_ds *shmseg)
 int
 shm_delete_mapping(struct vmspace *vm, struct shmmap_state *shmmap_s)
 {
-	struct shmid_ds *shmseg;
-	int segnum, deallocate = 0;
+	struct shmid_ds_kern *shmseg;
+	int segnum;
 	vaddr_t end;
 
 	segnum = IPCID_TO_IX(shmmap_s->shmid);
 	if (segnum < 0 || segnum >= shminfo.shmmni ||
 	    (shmseg = shmsegs[segnum]) == NULL)
 		return (EINVAL);
-	if ((--shmseg->shm_nattch <= 0) &&
-	    (shmseg->shm_perm.mode & SHMSEG_REMOVED)) {
-	    	deallocate = 1;
-		shm_last_free = segnum;
-		shmsegs[shm_last_free] = NULL;
-	}
 	end = round_page(shmmap_s->va+shmseg->shm_segsz);
-	uvm_unmap(&vm->vm_map, trunc_page(shmmap_s->va), end);
 	shmmap_s->shmid = -1;
 	shmseg->shm_dtime = gettime();
-	if (deallocate)
+	if ((--shmseg->shm_nattch == 0) &&
+	    (shmseg->shm_perm.mode & SHMSEG_REMOVED)) {
+		shm_last_free = segnum;
+		shmsegs[shm_last_free] = NULL;
 		shm_deallocate_segment(shmseg);
+	}
+	uvm_unmap(&vm->vm_map, trunc_page(shmmap_s->va), end);
 	return (0);
 }
 
@@ -218,7 +218,7 @@ sys_shmat(struct proc *p, void *v, register_t *retval)
 	} */ *uap = v;
 	int error, i, flags = 0;
 	struct ucred *cred = p->p_ucred;
-	struct shmid_ds *shmseg;
+	struct shmid_ds_kern *shmseg;
 	struct shmmap_head *shmmap_h;
 	struct shmmap_state *shmmap_s;
 	struct shm_handle *shm_handle;
@@ -259,13 +259,6 @@ allocated:
 		    (SCARG(uap, shmflg) & SHM_RDONLY) ? IPC_R : IPC_R|IPC_W);
 	if (error)
 		return (error);
-	for (i = 0, shmmap_s = shmmap_h->state; i < shmmap_h->shmseg; i++) {
-		if (shmmap_s->shmid == -1)
-			break;
-		shmmap_s++;
-	}
-	if (i >= shmmap_h->shmseg)
-		return (EMFILE);
 	size = round_page(shmseg->shm_segsz);
 	prot = PROT_READ;
 	if ((SCARG(uap, shmflg) & SHM_RDONLY) == 0)
@@ -292,15 +285,22 @@ allocated:
 	    shm_handle->shm_object, 0, 0, UVM_MAPFLAG(prot, prot,
 	    MAP_INHERIT_SHARE, MADV_RANDOM, flags));
 	if (error) {
-		if ((--shmseg->shm_nattch <= 0) &&
-		    (shmseg->shm_perm.mode & SHMSEG_REMOVED)) {
-			shm_deallocate_segment(shmseg);
-			shm_last_free = IPCID_TO_IX(SCARG(uap, shmid));
-			shmsegs[shm_last_free] = NULL;
-		} else {
-			uao_detach(shm_handle->shm_object);
-		}
-		return (error);
+		/* A failed uvm_map() did not consume the reference. */
+		uao_detach(shm_handle->shm_object);
+		goto unwind;
+	}
+
+	/* Nothing below here sleeps in success path. */
+	for (i = 0, shmmap_s = shmmap_h->state; i < shmmap_h->shmseg; i++) {
+		if (shmmap_s->shmid == -1)
+			break;
+		shmmap_s++;
+	}
+	if (i == shmmap_h->shmseg) {
+		/* Undo the sucessful uvm_map if have nowhere to save. */
+		uvm_unmap(&p->p_vmspace->vm_map, attach_va, attach_va + size);
+		error = EMFILE;
+		goto unwind;
 	}
 
 	shmmap_s->va = attach_va;
@@ -309,6 +309,15 @@ allocated:
 	shmseg->shm_atime = gettime();
 	*retval = attach_va;
 	return (0);
+
+unwind:
+	if ((--shmseg->shm_nattch == 0) &&
+	    (shmseg->shm_perm.mode & SHMSEG_REMOVED)) {
+		shm_last_free = IPCID_TO_IX(SCARG(uap, shmid));
+		shmsegs[shm_last_free] = NULL;
+		shm_deallocate_segment(shmseg);
+	}
+	return (error);
 }
 
 int
@@ -323,7 +332,8 @@ sys_shmctl(struct proc *p, void *v, register_t *retval)
 	int		cmd = SCARG(uap, cmd);
 	void		*buf = SCARG(uap, buf);
 	struct ucred	*cred = p->p_ucred;
-	struct shmid_ds	shmbuf, *shmseg;
+	struct shmid_ds_kern *shmseg;
+	struct shmid_ds shmbuf;
 	int		error;
 
 	if (cmd == IPC_SET) {
@@ -339,8 +349,24 @@ sys_shmctl(struct proc *p, void *v, register_t *retval)
 	case IPC_STAT:
 		if ((error = ipcperm(cred, &shmseg->shm_perm, IPC_R)) != 0)
 			return (error);
-		memcpy(&shmbuf, shmseg, sizeof(shmbuf));
-		shmbuf.shm_internal = NULL;
+
+		memset(&shmbuf, 0, sizeof(shmbuf));
+		shmbuf.shm_perm = shmseg->shm_perm;
+		shmbuf.shm_lpid = shmseg->shm_lpid;
+		shmbuf.shm_segsz = shmseg->shm_segsz;
+		shmbuf.shm_lpid = shmseg->shm_lpid;
+		shmbuf.shm_cpid = shmseg->shm_cpid;
+		if (shmseg->shm_nattch > SHRT_MAX)
+			shmbuf.shm_nattch = SHRT_MAX;
+		else
+			shmbuf.shm_nattch = shmseg->shm_nattch;
+		shmbuf.shm_atime = shmseg->shm_atime;
+		shmbuf.__shm_atimensec = shmseg->__shm_atimensec;
+		shmbuf.shm_dtime = shmseg->shm_dtime;
+		shmbuf.__shm_dtimensec = shmseg->__shm_dtimensec;
+		shmbuf.shm_ctime = shmseg->shm_ctime;
+		shmbuf.__shm_ctimensec = shmseg->__shm_ctimensec;
+
 		error = copyout(&shmbuf, buf, sizeof(shmbuf));
 		if (error)
 			return (error);
@@ -360,10 +386,10 @@ sys_shmctl(struct proc *p, void *v, register_t *retval)
 			return (error);
 		shmseg->shm_perm.key = IPC_PRIVATE;
 		shmseg->shm_perm.mode |= SHMSEG_REMOVED;
-		if (shmseg->shm_nattch <= 0) {
-			shm_deallocate_segment(shmseg);
+		if (shmseg->shm_nattch == 0) {
 			shm_last_free = IPCID_TO_IX(shmid);
 			shmsegs[shm_last_free] = NULL;
+			shm_deallocate_segment(shmseg);
 		}
 		break;
 	case SHM_LOCK:
@@ -383,7 +409,7 @@ shmget_existing(struct proc *p,
 	} */ *uap,
 	int mode, int segnum, register_t *retval)
 {
-	struct shmid_ds *shmseg;
+	struct shmid_ds_kern *shmseg;
 	struct ucred *cred = p->p_ucred;
 	int error;
 
@@ -412,7 +438,7 @@ shmget_allocate_segment(struct proc *p,
 	key_t key;
 	int segnum;
 	struct ucred *cred = p->p_ucred;
-	struct shmid_ds *shmseg;
+	struct shmid_ds_kern *shmseg;
 	struct shm_handle *shm_handle;
 	int error = 0;
 
@@ -433,10 +459,10 @@ shmget_allocate_segment(struct proc *p,
 	 * the key we want in the meantime.  Yes, this is ugly.
 	 */
 	key = SCARG(uap, key);
-	shmseg = pool_get(&shm_pool, key == IPC_PRIVATE ? PR_WAITOK :
-	    PR_NOWAIT);
+	shmseg = pool_get(&shm_pool,
+	    (key == IPC_PRIVATE ? PR_WAITOK : PR_NOWAIT) | PR_ZERO);
 	if (shmseg == NULL) {
-		shmseg = pool_get(&shm_pool, PR_WAITOK);
+		shmseg = pool_get(&shm_pool, PR_WAITOK | PR_ZERO);
 		if (shm_find_segment_by_key(key) != -1) {
 			pool_put(&shm_pool, shmseg);
 			shm_nused--;
@@ -509,7 +535,7 @@ shmfork(struct vmspace *vm1, struct vmspace *vm2)
 {
 	struct shmmap_head *shmmap_h;
 	struct shmmap_state *shmmap_s;
-	struct shmid_ds *shmseg;
+	struct shmid_ds_kern *shmseg;
 	size_t size;
 	int i;
 
@@ -555,9 +581,9 @@ shminit(void)
 {
 
 	pool_init(&shm_pool,
-	    sizeof(struct shmid_ds) + sizeof(struct shm_handle), 0,
+	    sizeof(struct shmid_ds_kern) + sizeof(struct shm_handle), 0,
 	    IPL_NONE, PR_WAITOK, "shmpl", NULL);
-	shmsegs = mallocarray(shminfo.shmmni, sizeof(struct shmid_ds *),
+	shmsegs = mallocarray(shminfo.shmmni, sizeof(struct shmid_ds_kern *),
 	    M_SHM, M_WAITOK|M_ZERO);
 	shmseqs = mallocarray(shminfo.shmmni, sizeof(unsigned short),
 	    M_SHM, M_WAITOK|M_ZERO);
@@ -572,15 +598,15 @@ shminit(void)
 void
 shm_reallocate(int val)
 {
-	struct shmid_ds **newsegs;
+	struct shmid_ds_kern **newsegs;
 	unsigned short *newseqs;
 
-	newsegs = mallocarray(val, sizeof(struct shmid_ds *),
+	newsegs = mallocarray(val, sizeof(struct shmid_ds_kern *),
 	    M_SHM, M_WAITOK | M_ZERO);
 	memcpy(newsegs, shmsegs,
-	    shminfo.shmmni * sizeof(struct shmid_ds *));
+	    shminfo.shmmni * sizeof(struct shmid_ds_kern *));
 	free(shmsegs, M_SHM,
-	    shminfo.shmmni * sizeof(struct shmid_ds *));
+	    shminfo.shmmni * sizeof(struct shmid_ds_kern *));
 	shmsegs = newsegs;
 	newseqs = mallocarray(val, sizeof(unsigned short), M_SHM,
 	    M_WAITOK | M_ZERO);
@@ -595,20 +621,26 @@ shm_reallocate(int val)
  * Userland access to struct shminfo.
  */
 int
-sysctl_sysvshm(int *name, u_int namelen, void *oldp, size_t *oldlenp,
+sysctl_sysvshm_locked(int *name, u_int namelen, void *oldp, size_t *oldlenp,
 	void *newp, size_t newlen)
 {
 	int error, val;
 
-	if (namelen != 1)
-                        return (ENOTDIR);       /* leaf-only */
-
 	switch (name[0]) {
 	case KERN_SHMINFO_SHMMAX:
-		if ((error = sysctl_int_bounded(oldp, oldlenp, newp, newlen,
-		    &shminfo.shmmax, 0, INT_MAX)) || newp == NULL)
+		/*
+		 * Do not pass shminfo.shmmax directly. If `oldp'
+		 * contains unmapped address sysctl_int_bounded()
+		 * will fail, but value will be updated.
+		 */
+		val = shminfo.shmmax;
+
+		error = sysctl_int_bounded(oldp, oldlenp, newp, newlen,
+		    &val, 0, INT_MAX);
+		if (error || val == shminfo.shmmax)
 			return (error);
 
+		shminfo.shmmax = val;
 		/* If new shmmax > shmall, crank shmall */
 		if (atop(round_page(shminfo.shmmax)) > shminfo.shmall)
 			shminfo.shmall = atop(round_page(shminfo.shmmax));
@@ -637,4 +669,23 @@ sysctl_sysvshm(int *name, u_int namelen, void *oldp, size_t *oldlenp,
 		return (EOPNOTSUPP);
 	}
 	/* NOTREACHED */
+}
+
+int
+sysctl_sysvshm(int *name, u_int namelen, void *oldp, size_t *oldlenp,
+	void *newp, size_t newlen)
+{
+	int error;
+
+	if (namelen != 1)
+		return (ENOTDIR);       /* leaf-only */
+
+	rw_enter_write(&sysvshm_lock);
+	KERNEL_LOCK();
+	error = sysctl_sysvshm_locked(name, namelen, oldp, oldlenp,
+	    newp, newlen);
+	KERNEL_UNLOCK();
+	rw_exit_write(&sysvshm_lock);
+
+	return (error);
 }

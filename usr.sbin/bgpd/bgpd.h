@@ -1,4 +1,4 @@
-/*	$OpenBSD: bgpd.h,v 1.543 2026/05/18 18:36:25 claudio Exp $ */
+/*	$OpenBSD: bgpd.h,v 1.552 2026/12/03 07:29:04 claudio Exp $ */
 
 /*
  * Copyright (c) 2003, 2004 Henning Brauer <henning@openbsd.org>
@@ -471,6 +471,7 @@ enum capa_codes {
 #define	CAPA_GR_RESTART		0x02
 #define	CAPA_GR_FORWARD		0x04
 #define	CAPA_GR_RESTARTING	0x08
+#define	CAPA_GR_FINISHED	0x10
 #define	CAPA_GR_TIMEMASK	0x0fff
 #define	CAPA_GR_R_FLAG		0x8000
 #define	CAPA_GR_N_FLAG		0x4000
@@ -507,8 +508,8 @@ struct peer_config {
 	uint32_t		 groupid;
 	uint32_t		 remote_as;
 	uint32_t		 local_as;
-	uint32_t		 max_prefix;
-	uint32_t		 max_out_prefix;
+	unsigned int		 max_prefix;
+	unsigned int		 max_out_prefix;
 	enum export_type	 export_type;
 	enum enforce_as		 enforce_as;
 	enum enforce_as		 enforce_local_as;
@@ -543,20 +544,109 @@ struct peer_config {
 #define PEERFLAG_EVALUATE_ALL	0x04
 #define PEERFLAG_PERMIT_AS_SET	0x08
 
+enum session_state {
+	STATE_NONE,
+	STATE_IDLE,
+	STATE_CONNECT,
+	STATE_ACTIVE,
+	STATE_OPENSENT,
+	STATE_OPENCONFIRM,
+	STATE_ESTABLISHED
+};
+
+enum Timer {
+	Timer_None,
+	Timer_ConnectRetry,
+	Timer_Keepalive,
+	Timer_Hold,
+	Timer_SendHold,
+	Timer_IdleHold,
+	Timer_IdleHoldReset,
+	Timer_CarpUndemote,
+	Timer_RestartTimeout,
+	Timer_SessionDown,
+	Timer_Rtr_Refresh,
+	Timer_Rtr_Retry,
+	Timer_Rtr_Expire,
+	Timer_Rtr_Active,
+	Timer_Mrt_Reopen,
+	Timer_Max
+};
+
+struct timer {
+	TAILQ_ENTRY(timer)	entry;
+	enum Timer		type;
+	monotime_t		val;
+};
+
+struct peer_stats {
+	unsigned long long	 msg_rcvd_open;
+	unsigned long long	 msg_rcvd_update;
+	unsigned long long	 msg_rcvd_notification;
+	unsigned long long	 msg_rcvd_keepalive;
+	unsigned long long	 msg_rcvd_rrefresh;
+	unsigned long long	 msg_sent_open;
+	unsigned long long	 msg_sent_update;
+	unsigned long long	 msg_sent_notification;
+	unsigned long long	 msg_sent_keepalive;
+	unsigned long long	 msg_sent_rrefresh;
+	unsigned long long	 refresh_rcvd_req;
+	unsigned long long	 refresh_rcvd_borr;
+	unsigned long long	 refresh_rcvd_eorr;
+	unsigned long long	 refresh_sent_req;
+	unsigned long long	 refresh_sent_borr;
+	unsigned long long	 refresh_sent_eorr;
+	monotime_t		 last_updown;
+	monotime_t		 last_read;
+	monotime_t		 last_write;
+	unsigned int		 msg_queue_len;
+	uint8_t			 last_sent_errcode;
+	uint8_t			 last_sent_suberr;
+	uint8_t			 last_rcvd_errcode;
+	uint8_t			 last_rcvd_suberr;
+	char			 last_reason[REASON_LEN];
+};
+
 struct rde_peer_stats {
-	uint64_t			 prefix_rcvd_update;
-	uint64_t			 prefix_rcvd_withdraw;
-	uint64_t			 prefix_rcvd_eor;
-	uint64_t			 prefix_sent_update;
-	uint64_t			 prefix_sent_withdraw;
-	uint64_t			 prefix_sent_eor;
-	uint64_t			 rib_entry_count;
-	uint64_t			 ibufq_msg_count;
-	uint64_t			 ibufq_payload_size;
-	uint32_t			 prefix_cnt;
-	uint32_t			 prefix_out_cnt;
-	uint32_t			 pending_update;
-	uint32_t			 pending_withdraw;
+	unsigned long long		 prefix_rcvd_update;
+	unsigned long long		 prefix_rcvd_withdraw;
+	unsigned long long		 prefix_rcvd_eor;
+	unsigned long long		 prefix_sent_update;
+	unsigned long long		 prefix_sent_withdraw;
+	unsigned long long		 prefix_sent_eor;
+	unsigned long long		 rib_entry_count;
+	unsigned long long		 ibufq_msg_count;
+	unsigned long long		 ibufq_payload_size;
+	unsigned int			 prefix_cnt;
+	unsigned int			 prefix_out_cnt;
+	unsigned int			 pending_update;
+	unsigned int			 pending_withdraw;
+};
+
+struct ctl_peer {
+	struct peer_config	conf;
+	struct peer_stats	stats;
+	struct rde_peer_stats	rde_stats;
+	struct {
+		struct capabilities	ann;
+		struct capabilities	peer;
+		struct capabilities	neg;
+	}			 capa;
+	struct bgpd_addr	local;
+	struct bgpd_addr	remote;
+	uint32_t		remote_bgpid;
+	enum auth_method	auth_method;
+	enum session_state	state;
+	enum role		remote_role;
+	uint16_t		local_port;
+	uint16_t		remote_port;
+	uint16_t		holdtime;
+	uint8_t			template;
+};
+
+struct ctl_timer {
+	enum Timer	type;
+	monotime_t	val;
 };
 
 enum network_type {
@@ -615,6 +705,11 @@ enum rtr_error {
 	UNK_REC_WDRAWL,
 	DUP_REC_RECV,
 	UNEXP_PROTOCOL_VERS,
+	ASPA_LIST_ERR,
+	TRANSPORT_ERR,
+	ORDERING_ERR,
+	CACHE_RESTART,
+	CACHE_SHUTDOWN,
 };
 
 struct rtr_config {
@@ -1109,9 +1204,10 @@ struct filter_peers {
 #define	COMMUNITY_NEIGHBOR_AS		2
 #define	COMMUNITY_LOCAL_AS		3
 
-/* wellknown community definitions */
+/* well-known community definitions */
 #define	COMMUNITY_WELLKNOWN		0xffff
 #define	COMMUNITY_GRACEFUL_SHUTDOWN	0x0000  /* RFC 8326 */
+#define	COMMUNITY_DOWNGRADE		0x000A	/* draft-grow-downgrade */
 #define	COMMUNITY_BLACKHOLE		0x029A	/* RFC 7999 */
 #define	COMMUNITY_NO_EXPORT		0xff01
 #define	COMMUNITY_NO_ADVERTISE		0xff02
@@ -1649,11 +1745,11 @@ int	trie_add(struct trie_head *, struct bgpd_addr *, uint8_t, uint8_t,
 	    uint8_t);
 int	trie_roa_add(struct trie_head *, struct roa *);
 void	trie_free(struct trie_head *);
-int	trie_match(struct trie_head *, struct bgpd_addr *, uint8_t, int);
-int	trie_roa_check(struct trie_head *, struct bgpd_addr *, uint8_t,
+int	trie_match(const struct trie_head *, struct bgpd_addr *, uint8_t, int);
+int	trie_roa_check(const struct trie_head *, struct bgpd_addr *, uint8_t,
 	    uint32_t);
-void	trie_dump(struct trie_head *);
-int	trie_equal(struct trie_head *, struct trie_head *);
+void	trie_dump(const struct trie_head *);
+int	trie_equal(const struct trie_head *, const struct trie_head *);
 
 /* util.c */
 const char	*log_addr(const struct bgpd_addr *);
@@ -1674,11 +1770,15 @@ const char	*log_capability(uint8_t);
 int		 aspath_asprint(char **, struct ibuf *);
 uint32_t	 aspath_extract(const void *, int);
 int		 aspath_verify(struct ibuf *, int, int);
+/* negative values are hard errors, positive values are soft errors */
 #define		 AS_ERR_LEN	-1
 #define		 AS_ERR_TYPE	-2
 #define		 AS_ERR_BAD	-3
-#define		 AS_ERR_SOFT	-4
-#define		 AS_ERR_MAX	-5
+#define		 AS_ERR_ASZERO	1
+#define		 AS_ERR_ASSET	2
+#define		 AS_ERR_CONFED	3
+#define		 AS_ERR_MAX	4
+#define		 AS_IS_HARD_ERROR(x)	((x) < 0)
 struct ibuf	*aspath_inflate(struct ibuf *);
 int		 extract_prefix(const u_char *, int, void *, uint8_t, uint8_t);
 int		 nlri_get_prefix(struct ibuf *, struct bgpd_addr *, uint8_t *);
@@ -1706,8 +1806,12 @@ const char	*get_baudrate(unsigned long long, char *);
 unsigned int	 bin_of_attrs(unsigned int);
 unsigned int	 bin_of_communities(unsigned int);
 unsigned int	 bin_of_adjout_prefixes(unsigned int);
+unsigned int	 bin_of_sets(unsigned int);
 
 /* bgpd_imsg.c */
+int	imsg_send_ctl_peer(struct imsgbuf *, struct peer *,
+	    struct rde_peer_stats *);
+int	imsg_recv_ctl_peer(struct imsg *, struct ctl_peer *);
 int	imsg_send_filterset(struct imsgbuf *, struct filter_set_head *);
 int	ibuf_recv_filterset_count(struct ibuf *, uint16_t *);
 int	ibuf_recv_one_filterset(struct ibuf *, struct filter_set *);

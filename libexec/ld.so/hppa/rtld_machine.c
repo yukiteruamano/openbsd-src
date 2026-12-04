@@ -1,4 +1,4 @@
-/*	$OpenBSD: rtld_machine.c,v 1.44 2022/08/29 02:08:13 jsg Exp $	*/
+/*	$OpenBSD: rtld_machine.c,v 1.46 2026/11/06 11:51:40 kirill Exp $	*/
 
 /*
  * Copyright (c) 2004 Michael Shalayeff
@@ -153,7 +153,11 @@ _dl_md_reloc(elf_object_t *object, int rel, int relasz)
 
 	/* tight loop for leading relative relocs */
 	for (i = 0; i < num_relative; i++, rela++) {
-		Elf_Addr *where = (Elf_Addr *)(rela->r_offset + loff);
+		Elf_Addr *where;
+
+		if (ELF_R_TYPE(rela->r_info) == RELOC_NONE)
+			continue;
+		where = (Elf_Addr *)(rela->r_offset + loff);
 		*where = rela->r_addend + loff;
 	}
 	for (; i < numrela; i++, rela++) {
@@ -427,7 +431,7 @@ _dl_bind(elf_object_t *object, int reloff)
 	sr = _dl_find_symbol(symn, SYM_SEARCH_ALL|SYM_WARNNOTFOUND|SYM_PLT,
 	    sym, object);
 	if (sr.sym == NULL)
-		_dl_die("lazy binding failed!");
+		_dl_die("lazy binding failed for %s", symn);
 
 	value = sr.obj->obj_base + sr.sym->st_value + rela->r_addend;
 

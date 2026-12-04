@@ -1,4 +1,4 @@
-/* $OpenBSD: wsemul_vt100.c,v 1.48 2024/11/05 08:12:08 miod Exp $ */
+/* $OpenBSD: wsemul_vt100.c,v 1.50 2026/11/08 15:15:06 miod Exp $ */
 /* $NetBSD: wsemul_vt100.c,v 1.13 2000/04/28 21:56:16 mycroft Exp $ */
 
 /*
@@ -218,7 +218,9 @@ wsemul_vt100_attach(int console, const struct wsscreen_descr *type,
 
 	edp->tabs = malloc(edp->ncols, M_DEVBUF, M_NOWAIT);
 #ifdef HAVE_DOUBLE_WIDTH_HEIGHT
-	edp->dblwid = malloc(edp->nrows, M_DEVBUF, M_NOWAIT | M_ZERO);
+	/* at least two columns needed to enable double-width characters... */
+	if (edp->ncols >= 2)
+		edp->dblwid = malloc(edp->nrows, M_DEVBUF, M_NOWAIT | M_ZERO);
 	edp->dw = 0;
 #endif
 	edp->dcsarg = malloc(DCS_MAXLEN, M_DEVBUF, M_NOWAIT);
@@ -266,8 +268,8 @@ wsemul_vt100_resetop(void *cookie, enum wsemul_resetops op)
 		vt100_initchartables(edp);
 		break;
 	case WSEMUL_CLEARSCREEN:
-		(void)wsemul_vt100_ed(edp, 2);
 		edp->ccol = edp->crow = 0;
+		(void)wsemul_vt100_ed(edp, 2);	/* erase complete display */
 		(*edp->emulops->cursor)(edp->emulcookie,
 		    edp->flags & VTFL_CURSORON, 0, 0);
 		break;
@@ -537,6 +539,7 @@ wsemul_vt100_output_esc(struct wsemul_vt100_emuldata *edp,
 			break;
 		edp->crow = edp->savedcursor_row;
 		edp->ccol = edp->savedcursor_col;
+		CHECK_DW;
 		edp->curattr = edp->savedattr;
 		edp->bkgdattr = edp->savedbkgdattr;
 		edp->attrflags = edp->savedattrflags;
@@ -609,10 +612,10 @@ wsemul_vt100_output_esc(struct wsemul_vt100_emuldata *edp,
 		break;
 	case 'c': /* RIS */
 		wsemul_vt100_reset(edp);
-		rc = wsemul_vt100_ed(edp, 2);
+		edp->ccol = edp->crow = 0;
+		rc = wsemul_vt100_ed(edp, 2);	/* erase complete display */
 		if (rc != 0)
 			break;
-		edp->ccol = edp->crow = 0;
 		break;
 	case '(': case ')': case '*': case '+': /* SCS */
 		edp->designating = instate->inchar - '(';
@@ -866,14 +869,25 @@ wsemul_vt100_output_dcs(struct wsemul_vt100_emuldata *edp,
 		/* argument digit */
 		if (edp->nargs >= VT100_EMUL_NARGS)
 			break;
-		edp->args[edp->nargs] = (edp->args[edp->nargs] * 10) +
-		    (instate->inchar - '0');
+		/* Do not allow values to grow too large */
+		if (edp->args[edp->nargs] >= 0 &&
+		    edp->args[edp->nargs] < VT100_EMUL_ARG_CLAMP / 10) {
+			edp->args[edp->nargs] = (edp->args[edp->nargs] * 10) +
+			    (instate->inchar - '0');
+		} else
+			edp->args[edp->nargs] = -1;	/* clamped */
 		break;
 	case ';': /* argument terminator */
+		/* apply clamp */
+		if (edp->args[edp->nargs] < 0)
+			edp->args[edp->nargs] = VT100_EMUL_ARG_CLAMP;
 		if (edp->nargs < VT100_EMUL_NARGS)
 			edp->nargs++;
 		break;
 	default:
+		/* apply clamp */
+		if (edp->args[edp->nargs] < 0)
+			edp->args[edp->nargs] = VT100_EMUL_ARG_CLAMP;
 		if (edp->nargs < VT100_EMUL_NARGS)
 			edp->nargs++;
 		newstate = VT100_EMUL_STATE_STRING;
@@ -1016,6 +1030,7 @@ wsemul_vt100_output_esc_hash(struct wsemul_vt100_emuldata *edp,
 					return rc;
 			}
 			edp->dblwid[edp->crow] = 1;
+			/* inline CHECK_DW */
 			edp->dw = 1;
 			if (edp->ccol > (edp->ncols >> 1) - 1)
 				edp->ccol = (edp->ncols >> 1) - 1;
@@ -1034,6 +1049,7 @@ wsemul_vt100_output_esc_hash(struct wsemul_vt100_emuldata *edp,
 		}
 		edp->ccol = 0;
 		edp->crow = 0;
+		CHECK_DW;
 		break;
 	default:
 #ifdef VT100_PRINTUNKNOWN
@@ -1061,12 +1077,20 @@ wsemul_vt100_output_csi(struct wsemul_vt100_emuldata *edp,
 	case '0': case '1': case '2': case '3': case '4':
 	case '5': case '6': case '7': case '8': case '9':
 		/* argument digit */
-		if (edp->nargs > VT100_EMUL_NARGS - 1)
+		if (edp->nargs >= VT100_EMUL_NARGS)
 			break;
-		edp->args[edp->nargs] = (edp->args[edp->nargs] * 10) +
-		    (instate->inchar - '0');
+		/* Do not allow values to grow too large */
+		if (edp->args[edp->nargs] >= 0 &&
+		    edp->args[edp->nargs] < VT100_EMUL_ARG_CLAMP / 10) {
+			edp->args[edp->nargs] = (edp->args[edp->nargs] * 10) +
+			    (instate->inchar - '0');
+		} else
+			edp->args[edp->nargs] = -1;	/* clamped */
 		break;
 	case ';': /* argument terminator */
+		/* apply clamp */
+		if (edp->args[edp->nargs] < 0)
+			edp->args[edp->nargs] = VT100_EMUL_ARG_CLAMP;
 		if (edp->nargs < VT100_EMUL_NARGS)
 			edp->nargs++;
 		break;
@@ -1082,6 +1106,9 @@ wsemul_vt100_output_csi(struct wsemul_vt100_emuldata *edp,
 		break;
 	default: /* end of escape sequence */
 		oargs = edp->nargs;
+		/* apply clamp */
+		if (edp->args[edp->nargs] < 0)
+			edp->args[edp->nargs] = VT100_EMUL_ARG_CLAMP;
 		if (edp->nargs < VT100_EMUL_NARGS)
 			edp->nargs++;
 		rc = wsemul_vt100_handle_csi(edp, instate, kernel);
@@ -1191,6 +1218,7 @@ wsemul_vt100_output(void *cookie, const u_char *data, u_int count, int kernel)
 			}
 			wsemul_reset_abortstate(&edp->abortstate);
 			edp->crow -= lines;
+			CHECK_DW;
 		}
 #endif
 

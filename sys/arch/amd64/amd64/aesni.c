@@ -1,4 +1,4 @@
-/*	$OpenBSD: aesni.c,v 1.53 2021/10/24 10:26:22 patrick Exp $	*/
+/*	$OpenBSD: aesni.c,v 1.55 2026/10/19 01:03:17 bluhm Exp $	*/
 /*-
  * Copyright (c) 2003 Jason Wright
  * Copyright (c) 2003, 2004 Theo de Raadt
@@ -121,6 +121,10 @@ int	aesni_encdec(struct cryptop *, struct cryptodesc *,
 void	pclmul_setup(void);
 void	ghash_update_pclmul(GHASH_CTX *, uint8_t *, size_t);
 
+#ifdef UVM_SWAP_ENCRYPT
+void	aesni_swap_setup(void);
+#endif
+
 void
 aesni_setup(void)
 {
@@ -170,6 +174,10 @@ aesni_setup(void)
 
 	crypto_register(aesni_sc->sc_cid, algs, aesni_newsession,
 	    aesni_freesession, aesni_process);
+
+#ifdef UVM_SWAP_ENCRYPT
+	aesni_swap_setup();
+#endif
 }
 
 int
@@ -438,7 +446,7 @@ int
 aesni_encdec(struct cryptop *crp, struct cryptodesc *crd,
     struct cryptodesc *crda, struct aesni_session *ses)
 {
-	int aadlen, err, ivlen, iskip, oskip, rlen;
+	int aadlen, err, ivlen, iskip, oskip, rlen, buflen;
 	uint8_t iv[EALG_MAX_BLOCK_LEN];
 	uint8_t icb[AESCTR_BLOCKSIZE];
 	uint8_t tag[GMAC_DIGEST_LEN];
@@ -447,19 +455,25 @@ aesni_encdec(struct cryptop *crp, struct cryptodesc *crd,
 
 	aadlen = rlen = err = iskip = oskip = 0;
 
-	if (crd->crd_len > ses->ses_buflen) {
+	if (crda) {
+		aadlen = crda->crd_len;
+		if (crda->crd_flags & CRD_F_ESN)
+			aadlen += 4;
+	}
+	buflen = MAX(crd->crd_len, aadlen);
+	if (buflen > ses->ses_buflen) {
 		if (buf != NULL) {
 			explicit_bzero(buf, ses->ses_buflen);
 			free(buf, M_DEVBUF, ses->ses_buflen);
 		}
 
 		ses->ses_buflen = 0;
-		rlen = roundup(crd->crd_len, EALG_MAX_BLOCK_LEN);
-		ses->ses_buf = buf = malloc(rlen, M_DEVBUF, M_NOWAIT |
+		buflen = roundup(buflen, EALG_MAX_BLOCK_LEN);
+		ses->ses_buf = buf = malloc(buflen, M_DEVBUF, M_NOWAIT |
 		    M_ZERO);
 		if (buf == NULL)
 			return (ENOMEM);
-		ses->ses_buflen = rlen;
+		ses->ses_buflen = buflen;
 	}
 
 	/* CBC uses 16, CTR/XTS only 8. */
@@ -499,9 +513,7 @@ aesni_encdec(struct cryptop *crp, struct cryptodesc *crd,
 
 	if (crda) {
 		/* Supply GMAC with AAD */
-		aadlen = crda->crd_len;
 		if (crda->crd_flags & CRD_F_ESN) {
-			aadlen += 4;
 			/* SPI */
 			if (crp->crp_flags & CRYPTO_F_IMBUF)
 				m_copydata((struct mbuf *)crp->crp_buf,
@@ -714,3 +726,65 @@ ghash_update_pclmul(GHASH_CTX *ghash, uint8_t *src, size_t len)
 	aesni_gmac_update(ghash, src, len);
 	fpu_kernel_exit();
 }
+
+#ifdef UVM_SWAP_ENCRYPT
+
+#include <uvm/uvm_swap_encrypt.h>
+
+struct aesni_session aesni_swap_ses __aligned(16);
+
+int
+aesni_swap_key_prepare(struct swap_key *key, int encrypt)
+{
+	fpu_kernel_enter();
+	aesni_set_key(&aesni_swap_ses, (uint8_t *)key->key, sizeof(key->key));
+	fpu_kernel_exit();
+
+	return 0;
+}
+
+void
+aesni_swap_key_cleanup(void)
+{
+	explicit_bzero(&aesni_swap_ses.ses_ekey,
+	    sizeof(aesni_swap_ses.ses_ekey));
+	explicit_bzero(&aesni_swap_ses.ses_dkey,
+	    sizeof(aesni_swap_ses.ses_dkey));
+}
+
+void
+aesni_swap_encrypt(caddr_t src, caddr_t dst, u_int64_t block, size_t count)
+{
+	uint32_t iv[4];
+
+	iv[0] = block >> 32; iv[1] = block; iv[2] = ~iv[0]; iv[3] = ~iv[1];
+
+	fpu_kernel_enter();
+	aesni_enc(&aesni_swap_ses, (uint8_t *)iv, (uint8_t *)iv);
+	aesni_cbc_enc(&aesni_swap_ses, dst, src, count, (uint8_t *)iv);
+	fpu_kernel_exit();
+}
+
+void
+aesni_swap_decrypt(caddr_t src, caddr_t dst, u_int64_t block, size_t count)
+{
+	uint32_t iv[4];
+	
+	iv[0] = block >> 32; iv[1] = block; iv[2] = ~iv[0]; iv[3] = ~iv[1];
+
+	fpu_kernel_enter();
+	aesni_enc(&aesni_swap_ses, (uint8_t *)iv, (uint8_t *)iv);
+	aesni_cbc_dec(&aesni_swap_ses, dst, src, count, (uint8_t *)iv);
+	fpu_kernel_exit();
+}
+
+void
+aesni_swap_setup(void)
+{
+	swap_key_prepare_fcn = aesni_swap_key_prepare;
+	swap_key_cleanup_fcn = aesni_swap_key_cleanup;
+	swap_encrypt_fcn = aesni_swap_encrypt;
+	swap_decrypt_fcn = aesni_swap_decrypt;
+}
+
+#endif /* UVM_SWAP_ENCRYPT */

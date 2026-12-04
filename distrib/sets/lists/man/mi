@@ -266,9 +266,11 @@
 ./usr/share/man/man1/perl5401delta.1
 ./usr/share/man/man1/perl5402delta.1
 ./usr/share/man/man1/perl5403delta.1
+./usr/share/man/man1/perl5404delta.1
 ./usr/share/man/man1/perl5420delta.1
 ./usr/share/man/man1/perl5421delta.1
 ./usr/share/man/man1/perl5422delta.1
+./usr/share/man/man1/perl5423delta.1
 ./usr/share/man/man1/perl561delta.1
 ./usr/share/man/man1/perl56delta.1
 ./usr/share/man/man1/perl581delta.1
@@ -1644,6 +1646,7 @@
 ./usr/share/man/man4/hitemp.4
 ./usr/share/man/man4/hme.4
 ./usr/share/man/man4/hotplug.4
+./usr/share/man/man4/hpec.4
 ./usr/share/man/man4/hppa/asp.4
 ./usr/share/man/man4/hppa/astro.4
 ./usr/share/man/man4/hppa/cpu.4
@@ -1665,6 +1668,7 @@
 ./usr/share/man/man4/hppa/power.4
 ./usr/share/man/man4/hppa/runway.4
 ./usr/share/man/man4/hppa/ssio.4
+./usr/share/man/man4/hppa/summitfb.4
 ./usr/share/man/man4/hppa/uturn.4
 ./usr/share/man/man4/hppa/wax.4
 ./usr/share/man/man4/hsq.4
@@ -1757,6 +1761,7 @@
 ./usr/share/man/man4/isa.4
 ./usr/share/man/man4/isagpio.4
 ./usr/share/man/man4/isapnp.4
+./usr/share/man/man4/islchg.4
 ./usr/share/man/man4/islrtc.4
 ./usr/share/man/man4/ispi.4
 ./usr/share/man/man4/it.4
@@ -1795,21 +1800,6 @@
 ./usr/share/man/man4/lmn.4
 ./usr/share/man/man4/lmtemp.4
 ./usr/share/man/man4/lo.4
-./usr/share/man/man4/loongson/apm.4
-./usr/share/man/man4/loongson/autoconf.4
-./usr/share/man/man4/loongson/bonito.4
-./usr/share/man/man4/loongson/gdiumiic.4
-./usr/share/man/man4/loongson/glxclk.4
-./usr/share/man/man4/loongson/glxpcib.4
-./usr/share/man/man4/loongson/htb.4
-./usr/share/man/man4/loongson/intro.4
-./usr/share/man/man4/loongson/leioc.4
-./usr/share/man/man4/loongson/mem.4
-./usr/share/man/man4/loongson/sisfb.4
-./usr/share/man/man4/loongson/smfb.4
-./usr/share/man/man4/loongson/stsec.4
-./usr/share/man/man4/loongson/voyager.4
-./usr/share/man/man4/loongson/ykbec.4
 ./usr/share/man/man4/lpt.4
 ./usr/share/man/man4/luna88k/autoconf.4
 ./usr/share/man/man4/luna88k/cbus.4
@@ -1907,6 +1897,7 @@
 ./usr/share/man/man4/mvsw.4
 ./usr/share/man/man4/mvtemp.4
 ./usr/share/man/man4/mvuart.4
+./usr/share/man/man4/mwx.4
 ./usr/share/man/man4/myx.4
 ./usr/share/man/man4/ne.4
 ./usr/share/man/man4/neo.4
@@ -2025,6 +2016,8 @@
 ./usr/share/man/man4/qcdpc.4
 ./usr/share/man/man4/qcdrm.4
 ./usr/share/man/man4/qcdwusb.4
+./usr/share/man/man4/qcgcc.4
+./usr/share/man/man4/qcgeniqup.4
 ./usr/share/man/man4/qcgpio.4
 ./usr/share/man/man4/qciic.4
 ./usr/share/man/man4/qcpdc.4
@@ -2053,6 +2046,8 @@
 ./usr/share/man/man4/rge.4
 ./usr/share/man/man4/rgephy.4
 ./usr/share/man/man4/ricohrtc.4
+./usr/share/man/man4/riscv64/aplic.4
+./usr/share/man/man4/riscv64/imsic.4
 ./usr/share/man/man4/riscv64/intro.4
 ./usr/share/man/man4/riscv64/mpfclock.4
 ./usr/share/man/man4/riscv64/mpfgpio.4
@@ -2109,8 +2104,8 @@
 ./usr/share/man/man4/rtwn.4
 ./usr/share/man/man4/rum.4
 ./usr/share/man/man4/run.4
-./usr/share/man/man4/safte.4
 ./usr/share/man/man4/sambat.4
+./usr/share/man/man4/sampdic.4
 ./usr/share/man/man4/samsabi.4
 ./usr/share/man/man4/sbus.4
 ./usr/share/man/man4/schsio.4
@@ -2306,6 +2301,7 @@
 ./usr/share/man/man4/umsm.4
 ./usr/share/man/man4/umstc.4
 ./usr/share/man/man4/umt.4
+./usr/share/man/man4/uncm.4
 ./usr/share/man/man4/unix.4
 ./usr/share/man/man4/uoaklux.4
 ./usr/share/man/man4/uoakrh.4
@@ -2434,7 +2430,6 @@
 ./usr/share/man/man5/elf.5
 ./usr/share/man/man5/ethers.5
 ./usr/share/man/man5/exports.5
-./usr/share/man/man5/fbtab.5
 ./usr/share/man/man5/files.conf.5
 ./usr/share/man/man5/forward.5
 ./usr/share/man/man5/fs.5
@@ -2714,7 +2709,6 @@
 ./usr/share/man/man8/login_skey.8
 ./usr/share/man/man8/login_token.8
 ./usr/share/man/man8/login_yubikey.8
-./usr/share/man/man8/loongson/MAKEDEV.8
 ./usr/share/man/man8/lpc.8
 ./usr/share/man/man8/lpd.8
 ./usr/share/man/man8/luna88k/MAKEDEV.8
@@ -2847,6 +2841,8 @@
 ./usr/share/man/man8/rpc.statd.8
 ./usr/share/man/man8/rpcinfo.8
 ./usr/share/man/man8/rpki-client.8
+./usr/share/man/man8/rtrctl.8
+./usr/share/man/man8/rtrd.8
 ./usr/share/man/man8/sa.8
 ./usr/share/man/man8/sasyncd.8
 ./usr/share/man/man8/savecore.8

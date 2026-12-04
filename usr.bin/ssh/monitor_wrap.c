@@ -1,4 +1,4 @@
-/* $OpenBSD: monitor_wrap.c,v 1.147 2026/05/31 11:30:50 djm Exp $ */
+/* $OpenBSD: monitor_wrap.c,v 1.154 2026/11/26 22:16:57 djm Exp $ */
 /*
  * Copyright 2002 Niels Provos <provos@citi.umich.edu>
  * Copyright 2002 Markus Friedl <markus@openbsd.org>
@@ -120,12 +120,22 @@ mm_reap(void)
 
 	if (!mm_is_monitor())
 		return;
+	/*
+	 * Once the child has been reaped its PID may be reused by an
+	 * unrelated process, so stop forwarding signals to it and record
+	 * that it is gone for cleanup_exit(). m_pid must remain set as
+	 * mm_is_monitor() depends on it.
+	 */
+	ssh_signal(SIGHUP, SIG_IGN);
+	ssh_signal(SIGTERM, SIG_IGN);
+	ssh_signal(SIGINT, SIG_IGN);
 	while (waitpid(pmonitor->m_pid, &status, 0) == -1) {
 		if (errno == EINTR)
 			continue;
 		pmonitor->m_pid = -1;
 		fatal_f("waitpid: %s", strerror(errno));
 	}
+	pmonitor->m_child_reaped = 1;
 	if (WIFEXITED(status)) {
 		if (WEXITSTATUS(status) != 0) {
 			debug_f("child exited with status %d",
@@ -371,7 +381,12 @@ out:
 	mm_decode_activate_server_options(ssh, m);
 	server_process_permitopen(ssh);
 	server_process_channel_timeouts(ssh);
+	channel_set_tcp_keepalives(ssh,
+	    options.tcp_keep_alive == SSH_KEEPALIVES_ALL);
 	kex_set_server_sig_algs(ssh, options.pubkey_accepted_algos);
+	kex_set_warn_weak_crypto(ssh, options.warn_weak_crypto);
+	ssh_packet_set_rekey_limits(ssh, options.rekey_limit,
+	    options.rekey_interval);
 	sshbuf_free(m);
 
 	return (pw);
@@ -656,7 +671,23 @@ mm_session_pty_cleanup2(Session *s)
 		error("close(s->ptymaster/%d): %s",
 		    s->ptymaster, strerror(errno));
 
+	/*
+	 * If no command was started on this pty then do_exec_pty() never
+	 * took over the descriptors received in mm_pty_allocate(), so close
+	 * them here. Otherwise the channel owns the master and the slave was
+	 * closed after the fork.
+	 */
+	if (s->pid == 0) {
+		if (close(s->ptyfd) == -1)
+			error("close(s->ptyfd/%d): %s",
+			    s->ptyfd, strerror(errno));
+		if (close(s->ttyfd) == -1)
+			error("close(s->ttyfd/%d): %s",
+			    s->ttyfd, strerror(errno));
+	}
+
 	/* unlink pty from session */
+	s->ptyfd = s->ptymaster = -1;
 	s->ttyfd = -1;
 }
 
@@ -956,7 +987,8 @@ server_process_permitopen(struct ssh *ssh)
 void
 server_process_channel_timeouts(struct ssh *ssh)
 {
-	u_int i, secs;
+	u_int i;
+	double secs;
 	char *type;
 
 	debug3_f("setting %u timeouts", options.num_channel_timeouts);
@@ -979,7 +1011,7 @@ server_get_connection_info(struct ssh *ssh, int populate, int use_dns)
 
 	if (ssh == NULL || !populate)
 		return &ci;
-	ci.host = use_dns ? ssh_remote_hostname(ssh) : ssh_remote_ipaddr(ssh);
+	ci.host = auth_get_canonical_hostname(ssh, use_dns);
 	ci.address = ssh_remote_ipaddr(ssh);
 	ci.laddress = ssh_local_ipaddr(ssh);
 	ci.lport = ssh_local_port(ssh);

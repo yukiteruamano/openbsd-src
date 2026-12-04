@@ -1,3 +1,4 @@
+/*	$OpenBSD: spfwalk.c,v 1.22 2026/11/11 18:58:05 bluhm Exp $	*/
 /*
  * Copyright (c) 2017 Gilles Chehade <gilles@poolp.org>
  *
@@ -151,8 +152,8 @@ dispatch_record(struct asr_result *ar, void *arg)
 	unpack_query(&pack, &q);
 
 	for (; h.ancount; h.ancount--) {
-		unpack_rr(&pack, &rr);
-		/**/
+		if (unpack_rr(&pack, &rr) == -1)
+			break;
 		tgt->dispatch(&rr, tgt);
 	}
 end:

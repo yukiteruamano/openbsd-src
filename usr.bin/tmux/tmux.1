@@ -1,4 +1,4 @@
-.\" $OpenBSD: tmux.1,v 1.1095 2026/06/19 16:25:43 nicm Exp $
+.\" $OpenBSD: tmux.1,v 1.1211 2026/12/02 15:08:43 nicm Exp $
 .\"
 .\" Copyright (c) 2007 Nicholas Marriott <nicholas.marriott@gmail.com>
 .\"
@@ -14,7 +14,7 @@
 .\" IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 .\" OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 .\"
-.Dd $Mdocdate: June 19 2026 $
+.Dd $Mdocdate: December 2 2026 $
 .Dt TMUX 1
 .Os
 .Sh NAME
@@ -354,16 +354,24 @@ Force redraw of the attached client.
 Select a new session for the attached client interactively.
 .It t
 Show the time.
+.It T
+Change the current pane title.
 .It w
 Choose the current window interactively.
 .It x
 Kill the current pane.
 .It z
 Toggle zoom state of the current pane.
+.It Tab
+Choose a new window and session by fuzzy matching.
 .It {
 Swap the current pane with the previous pane.
 .It }
 Swap the current pane with the next pane.
+.It g 1, 2, 3, 4
+.It g Up, Down, Left, Right
+Move floating pane to corners or edges.
+Meta resizes the pane as well.
 .It \[ti]
 Show previous messages from
 .Nm ,
@@ -376,10 +384,11 @@ Change to the pane above, below, to the left, or to the right of the current
 pane.
 .It M\-1 to M\-7
 Arrange panes in one of the seven preset layouts:
-even\-horizontal, even\-vertical,
-main\-horizontal, main\-horizontal\-mirrored,
-main\-vertical, main\-vertical\-mirrored,
-or tiled.
+.Cm even\-horizontal , even\-vertical ,
+.Cm main\-horizontal , main\-horizontal\-mirrored ,
+.Cm main\-vertical , main\-vertical\-mirrored ,
+or
+.Cm tiled .
 .It Space
 Arrange the current window in the next preset layout.
 .It M\-n
@@ -842,6 +851,7 @@ Each has a single-character alternative form.
 .It Li "{next}" Ta "+" Ta "The next window by number"
 .It Li "{previous}" Ta "\-" Ta "The previous window by number"
 .It Li "{current}" Ta "@" Ta "The current window"
+.It Li "{mouse}" Ta "=" Ta "The window where the mouse event happened"
 .El
 .Pp
 .Ar target\-pane
@@ -875,6 +885,8 @@ The following special tokens are available for the pane index:
 .It Li "{left\-of}" Ta "" Ta "The pane to the left of the active pane"
 .It Li "{right\-of}" Ta "" Ta "The pane to the right of the active pane"
 .It Li "{active}" Ta "@" Ta "The active pane"
+.It Li "{marked}" Ta "~" Ta "The marked pane"
+.It Li "{mouse}" Ta "=" Ta "The pane where the mouse event happened"
 .El
 .Pp
 The tokens
@@ -981,13 +993,19 @@ Will run:
 /bin/sh \-c \[aq]vi \[ti]/.tmux.conf\[aq]
 .Ed
 .Pp
+Unless specified, tmux uses the value of
+.Ic default\-shell
+in place of
+.Pa /bin/sh .
+.Pp
 Additionally, the
 .Ic new\-window ,
 .Ic new\-session ,
 .Ic split\-window ,
-.Ic respawn\-window
-and
+.Ic respawn\-window ,
 .Ic respawn\-pane
+and
+.Ic display\-popup
 commands allow
 .Ar shell\-command
 to be given as multiple arguments and executed directly (without
@@ -1101,22 +1119,22 @@ detaching the client, typically causing it to exit.
 sets a comma-separated list of client flags.
 The flags are:
 .Bl -tag -width Ds
-.It active\-pane
-the client has an independent active pane
-.It ignore\-size
+.It Cm ignore\-size
 the client does not affect the size of other clients
-.It no\-detach\-on\-destroy
+.It Cm new\-layouts
+use the new layout string format
+.It Cm no\-detach\-on\-destroy
 do not detach the client when the session it is attached to is destroyed if
 there are any other sessions
-.It no\-output
+.It Cm no\-output
 the client does not receive pane output in control mode
-.It pause\-after=seconds
+.It Cm pause\-after Ns = Ns Ar seconds
 output is paused once the pane is
 .Ar seconds
 behind in control mode
-.It read\-only
+.It Cm read\-only
 the client is read-only
-.It wait\-exit
+.It Cm wait\-exit
 wait for an empty line input before exiting in control mode
 .El
 .Pp
@@ -1126,19 +1144,12 @@ turns a flag off if the client is already attached.
 .Fl r
 is an alias for
 .Fl f
-.Ar read\-only,ignore\-size .
+.Cm read\-only , Ns Cm ignore\-size .
 When a client is read-only, only keys bound to the
 .Ic detach\-client
 or
 .Ic switch\-client
 commands have any effect.
-A client with the
-.Ar active\-pane
-flag allows the active pane to be selected independently of the window's active
-pane used by clients without the flag.
-This only affects the cursor position and commands issued from the client;
-other features such as hooks and styles continue to use the window's active
-pane.
 .Pp
 If no server is started,
 .Ic attach\-session
@@ -1258,6 +1269,7 @@ If
 is specified, list only clients connected to that session.
 .Tg lscm
 .It Xo Ic list\-commands
+.Op Fl h
 .Op Fl F Ar format
 .Op Ar command
 .Xc
@@ -1266,6 +1278,11 @@ List the syntax of
 .Ar command
 or - if omitted - of all commands supported by
 .Nm .
+With
+.Fl h ,
+show command names and a short description.
+.Fl h
+twice shows syntax as well.
 .Tg ls
 .It Xo Ic list\-sessions
 .Op Fl r
@@ -1431,7 +1448,7 @@ and sets an environment variable for the newly created session; it may be
 specified multiple times.
 .Tg refresh
 .It Xo Ic refresh\-client
-.Op Fl cDlLRSU
+.Op Fl cDlLqRSU
 .Op Fl A Ar pane:state
 .Op Fl B Ar name:what:format
 .Op Fl C Ar size
@@ -1509,7 +1526,7 @@ If
 .Ql continue ,
 .Nm
 will return to sending output to the pane if it was paused (manually or with the
-.Ar pause\-after
+.Cm pause\-after
 flag).
 If
 .Ql pause ,
@@ -1558,6 +1575,9 @@ requests the clipboard from the client using the
 .Xr xterm 1
 escape sequence and stores it in a new paste buffer.
 .Pp
+.Fl q
+queries the client terminal for its size.
+.Pp
 .Fl L ,
 .Fl R ,
 .Fl U
@@ -1574,12 +1594,16 @@ See the
 option.
 .Tg rename
 .It Xo Ic rename\-session
+.Op Fl n
 .Op Fl t Ar target\-session
 .Ar new\-name
 .Xc
 .D1 Pq alias: Ic rename
 Rename the session to
 .Ar new\-name .
+The name is expanded as a format unless
+.Fl n
+is given.
 .It Xo Ic server\-access
 .Op Fl adglrw
 .Op Ar user | group
@@ -1752,9 +1776,9 @@ to specify the field to sort on: one of
 (time).
 .Fl r
 toggles the client
-.Ic read\-only
+.Cm read\-only
 and
-.Ic ignore\-size
+.Cm ignore\-size
 flags (see the
 .Ic attach\-session
 command).
@@ -2000,6 +2024,25 @@ Same as
 .Ic copy\-pipe
 but also exit copy mode.
 .It Xo
+.Ic copy\-pipe\-output
+.Op Fl aCP
+.Op Ar command
+.Op Ar prefix
+.Xc
+Copy the current OSC 133 command output, pipe it to
+.Ar command ,
+and clear the selection.
+.Ar prefix
+is used to name the new paste buffer.
+.It Xo
+.Ic copy\-output
+.Op Fl aCP
+.Op Ar prefix
+.Xc
+Copy the current OSC 133 command output and clear the selection.
+.Ar prefix
+is used to name the new paste buffer.
+.It Xo
 .Ic copy\-selection
 .Op Fl CP
 .Op Ar prefix
@@ -2152,6 +2195,31 @@ before the target.
 .Xc
 Jump to the last mark.
 .It Xo
+.Ic keep\-column\-on
+.Xc
+Keep the cursor column when moving vertically.
+.It Xo
+.Ic keep\-column\-off
+.Xc
+Do not keep the cursor column when moving vertically.
+.It Xo
+.Ic keep\-column\-toggle
+.Xc
+Toggle keeping the cursor column when moving vertically.
+.It Xo
+.Ic line\-numbers\-on
+.Xc
+Show line numbers in copy mode.
+.It Xo
+.Ic line\-numbers\-off
+.Xc
+Hide line numbers in copy mode.
+.It Xo
+.Ic line\-numbers\-toggle
+(emacs: L)
+.Xc
+Toggle line numbers in copy mode.
+.It Xo
 .Ic middle\-line
 (vi: M)
 (emacs: M\-r)
@@ -2191,19 +2259,44 @@ Move to the end of the next word.
 .Xc
 Same as
 .Ic next\-word
-but use a space alone as the word separator.
+but treat all non-whitespace characters as part of a word.
 .It Xo
 .Ic next\-space\-end
 (vi: E)
 .Xc
 Same as
 .Ic next\-word\-end
-but use a space alone as the word separator.
+but treat all non-whitespace characters as part of a word.
 .It Xo
 .Ic other\-end
 (vi: o)
 .Xc
 Switch at which end of the selection the cursor sits.
+.It Xo
+.Ic open\-output
+.Op Fl a
+.Op Ar command
+(vi: M\-e)
+(emacs: e)
+.Xc
+Open the current OSC 133 command output in an editor.
+If
+.Ar command
+is given, it is used as the editor command; otherwise, the
+.Ic editor
+option is used.
+.It Xo
+.Ic open\-selection
+.Op Ar command
+(vi: M\-e)
+(emacs: e)
+.Xc
+Open the current selection in an editor.
+If
+.Ar command
+is given, it is used as the editor command; otherwise, the
+.Ic editor
+option is used.
 .It Xo
 .Ic page\-down
 (vi: C\-f)
@@ -2245,6 +2338,21 @@ Same as
 .Ic pipe
 but also exit copy mode.
 .It Xo
+.Ic pipe\-output
+.Op Fl a
+.Op Ar command
+.Xc
+Pipe the current OSC 133 command output to
+.Ar command
+and clear the selection.
+.It Xo
+.Ic pipe\-selection
+.Op Ar command
+.Xc
+Pipe the selected text to
+.Ar command
+and clear the selection.
+.It Xo
 .Ic previous\-matching\-bracket
 (emacs: M\-C\-b)
 .Xc
@@ -2272,7 +2380,7 @@ Move to the previous word.
 .Xc
 Same as
 .Ic previous\-word
-but use a space alone as the word separator.
+but treat all non-whitespace characters as part of a word.
 .It Xo
 .Ic rectangle\-on
 .Xc
@@ -2304,9 +2412,13 @@ the bottom and is paused while a selection is in progress.
 .Xc
 Turn off automatic refresh of the content from the pane.
 .It Xo
-.Ic refresh\-toggle
+.Ic refresh\-now
 (vi: r)
 (emacs: r)
+.Xc
+Refresh the content from the pane once.
+.It Xo
+.Ic refresh\-toggle
 .Xc
 Toggle automatic refresh of the content from the pane.
 .It Xo
@@ -2323,7 +2435,7 @@ Scroll down.
 If
 .Ic mode\-keys
 is
-.Ic vi ,
+.Cm vi ,
 the cursor is fixed relative to the text.
 .It Xo
 .Ic scroll\-down\-and\-cancel
@@ -2334,7 +2446,8 @@ but also exit copy mode if the cursor reaches the bottom.
 .It Xo
 .Ic scroll\-exit\-on
 .Xc
-Turn on exiting copy mode when scrolling to the end of the buffer.
+Turn on exiting copy mode when scrolling to the end of the buffer, unless a
+selection is present.
 .It Xo
 .Ic scroll\-exit\-off
 .Xc
@@ -2369,7 +2482,7 @@ Scroll up.
 If
 .Ic mode\-keys
 is
-.Ic vi ,
+.Cm vi ,
 the cursor is fixed relative to the text.
 .It Xo
 .Ic search\-again
@@ -2389,6 +2502,17 @@ Search backwards for the specified text.
 (emacs: C\-r)
 .Xc
 Search backwards incrementally for the specified text.
+Is expected to be used with the
+.Fl i
+flag to the
+.Ic command\-prompt
+command.
+.It Xo
+.Ic search\-backward\-incremental\-regex
+.Ar regex
+(emacs: C\-M\-r)
+.Xc
+Search backwards incrementally for the specified regular expression.
 Is expected to be used with the
 .Fl i
 flag to the
@@ -2417,10 +2541,26 @@ flag to the
 .Ic command\-prompt
 command.
 .It Xo
+.Ic search\-forward\-incremental\-regex
+.Ar regex
+(emacs: C\-M\-s)
+.Xc
+Search forward incrementally for the specified regular expression.
+Is expected to be used with the
+.Fl i
+flag to the
+.Ic command\-prompt
+command.
+.It Xo
 .Ic search\-forward\-text
 .Ar text
 .Xc
 Search forward for the specified plain text.
+.It Xo
+.Ic search\-reset
+.Xc
+Reset the saved origin so that the next incremental search starts at the
+current cursor position.
 .It Xo
 .Ic search\-reverse
 (vi: N)
@@ -2428,6 +2568,13 @@ Search forward for the specified plain text.
 .Xc
 Repeat the last search in the reverse direction (forward becomes backward and
 backward becomes forward).
+.It Xo
+.Ic select\-output
+.Op Fl a
+(vi: M\-o)
+(emacs: C\-o)
+.Xc
+Select the current OSC 133 command output.
 .It Xo
 .Ic select\-line
 (vi: V)
@@ -2486,6 +2633,9 @@ perform an incremental search and expect to be used with the
 flag to the
 .Ic command\-prompt
 command.
+The
+.Ql \-incremental\-regex
+variants do the same but search for a regular expression.
 .Ql search\-again
 repeats the last search and
 .Ql search\-reverse
@@ -2552,8 +2702,8 @@ Word separators can be customized with the
 session option.
 Next word moves to the start of the next word, next word end to the end of the
 next word and previous word to the start of the previous word.
-The three next and previous space keys work similarly but use a space alone as
-the word separator.
+The three next and previous space keys work similarly but treat all
+non-whitespace characters as part of a word.
 Setting
 .Em word\-separators
 to the empty string makes next/previous word equivalent to next/previous space.
@@ -2579,7 +2729,7 @@ The synopsis for the
 command is:
 .Bl -tag -width Ds
 .It Xo Ic copy\-mode
-.Op Fl deHMqSu
+.Op Fl dekHMqSu
 .Op Fl s Ar src\-pane
 .Op Fl t Ar target\-pane
 .Xc
@@ -2611,6 +2761,7 @@ instead of
 .Fl e
 specifies that scrolling to the bottom of the history (to the visible screen)
 should exit copy mode.
+This will not happen if a selection is present.
 While in copy mode, pressing a key other than those used for scrolling will
 disable this behaviour.
 This is intended to allow fast scrolling through a pane's history, for
@@ -2619,6 +2770,9 @@ example with:
 bind PageUp copy\-mode \-eu
 bind PageDown copy\-mode \-ed
 .Ed
+.Pp
+.Fl k
+kills the pane when the mode is exited.
 .El
 .Pp
 A number of preset arrangements of panes are available, these are called
@@ -2634,33 +2788,38 @@ as normal.
 .Pp
 The following layouts are supported:
 .Bl -tag -width Ds
-.It Ic even\-horizontal
+.It Cm even\-horizontal
 Panes are spread out evenly from left to right across the window.
-.It Ic even\-vertical
+.It Cm even\-vertical
 Panes are spread evenly from top to bottom.
-.It Ic main\-horizontal
+.It Cm main\-horizontal
 A large (main) pane is shown at the top of the window and the remaining panes
 are spread from left to right in the leftover space at the bottom.
 Use the
 .Em main\-pane\-height
 window option to specify the height of the top pane.
-.It Ic main\-horizontal\-mirrored
+.It Cm main\-horizontal\-mirrored
 The same as
-.Ic main\-horizontal
+.Cm main\-horizontal
 but mirrored so the main pane is at the bottom of the window.
-.It Ic main\-vertical
+.It Cm main\-vertical
 A large (main) pane is shown on the left of the window and the remaining panes
 are spread from top to bottom in the leftover space on the right.
 Use the
 .Em main\-pane\-width
 window option to specify the width of the left pane.
-.It Ic main\-vertical\-mirrored
+.It Cm main\-vertical\-mirrored
 The same as
-.Ic main\-vertical
+.Cm main\-vertical
 but mirrored so the main pane is on the right of the window.
-.It Ic tiled
-Panes are spread out as evenly as possible over the window in both rows and
+.It Cm tiled
+By default, panes are spread out as evenly as possible over the window in both rows and
 columns.
+The
+.Em tiled\-layout\-min\-columns
+and
+.Em tiled\-layout\-max\-columns
+options control the minimum and maximum columns.
 .El
 .Pp
 In addition,
@@ -2673,8 +2832,8 @@ For example:
 .Bd -literal -offset indent
 $ tmux list\-windows
 0: ksh [159x48]
-    layout: bb62,159x48,0,0{79x48,0,0,79x48,80,0}
-$ tmux select\-layout \[aq]bb62,159x48,0,0{79x48,0,0,79x48,80,0}\[aq]
+    layout: {"V":2,"L":{"t":"h","w":159,"h":48,"x":0,"y":0,"c":[{"t":"p","w":79,"h":48,"x":0,"y":0,"l":0,"i":0,"I":"%0"},{"t":"p","w":79,"h":48,"x":80,"y":0,"a":true,"i":1,"I":"%2"}]}}
+$ tmux select\-layout \[aq]{"V":2,"L":{"t":"h","w":159,"h":48,"x":0,"y":0,"c":[{"t":"p","w":79,"h":48,"x":0,"y":0,"l":0,"i":0,"I":"%0"},{"t":"p","w":79,"h":48,"x":80,"y":0,"a":true,"i":1,"I":"%2"}]}}\[aq]
 .Ed
 .Pp
 .Nm
@@ -2686,11 +2845,15 @@ Commands related to windows and panes are as follows:
 .Bl -tag -width Ds
 .Tg breakp
 .It Xo Ic break\-pane
-.Op Fl abdP
+.Op Fl abdPW
 .Op Fl F Ar format
 .Op Fl n Ar window\-name
 .Op Fl s Ar src\-pane
 .Op Fl t Ar dst\-window
+.Op Fl x Ar width
+.Op Fl y Ar height
+.Op Fl X Ar x-position
+.Op Fl Y Ar y-position
 .Xc
 .D1 Pq alias: Ic breakp
 Break
@@ -2713,9 +2876,52 @@ By default, it uses the format
 .Ql #{session_name}:#{window_index}.#{pane_index}
 but a different format may be specified with
 .Fl F .
+.Pp
+If the
+.Fl W
+option is given,
+.Ar src\-pane
+is lifted out of the tiled layout and made floating.
+The
+.Fl x
+and
+.Fl y
+options set the width and height of the floating pane in columns and lines
+respectively.
+The default is half the window width and a quarter the window height.
+The
+.Fl X
+and
+.Fl Y
+options set the position of the upper-left corner of the pane.
+If omitted, new floating panes are cascaded from the top-left of the window.
+The
+.Fl x ,
+.Fl y ,
+.Fl X ,
+and
+.Fl Y
+options may be followed by
+.Ql %
+to specify a percentage of the window size.
+.Pp
+If the pane had previously been floating, the position and sizes are restored
+from the saved values not specified by the
+.Fl x ,
+.Fl y ,
+.Fl X ,
+and
+.Fl Y
+options.
+.Pp
+If
+.Fl d
+is given, the active pane is not changed.
+The pane must not already be floating or hidden, and the window must not
+be zoomed.
 .Tg capturep
 .It Xo Ic capture\-pane
-.Op Fl aeFHLpPqCJMN
+.Op Fl aeFHILpPRqCJMNT
 .Op Fl b Ar buffer\-name
 .Op Fl E Ar end\-line
 .Op Fl S Ar start\-line
@@ -2757,6 +2963,8 @@ captures only any output that the pane has received that is the beginning of an
 as-yet incomplete escape sequence.
 .Fl L
 includes the line number at the start of each line and
+.Fl I
+includes the time each line entered the history, or zero if not available.
 .Fl F
 includes the flags (where
 .Ql -
@@ -2775,6 +2983,8 @@ With
 .Fl H ,
 only hyperlinks in the specified lines are captured.
 Multiple hyperlinks on the same line are separated by spaces.
+.Fl R
+dumps the internal grid data for diagnostics.
 .Pp
 .Fl S
 and
@@ -2790,7 +3000,7 @@ the end of the visible pane.
 The default is to capture only the visible contents of the pane.
 .It Xo
 .Ic choose\-client
-.Op Fl hkNryZ
+.Op Fl hikNryZ
 .Op Fl F Ar format
 .Op Fl f Ar filter
 .Op Fl K Ar key\-format
@@ -2827,9 +3037,11 @@ The following keys may be used in client mode:
 .It Li "z" Ta "Suspend selected client"
 .It Li "Z" Ta "Suspend tagged clients"
 .It Li "f" Ta "Enter a format to filter items"
+.It Li "c" Ta "Clear the current filter"
 .It Li "O" Ta "Change sort order"
 .It Li "r" Ta "Reverse sort order"
 .It Li "v" Ta "Toggle preview"
+.It Li "i" Ta "Change view (preview and client information)"
 .It Li "F1 or C\-h" Ta "Display help"
 .It Li "q" Ta "Exit mode"
 .El
@@ -2864,6 +3076,8 @@ a format for each shortcut key; both are evaluated once for each line.
 .Pp
 .Fl N
 starts without the preview or if given twice with the larger preview.
+.Fl i
+starts showing client information instead of the preview.
 .Fl h
 hides the pane containing the mode.
 .Fl k
@@ -2910,6 +3124,7 @@ The following keys may be used in tree mode:
 .It Li "M\-\-" Ta "Collapse all items"
 .It Li "x" Ta "Kill selected item"
 .It Li "X" Ta "Kill tagged items"
+.It Li "R" Ta "Rename the selected session, window or pane title"
 .It Li "<" Ta "Scroll list of previews left"
 .It Li ">" Ta "Scroll list of previews right"
 .It Li "C\-s" Ta "Search by name"
@@ -2922,11 +3137,12 @@ The following keys may be used in tree mode:
 .It Li "C\-t" Ta "Tag all items"
 .It Li "\&:" Ta "Run a command for each tagged item"
 .It Li "f" Ta "Enter a format to filter items"
+.It Li "c" Ta "Clear the current filter"
 .It Li "H" Ta "Jump to the starting pane"
 .It Li "O" Ta "Change sort order"
 .It Li "r" Ta "Reverse sort order"
 .It Li "v" Ta "Toggle preview"
-.It Li "i" Ta "Change view (preview and client information)"
+.It Li "i" Ta "Change view (preview and session, window and pane information)"
 .It Li "F1 or C\-h" Ta "Display help"
 .It Li "q" Ta "Exit mode"
 .El
@@ -2967,7 +3183,7 @@ first.
 .Fl N
 starts without the preview or if given twice with the larger preview.
 .Fl i
-starts showing client information instead of the preview.
+starts showing session, window and pane information instead of the preview.
 .Fl h
 hides the pane containing the mode.
 .Fl k
@@ -2985,17 +3201,18 @@ The
 command works only if at least one client is attached.
 .It Xo
 .Ic customize\-mode
-.Op Fl kNZ
+.Op Fl kNyZ
 .Op Fl F Ar format
 .Op Fl f Ar filter
 .Op Fl t Ar target\-pane
-.Op Ar template
 .Xc
 Put a pane into customize mode, where options and key bindings may be browsed
 and modified from a list.
 Option values in the list are shown for the active pane in the current window.
 .Fl Z
 zooms the pane.
+.Fl y
+disables any confirmation prompts.
 The following keys may be used in customize mode:
 .Bl -column "KeyXXXXXX" "Function" -offset indent
 .It Sy "Key" Ta Sy "Function"
@@ -3011,6 +3228,7 @@ The following keys may be used in customize mode:
 .It Li "w" Ta "Set window option value, if option is for pane and window"
 .It Li "d" Ta "Set an option or key to the default"
 .It Li "D" Ta "Set tagged options and tagged keys to the default"
+.It Li "e" Ta "Open the value in an editor"
 .It Li "u" Ta "Unset an option (set to default value if global) or unbind a key"
 .It Li "U" Ta "Unset tagged options and unbind tagged keys"
 .It Li "C\-s" Ta "Search by name"
@@ -3020,6 +3238,7 @@ The following keys may be used in customize mode:
 .It Li "T" Ta "Tag no items"
 .It Li "C\-t" Ta "Tag all items"
 .It Li "f" Ta "Enter a format to filter items"
+.It Li "c" Ta "Clear the current filter"
 .It Li "v" Ta "Toggle option information"
 .It Li "F1 or C\-h" Ta "Display help"
 .It Li "q" Ta "Exit mode"
@@ -3041,21 +3260,107 @@ The
 .Ic customize-mode
 command works only if at least one client is attached.
 .It Xo
+.Ic switch\-mode
+.Op Fl krsZw
+.Op Fl F Ar format
+.Op Fl f Ar path
+.Op Fl O Ar sort\-order
+.Op Fl t Ar target\-pane
+.Op Ar command
+.Xc
+Put a pane into switch mode, where a session or window may be chosen
+interactively from a list.
+Each session or window is shown on one line and the list is narrowed by typing:
+the typed text is matched against each item with fuzzy
+matching and only matching items are shown, sorted by how well they match.
+.Fl s
+lists sessions (the default) and
+.Fl w
+lists windows.
+.Fl O
+specifies the initial sort order within matches of equal quality: one of
+.Ql index ,
+.Ql name ,
+or
+.Ql activity
+(time).
+.Fl r
+reverses the sort order.
+.Fl Z
+zooms the pane.
+The following keys may be used in switch mode:
+.Bl -column "KeyXXX" "Function" -offset indent
+.It Sy "Key" Ta Sy "Function"
+.It Li "Enter" Ta "Choose the selected item"
+.It Li "Up" Ta "Select the previous item"
+.It Li "Down" Ta "Select the next item"
+.It Li "Escape" Ta "Exit mode"
+.El
+.Pp
+After a session or window is chosen, the first instance of
+.Ql %%
+and all instances of
+.Ql %1
+are replaced by the target in
+.Ar command
+and the result executed as a command.
+If
+.Ar command
+is not given, "switch\-client \-Zt \[aq]%%\[aq]" is used.
+.Fl F
+specifies the format for each item in the list.
+.Pp
+.Fl f
+reads choices from
+.Ar path
+instead of listing sessions or windows.
+Each line is one choice.
+With
+.Fl f ,
+.Ql switch_item
+contains the original line and the default display format is
+.Ql #{switch_item} .
+Fuzzy matching uses the displayed text.
+When a choice is selected,
+.Ql %%
+and
+.Ql %1
+are replaced by the original line
+.Pp
+.Fl k
+kills the pane when the mode is exited.
+.Pp
+The appearance of matched characters is controlled by the
+.Ic switch\-mode\-match\-style
+option.
+.It Xo
 .Tg displayp
 .Ic display\-panes
-.Op Fl bN
+.Op Fl kNPZ
 .Op Fl d Ar duration
-.Op Fl t Ar target\-client
+.Op Fl s Ar source\-window
+.Op Fl t Ar target\-pane
 .Op Ar template
 .Xc
 .D1 Pq alias: Ic displayp
-Display a visible indicator of each pane shown by
-.Ar target\-client .
+Put
+.Ar target\-pane
+into panes mode, which displays a preview of the window and a visible
+indicator of each pane.
+If
+.Fl s
+is given, the panes in
+.Ar source\-window
+are displayed instead of those in the window containing
+.Ar target\-pane .
 See the
-.Ic display\-panes\-colour
+.Ic display\-panes\-colour ,
+.Ic display\-panes\-active\-colour ,
+.Ic display\-panes\-border\-style ,
+.Ic display\-panes\-format
 and
-.Ic display\-panes\-active\-colour
-session options.
+.Ic display\-panes\-time
+window options.
 The indicator is closed when a key is pressed (unless
 .Fl N
 is given) or
@@ -3067,11 +3372,16 @@ is not given,
 .Ic display\-panes\-time
 is used.
 A duration of zero means the indicator stays until a key is pressed.
+The mode is zoomed by default;
+.Fl Z
+starts it unzoomed.
+.Fl k
+kills the pane when the mode is exited.
 While the indicator is on screen, a pane may be chosen with the
 .Ql 0
 to
 .Ql 9
-keys, which will cause
+keys or by clicking it with the mouse, which will cause
 .Ar template
 to be executed as a command with
 .Ql %%
@@ -3079,9 +3389,9 @@ substituted by the pane ID.
 The default
 .Ar template
 is "select\-pane \-t \[aq]%%\[aq]".
-With
-.Fl b ,
-other commands are not blocked from running until the indicator is closed.
+If
+.Fl P
+is given, the selected pane ID is printed.
 .Tg findw
 .It Xo Ic find\-window
 .Op Fl iCNrTZ
@@ -3143,6 +3453,15 @@ is omitted and a marked pane is present (see
 .Ic select\-pane
 .Fl m ) ,
 the marked pane is used rather than the current pane.
+.Pp
+If
+.Ar src\-pane
+is floating and
+.Ar dst\-pane
+is either unspecified or equal to
+.Ar src\-pane ,
+.Ar src\-pane
+is returned to its previous position in the layout.
 .Tg killp
 .It Xo Ic kill\-pane
 .Op Fl a
@@ -3410,7 +3729,7 @@ the
 option.
 .Tg neww
 .It Xo Ic new\-window
-.Op Fl abdkPS
+.Op Fl abdEkPS
 .Op Fl c Ar start\-directory
 .Op Fl e Ar environment
 .Op Fl F Ar format
@@ -3434,24 +3753,36 @@ is the new window location.
 If
 .Fl d
 is given, the session does not make the new window the current window.
+If
+.Fl E
+is given, the initial pane is created without a running command.
 .Ar target\-window
 represents the window to be created; if the target already exists an error is
 shown, unless the
 .Fl k
 flag is used, in which case it is destroyed.
+.Ar window\-name
+is the name given to the new window, if any.
+.Pp
 If
 .Fl S
-is given and a window named
-.Ar window\-name
-already exists, it is selected (unless
+is given, an existing window is selected instead of creating a new one
+(unless
 .Fl d
-is also given in which case the command does nothing).
+is also given in which case the command does nothing):
+.Ar target\-window
+is preferred if it already identifies an existing window; otherwise a
+window named
+.Ar window\-name
+is selected if one exists.
 .Pp
 .Ar shell\-command
 is the command to execute.
 If
 .Ar shell\-command
 is not specified, the value of the
+.Ic window\-default\-command
+or
 .Ic default\-command
 option is used.
 .Fl c
@@ -3493,7 +3824,7 @@ but a different format may be specified with
 .Fl F .
 .Tg newp
 .It Xo Ic new\-pane
-.Op Fl bdefhIkPvWZ
+.Op Fl AbCDdEfhIkKLMOPvWZ
 .Op Fl B Ar border\-lines
 .Op Fl c Ar start\-directory
 .Op Fl e Ar environment
@@ -3506,101 +3837,72 @@ but a different format may be specified with
 .Op Fl S Ar active\-border\-style
 .Op Fl t Ar target\-pane
 .Op Fl T Ar title
+.Op Fl x Ar width
+.Op Fl y Ar height
+.Op Fl X Ar x-position
+.Op Fl Y Ar y-position
 .Op Ar shell\-command Op Ar argument ...
 .Xc
 .D1 Pq alias: Ic newp
-Create a new pane.
-The new pane is created by splitting
-.Ar target\-pane .
-If
-.Fl d
-is given, the session does not make the new pane the current pane.
-.Fl Z
-zooms if the window is not zoomed, or keeps it zoomed if already zoomed.
-.Fl s
-sets the style for the pane content.
-.Fl S
-sets the border style when the pane is active and
-.Fl R
-sets the border style when the pane is inactive (see
-.Sx STYLES ) .
-.Fl T
-sets the pane title.
+Creates a new floating pane.
+The
+.Fl x
+and
+.Fl y
+options set the width and height of the floating pane in columns and lines
+respectively.
+The default is half the window width and a quarter the window height.
+The
+.Fl X
+and
+.Fl Y
+options set the position of the upper-left corner of the pane.
+If omitted, new floating panes are cascaded from the top-left of the window.
+The
+.Fl x ,
+.Fl y ,
+.Fl X ,
+and
+.Fl Y
+options may be followed by
+.Ql %
+to specify a percentage of the window size.
 .Fl B
 sets the pane border lines for floating panes; see
 .Ic pane\-border\-lines .
+.Fl M
+may be used when bound to a mouse drag key; the new floating pane is resized to
+follow the mouse drag.
+.Fl A
+creates a floating pane which remains visible above a zoomed pane.
+.Fl O
+creates a modal pane.
+A modal pane is always the active pane and prevents interaction with any other
+panes while it is active.
+A window can only have one modal pane and it must be a floating pane.
+With
+.Fl K ,
+all keys, including the prefix key, are passed directly to the modal pane.
+With
+.Fl C ,
+the modal pane is closed when the mouse is clicked outside it.
+With
+.Fl D ,
+the modal pane is closed when
+.Ql Escape
+or
+.Ql C-c
+is pressed.
 .Pp
-.Fl h
-does a horizontal split and
-.Fl v
-a vertical split; if neither is specified,
-.Fl v
-is assumed.
 The
-.Fl l
-option specifies the size of the new pane in lines (for vertical split) or in
-columns (for horizontal split);
-.Ar size
-may be followed by
-.Ql %
-to specify a percentage of the available space.
-.Fl p
-is a shorthand option for this.
-The
-.Fl b
-option causes the new pane to be created to the left of or above
-.Ar target\-pane .
-The
-.Fl f
-option creates a new pane spanning the full window height (with
-.Fl h )
-or full window width (with
-.Fl v ) ,
-instead of splitting the active pane.
-.Pp
-.Fl k
-keeps the pane open after the optional
-.Ar shell\-command
-exits and waits for a key to be pressed before closing it.
-The message shown is controlled by the
-.Ic remain\-on\-exit\-format
-option.
-.Fl m Ar message
-is equivalent to
-.Fl k
-but also sets the
-.Ic remain\-on\-exit\-format
-option for this pane to
-.Ar message .
-.Pp
-.Fl W
-Waits until
-.Ar shell\-command
-exits, then returns its exit status.
-For example:
-.Bd -literal -offset indent
-$ tmux new-pane -W 'vi afile'
-$ echo $?
-0
-.Ed
-.Pp
-.Fl E ,
-or an empty
-.Ar shell\-command ,
-(\[aq]\[aq]) will create an empty pane with no command running in it;
-.Ic display-message
-.Fl I
-can write to an empty pane.
-The
-.Fl I
-flag will create an empty pane and forward any output from stdin to it.
-For example:
-.Bd -literal -offset indent
-$ make 2>&1|tmux splitw \-dI &
-.Ed
+.Fl L
+option makes
+.Ic new\-pane
+behave like
+.Ic split\-window .
 .Pp
 All other options have the same meaning as for the
-.Ic new\-window
+.Ic split\-window
 command.
 .Tg nextl
 .It Ic next\-layout Op Fl t Ar target\-window
@@ -3683,6 +3985,7 @@ With
 move to the previous window with an alert.
 .Tg renamew
 .It Xo Ic rename\-window
+.Op Fl n
 .Op Fl t Ar target\-window
 .Ar new\-name
 .Xc
@@ -3691,6 +3994,9 @@ Rename the current window, or the window at
 .Ar target\-window
 if specified, to
 .Ar new\-name .
+The name is expanded as a format unless
+.Fl n
+is given.
 .Tg resizep
 .It Xo Ic resize\-pane
 .Op Fl MTZ
@@ -3785,7 +4091,7 @@ This command will automatically set
 to manual in the window options.
 .Tg respawnp
 .It Xo Ic respawn\-pane
-.Op Fl k
+.Op Fl \&Ek
 .Op Fl c Ar start\-directory
 .Op Fl e Ar environment
 .Op Fl t Ar target\-pane
@@ -3802,6 +4108,9 @@ executed.
 The pane must be already inactive, unless
 .Fl k
 is given, in which case any existing command is killed.
+If
+.Fl E
+is given, the pane is left without a running command.
 .Fl c
 specifies a new working directory for the pane.
 The
@@ -3811,7 +4120,7 @@ option has the same meaning as for the
 command.
 .Tg respawnw
 .It Xo Ic respawn\-window
-.Op Fl k
+.Op Fl \&Ek
 .Op Fl c Ar start\-directory
 .Op Fl e Ar environment
 .Op Fl t Ar target\-window
@@ -3828,6 +4137,9 @@ executed.
 The window must be already inactive, unless
 .Fl k
 is given, in which case any existing command is killed.
+If
+.Fl E
+is given, the window is left with one pane and without a running command.
 .Fl c
 specifies a new working directory for the window.
 The
@@ -3872,7 +4184,7 @@ applies the last set layout if possible (undoes the most recent layout change).
 spreads the current pane and any panes next to it out evenly.
 .Tg selectp
 .It Xo Ic select\-pane
-.Op Fl DdeLlMmRUZ
+.Op Fl DdeLlMmnRUZ
 .Op Fl T Ar title
 .Op Fl t Ar target\-pane
 .Xc
@@ -3900,6 +4212,9 @@ enables or
 disables input to the pane.
 .Fl T
 sets the pane title.
+The title is expanded as a format unless
+.Fl n
+is given.
 .Pp
 .Fl m
 and
@@ -3940,7 +4255,8 @@ the command behaves like
 .Ic last\-window .
 .Tg splitw
 .It Xo Ic split\-window
-.Op Fl bdefhIkPvZ
+.Op Fl bdEfhIkPvWZ
+.Op Fl B Ar border\-lines
 .Op Fl c Ar start\-directory
 .Op Fl e Ar environment
 .Op Fl F Ar format
@@ -3955,14 +4271,110 @@ the command behaves like
 .Op Ar shell\-command Op Ar argument ...
 .Xc
 .D1 Pq alias: Ic splitw
-Creates a new pane by splitting
+Create a new pane by splitting
 .Ar target\-pane .
-Shares behavior with
-.Ic new\-pane .
+If
+.Fl d
+is given, the session does not make the new pane the current pane.
+.Fl Z
+zooms if the window is not zoomed, or keeps it zoomed if already zoomed.
+.Fl s
+sets the style for the pane content.
+.Fl S
+sets the border style when the pane is active and
+.Fl R
+sets the border style when the pane is inactive (see
+.Sx STYLES ) .
+.Fl T
+sets the pane title.
 .Pp
-See
-.Ic new\-pane
-for more details.
+.Fl h
+does a horizontal split and
+.Fl v
+a vertical split; if neither is specified,
+.Fl v
+is assumed.
+The
+.Fl l
+option specifies the size of the new pane in lines (for vertical split) or in
+columns (for horizontal split);
+.Ar size
+may be followed by
+.Ql %
+to specify a percentage of the available space.
+.Fl p
+is a shorthand option for this.
+.Fl B
+sets the pane border lines for floating panes; see
+.Ic pane\-border\-lines .
+The
+.Fl b
+option causes the new pane to be created to the left of or above
+.Ar target\-pane .
+The
+.Fl f
+option creates a new pane spanning the full window height (with
+.Fl h )
+or full window width (with
+.Fl v ) ,
+instead of splitting the active pane.
+.Pp
+If
+.Ar target\-pane
+is floating, a new floating pane is created adjacent to
+.Ar target\-pane
+with equal sizes.
+The position is determined by the
+.Fl h ,
+.Fl v ,
+and
+.Fl b
+flags.
+If any of the new pane would not be visible on the screen,
+.Ar target\-pane
+and the new pane are resized to fit.
+.Pp
+.Fl k
+keeps the pane open after the optional
+.Ar shell\-command
+exits and waits for a key to be pressed before closing it.
+The message shown is controlled by the
+.Ic remain\-on\-exit\-format
+option.
+.Fl m Ar message
+is equivalent to
+.Fl k
+but also sets the
+.Ic remain\-on\-exit\-format
+option for this pane to
+.Ar message .
+.Pp
+.Fl W
+Waits until
+.Ar shell\-command
+exits, then returns its exit status.
+For example:
+.Bd -literal -offset indent
+$ tmux new-pane -W 'vi afile'
+$ echo $?
+0
+.Ed
+.Pp
+.Fl E ,
+or an empty
+.Ar shell\-command ,
+(\[aq]\[aq]) will create an empty pane with no command running in it;
+.Ic display-message
+.Fl I
+can write to an empty pane.
+The
+.Fl I
+flag will create an empty pane and forward any output from stdin to it.
+For example:
+.Bd -literal -offset indent
+$ make 2>&1|tmux new\-pane \-dI &
+.Ed
+.Pp
 .Tg swapp
 .It Xo Ic swap\-pane
 .Op Fl dDUZ
@@ -4315,13 +4727,13 @@ or
 .Pc . Values of
 .Em flag Ns -type
 options may be one of:
-.Ic 1 ,
-.Ic on ,
-.Ic yes ,
-.Ic 0 ,
-.Ic off ,
+.Cm 1 ,
+.Cm on ,
+.Cm yes ,
+.Cm 0 ,
+.Cm off ,
 or
-.Ic no ;
+.Cm no ;
 for possible
 .Em choice
 values, see the respective option; for
@@ -4426,6 +4838,10 @@ If
 .Fl g
 is given, the global session or window option is set.
 .Pp
+Array options may be set by giving a key in square brackets after the option
+name, for example
+.Ql command-alias[zoom] .
+.Pp
 .Fl F
 expands formats in the option value.
 The
@@ -4434,6 +4850,9 @@ flag unsets an option, so a session inherits the option from the global
 options (or with
 .Fl g ,
 restores a global option to the default).
+For an array option given with a key,
+.Fl u
+removes only that item.
 .Fl U
 unsets an option (like
 .Fl u )
@@ -4478,6 +4897,7 @@ the result would be the default background and a blue foreground.
 .Tg show
 .It Xo Ic show\-options
 .Op Fl AgHpqsvw
+.Op Fl F Ar format
 .Op Fl t Ar target\-pane
 .Op Ar option
 .Xc
@@ -4505,6 +4925,10 @@ Global session or window options are listed if
 is used.
 .Fl v
 shows only the option value, not the name.
+With
+.Fl F ,
+.Ar format
+is used for each option.
 If
 .Fl q
 is set, no error will be returned if
@@ -4527,8 +4951,17 @@ for backspace.
 Set the number of buffers; as new buffers are added to the top of the stack,
 old ones are removed from the bottom if necessary to maintain this maximum
 length.
+.It Xo Ic clear\-on\-attach
+.Op Cm on | off
+.Xc
+When enabled (the default), the client terminal switches to the alternate
+screen and clears it when a client is attached.
+When disabled,
+.Nm
+does not enter the alternate screen; instead the existing terminal content is
+scrolled into the scrollback buffer so it remains accessible.
 .It Xo Ic command\-alias[]
-.Ar name=value
+.Ar name Ns = Ns Ar value
 .Xc
 This is an array of custom aliases for commands.
 If an unknown command matches
@@ -4537,7 +4970,7 @@ it is replaced with
 .Ar value .
 For example, after:
 .Pp
-.Dl set \-s command\-alias[100] zoom=\[aq]resize\-pane \-Z\[aq]
+.Dl set \-s command\-alias[zoom] zoom=\[aq]resize\-pane \-Z\[aq]
 .Pp
 Using:
 .Pp
@@ -4564,6 +4997,62 @@ where the number is a hexadecimal number, or a range of the form
 Give the command to pipe to if the
 .Ic copy\-pipe
 copy mode command is used without arguments.
+.It Xo Ic theme
+.Op Cm detect | terminal | light | dark
+.Xc
+Whether tmux should use the detected client theme
+.Pq Cm detect ,
+use terminal ANSI colours
+.Pq Cm terminal ,
+or force the light or dark theme.
+With
+.Cm detect ,
+the theme reported by the terminal is used if available, otherwise the theme is
+derived from the terminal background colour.
+If neither is available, the dark theme is used.
+.It Xo Ic dark\-theme\-black ,
+.Ic dark\-theme\-white ,
+.Ic dark\-theme\-light\-grey ,
+.Ic dark\-theme\-dark\-grey ,
+.Ic dark\-theme\-green ,
+.Ic dark\-theme\-yellow ,
+.Ic dark\-theme\-red ,
+.Ic dark\-theme\-blue ,
+.Ic dark\-theme\-cyan ,
+.Ic dark\-theme\-magenta ,
+.Ic light\-theme\-black ,
+.Ic light\-theme\-white ,
+.Ic light\-theme\-light\-grey ,
+.Ic light\-theme\-dark\-grey ,
+.Ic light\-theme\-green ,
+.Ic light\-theme\-yellow ,
+.Ic light\-theme\-red ,
+.Ic light\-theme\-blue ,
+.Ic light\-theme\-cyan
+.No and Ic light\-theme\-magenta Ar colour
+.Xc
+Set the theme colours.
+These are the named colours
+.Cm THemeblack ,
+.Cm themewhite ,
+.Cm themelightgrey ,
+.Cm themedarkgrey ,
+.Cm themegreen ,
+.Cm themeyellow ,
+.Cm themered ,
+.Cm themeblue ,
+.Cm themecyan
+and
+.Cm thememagenta
+which may be used in styles and elsewhere a
+.Ar colour
+is accepted.
+The
+.Ic dark\-theme\-*
+set is used when the client reports a dark background and the
+.Ic light\-theme\-*
+set when it reports a light background;
+an unknown background is treated as dark.
 .It Ic default\-client\-command Ar command
 Set the default command to run when tmux is called without a command.
 The default is
@@ -4581,6 +5070,10 @@ be set to
 .Ql screen ,
 .Ql tmux
 or a derivative of them.
+.It Xo Ic disable\-backoff
+.Op Cm on | off
+.Xc
+Disable output backoff for slow clients.
 .It Ic escape\-time Ar time
 Set the time in milliseconds for which
 .Nm
@@ -4591,16 +5084,16 @@ Set the command used when
 .Nm
 runs an editor.
 .It Xo Ic exit\-empty
-.Op Ic on | off
+.Op Cm on | off
 .Xc
 If enabled (the default), the server will exit when there are no active
 sessions.
 .It Xo Ic exit\-unattached
-.Op Ic on | off
+.Op Cm on | off
 .Xc
 If enabled, the server will exit when there are no attached clients.
 .It Xo Ic extended\-keys
-.Op Ic on | off | always
+.Op Cm on | off | always
 .Xc
 Controls how modified keys (keys pressed together with Control, Meta, or Shift)
 are reported.
@@ -4610,16 +5103,16 @@ This is the equivalent of the
 resource.
 .Pp
 When set to
-.Ic on ,
+.Cm on ,
 the program inside the pane can request one of two modes: mode 1 which changes
 the sequence for only keys which lack an existing well-known representation; or
 mode 2 which changes the sequence for all keys.
 When set to
-.Ic always ,
+.Cm always ,
 modes 1 and 2 can still be requested by applications, but mode 1 will be forced
 instead of the standard mode.
 When set to
-.Ic off ,
+.Cm off ,
 this feature is disabled and only standard keys are reported.
 .Pp
 .Nm
@@ -4634,7 +5127,7 @@ option and the
 .Ic pane_key_mode
 variable.
 .It Xo Ic extended\-keys\-format
-.Op Ic csi\-u | xterm
+.Op Cm csi\-u | xterm
 .Xc
 Selects one of the two possible formats for reporting modified keys to
 applications.
@@ -4645,46 +5138,40 @@ resource.
 For example, C\-S\-a will be reported as
 .Ql \[ha][[27;6;65\[ti]
 when set to
-.Ic xterm ,
+.Cm xterm ,
 and as
 .Ql \[ha][[65;6u
 when set to
-.Ic csi\-u .
+.Cm csi\-u .
 .It Xo Ic focus\-events
-.Op Ic on | off
+.Op Cm on | off
 .Xc
 When enabled, focus events are requested from the terminal if supported and
 passed through to applications running in
 .Nm .
 Attached clients should be detached and attached again after changing this
 option.
-.It Xo Ic focus\-follows\-mouse
-.Op Ic on | off
-.Xc
-When enabled and
-.Ic mouse
-is on, moving the mouse into a pane selects it.
 .It Xo Ic get\-clipboard
-.Op Ic both | request | buffer | off
+.Op Cm both | request | buffer | off
 .Xc
 Controls the behaviour when an application requests the clipboard from
 .Nm .
 .Pp
 If
-.Ic off ,
+.Cm off ,
 the request is ignored;
 if
-.Ic buffer ,
+.Cm buffer ,
 .Nm
 responds with the newest paste buffer;
-.Ic request
+.Cm request
 causes
 .Nm
 to request the clipboard from the most recently used client (if possible) and
 send the reply (if any) back to the application;
-.Ic both
+.Cm both
 is the same as
-.Ic request
+.Cm request
 but also creates a paste buffer.
 .Pp
 See also the
@@ -4704,7 +5191,7 @@ each client.
 Set the number of history items to save in the history file for each type of
 command prompt.
 .It Xo Ic set\-clipboard
-.Op Ic on | external | off
+.Op Cm on | external | off
 .Xc
 Attempt to set the terminal clipboard content using the
 .Xr xterm 1
@@ -4717,19 +5204,19 @@ description (see the
 section).
 .Pp
 If set to
-.Ic on ,
+.Cm on ,
 .Nm
 will both accept the escape sequence to create a buffer and attempt to set
 the terminal clipboard.
 If set to
-.Ic external ,
+.Cm external ,
 .Nm
 will attempt to set the terminal clipboard but ignore attempts
 by applications to set
 .Nm
 buffers.
 If
-.Ic off ,
+.Cm off ,
 .Nm
 will neither accept the clipboard escape sequence nor attempt to set the
 clipboard.
@@ -4772,28 +5259,41 @@ This is an array option where each entry is a colon-separated string made up
 of a terminal type pattern (matched using
 .Xr glob 7
 patterns) followed by a list of terminal features.
+A feature may be suffixed with
+.Ql @
+to disable it; for example,
+.Ql xterm*:sync@ .
 The available features are:
 .Bl -tag -width Ds
 .It 256
 Supports 256 colours with the SGR escape sequences.
+.It appesc
+Supports application escape key mode, where the Escape key sends a sequence
+that cannot be mistaken for the start of another key.
 .It clipboard
 Allows setting the system clipboard.
 .It ccolour
 Allows setting the cursor colour.
 .It cstyle
 Allows setting the cursor style.
+.It ecmasgr
+Supports the separate attribute resets from ECMA-48 third edition.
 .It extkeys
 Supports extended keys.
 .It focus
 Supports focus reporting.
 .It hyperlinks
 Supports OSC 8 hyperlinks.
+.It imagescroll
+Moves image content with scroll regions.
 .It ignorefkeys
 Ignore function keys from
 .Xr terminfo 5
 and use the
 .Nm
 internal set only.
+.It kittygraphics
+Supports the Kitty graphics protocol.
 .It margins
 Supports DECSLRM margins.
 .It mouse
@@ -4804,6 +5304,8 @@ mouse sequences.
 Supports the OSC 7 working directory extension.
 .It overline
 Supports the overline SGR attribute.
+.It programstatus
+Supports the OSC 7501 program status extension.
 .It progressbar
 Supports the OSC 9;4 progress bar extension.
 .It rectfill
@@ -4822,6 +5324,8 @@ Supports
 title setting.
 .It usstyle
 Allows underscore style and colour to be set.
+.It utf8
+Supports UTF\-8 output.
 .El
 .It Ic terminal\-overrides[] Ar string
 Allow terminal descriptions read using
@@ -4861,7 +5365,7 @@ set \-s user\-keys[0] "\ee[5;30012\[ti]"
 bind User0 resize\-pane \-L 3
 .Ed
 .It Xo Ic variation\-selector\-always\-wide
-.Op Ic on | off
+.Op Cm on | off
 .Xc
 Always treat Unicode variation selector 16 as marking a wide character.
 This is a feature of some terminals as part of their Unicode 14 support.
@@ -4870,23 +5374,23 @@ This is a feature of some terminals as part of their Unicode 14 support.
 Available session options are:
 .Bl -tag -width Ds
 .It Xo Ic activity\-action
-.Op Ic any | none | current | other
+.Op Cm any | none | current | other
 .Xc
 Set action on window activity when
 .Ic monitor\-activity
 is on.
-.Ic any
+.Cm any
 means activity in any window linked to a session causes a bell or message
 (depending on
 .Ic visual\-activity )
 in the current window of that session,
-.Ic none
+.Cm none
 means all activity is ignored (equivalent to
 .Ic monitor\-activity
 being off),
-.Ic current
+.Cm current
 means only activity in windows other than the current window are ignored and
-.Ic other
+.Cm other
 means activity in the current window is ignored but not those in other windows.
 .It Ic assume\-paste\-time Ar milliseconds
 If keys are entered faster than one in
@@ -4900,7 +5404,7 @@ Set the base index from which an unused index should be searched when a new
 window is created.
 The default is zero.
 .It Xo Ic bell\-action
-.Op Ic any | none | current | other
+.Op Cm any | none | current | other
 .Xc
 Set action on a bell in a window when
 .Ic monitor\-bell
@@ -4935,7 +5439,7 @@ or
 This option should be configured when
 .Nm
 is used as a login shell.
-.It Ic default\-size Ar XxY
+.It Ic default\-size Ar X Ns x Ns Ar Y
 Set the default size of new windows when the
 .Ic window\-size
 option is set to manual or when a session is created with
@@ -4946,66 +5450,61 @@ The value is the width and height separated by an
 character.
 The default is 80x24.
 .It Xo Ic destroy\-unattached
-.Op Ic off | on | keep\-last | keep\-group
+.Op Cm off | on | keep\-last | keep\-group
 .Xc
 If
-.Ic on ,
+.Cm on ,
 destroy the session after the last client has detached.
 If
-.Ic off
+.Cm off
 (the default), leave the session orphaned.
 If
-.Ic keep\-last ,
+.Cm keep\-last ,
 destroy the session only if it is in a group and has other sessions in that
 group.
 If
-.Ic keep\-group ,
+.Cm keep\-group ,
 destroy the session unless it is in a group and is the only session in that
 group.
+A session without attached clients is destroyed or kept as follows:
+.Bl -column "in group, NOT last" "keep" "destroy" "keep\-last" "keep\-group"
+.It Sy "Session" Ta Cm off Ta Cm on Ta Cm keep\-last Ta Cm keep\-group
+.It Li "NOT in group" Ta keep Ta destroy Ta keep Ta destroy
+.It Li "in group, NOT last" Ta keep Ta destroy Ta destroy Ta destroy
+.It Li "last in group" Ta keep Ta destroy Ta keep Ta keep
+.El
 .It Xo Ic detach\-on\-destroy
-.Op Ic off | on | no\-detached | previous | next
+.Op Cm off | on | no\-detached | previous | next
 .Xc
 If
-.Ic on
+.Cm on
 (the default), the client is detached when the session it is attached to
 is destroyed.
 If
-.Ic off ,
+.Cm off ,
 the client is switched to the most recently active of the remaining
 sessions.
 If
-.Ic no\-detached ,
+.Cm no\-detached ,
 the client is detached only if there are no detached sessions; if detached
 sessions exist, the client is switched to the most recently active.
 If
-.Ic previous
+.Cm previous
 or
-.Ic next ,
+.Cm next ,
 the client is switched to the previous or next session in alphabetical order.
-.It Ic display\-panes\-active\-colour Ar colour
-Set the colour used by the
-.Ic display\-panes
-command to show the indicator for the active pane.
-.It Ic display\-panes\-colour Ar colour
-Set the colour used by the
-.Ic display\-panes
-command to show the indicators for inactive panes.
-.It Ic display\-panes\-format Ar format
-Set the
-.Ar format
-of the text shown by the
-.Ic display\-panes
-command, expanded for each pane.
-.It Ic display\-panes\-time Ar time
-Set the time in milliseconds for which the indicators shown by the
-.Ic display\-panes
-command appear.
 .It Ic display\-time Ar time
 Set the amount of time for which status line messages and other on-screen
 indicators are displayed.
 If set to 0, messages and indicators are displayed until a key is pressed.
 .Ar time
 is in milliseconds.
+.It Xo Ic focus\-follows\-mouse
+.Op Cm on | off
+.Xc
+When enabled and
+.Ic mouse
+is on, moving the mouse into a pane selects it.
 .It Ic history\-limit Ar lines
 Set the maximum number of lines held in pane history.
 .It Ic initial\-repeat\-time Ar time
@@ -5060,10 +5559,16 @@ section on how to specify
 .Ar style .
 .It Ic menu\-border\-lines Ar type
 Set the type of characters used for drawing menu borders.
-See
-.Ic popup\-border\-lines
-for possible values for
-.Ar border\-lines .
+.Ar type
+may be one of
+.Cm single ,
+.Cm rounded ,
+.Cm double ,
+.Cm heavy ,
+.Cm simple ,
+.Cm padded ,
+or
+.Cm none .
 .It Ic message\-command\-style Ar style
 Set status line message command style.
 This is used for the command prompt with
@@ -5092,7 +5597,7 @@ The default uses a conditional to select between
 and
 .Ic message\-command\-style .
 .It Xo Ic message\-line
-.Op Ic 0 | 1 | 2 | 3 | 4
+.Op Cm 0 | 1 | 2 | 3 | 4
 .Xc
 Set line on which status line messages and the command prompt are shown.
 .It Ic message\-style Ar style
@@ -5121,7 +5626,7 @@ see the
 .Sx STYLES
 section.
 .It Xo Ic mouse
-.Op Ic on | off
+.Op Cm on | off
 .Xc
 If on,
 .Nm
@@ -5153,19 +5658,24 @@ is input before dismissing it.
 Can be set to zero to disable any timeout.
 .It Ic prompt\-cursor\-colour Ar colour
 Set the colour of the cursor in the command prompt.
+.It Ic prompt\-command\-cursor\-colour Ar colour
+Set the colour of the cursor in the command prompt when
+.Xr vi 1
+keys are enabled and the prompt is in command mode.
 .It Ic prompt\-cursor\-style Ar style
 Set the style of the cursor in the command prompt.
 See the
 .Ic cursor\-style
 options for available styles.
 .It Ic prompt\-command\-cursor\-style Ar style
-Set the style of the cursor in the command prompt when vi keys are enabled and
-the prompt is in command mode.
+Set the style of the cursor in the command prompt when
+.Xr vi 1
+keys are enabled and the prompt is in command mode.
 See the
 .Ic cursor\-style
 options for available styles.
 .It Xo Ic renumber\-windows
-.Op Ic on | off
+.Op Cm on | off
 .Xc
 If on, when a window is closed in a session, automatically renumber the other
 windows in numerical order.
@@ -5189,7 +5699,7 @@ See also the
 .Ic initial\-repeat\-time
 option.
 .It Xo Ic set\-titles
-.Op Ic on | off
+.Op Cm on | off
 .Xc
 Attempt to set the client terminal title using the
 .Em tsl
@@ -5209,8 +5719,43 @@ is on.
 Formats are expanded, see the
 .Sx FORMATS
 section.
+.It Xo Ic side\-status
+.Op Cm off | left | right
+.Xc
+Show a vertical status line at the left or right of the terminal.
+The side status line uses the
+.Ic side\-status\-style
+colours, draws a vertical line on the edge next to the window area and is
+updated every
+.Ic status\-interval
+seconds like the status line.
+.It Ic side\-status\-format Ar format
+Specify the format used for the side status line.
+The format may produce multiple rows using the
+.Ic nl
+style or a newline character.
+.Pp
+Rows drawn with
+.Ic list=on
+are trimmed to the available height and scrolled to keep the row drawn with
+.Ic list=focus
+visible; rows drawn with
+.Ic list=left\-marker
+and
+.Ic list=right\-marker
+replace the first and last visible list row when rows are hidden above or
+below.
+.It Ic side\-status\-style Ar style
+Set the style of the side status line.
+For how to specify
+.Ar style ,
+see the
+.Sx STYLES
+section.
+.It Ic side\-status\-width Ar width
+Set the width of the side status line.
 .It Xo Ic silence\-action
-.Op Ic any | none | current | other
+.Op Cm any | none | current | other
 .Xc
 Set action on window silence when
 .Ic monitor\-silence
@@ -5218,22 +5763,31 @@ is on.
 The values are the same as those for
 .Ic activity\-action .
 .It Xo Ic status
-.Op Ic off | on | 2 | 3 | 4 | 5
+.Op Cm off | on | 2 | 3 | 4 | 5
 .Xc
 Show or hide the status line or specify its size.
 Using
-.Ic on
+.Cm on
 gives a status line one row in height;
-.Ic 2 ,
-.Ic 3 ,
-.Ic 4
+.Cm 2 ,
+.Cm 3 ,
+.Cm 4
 or
-.Ic 5
+.Cm 5
 more rows.
 .It Ic status\-format[] Ar format
 Specify the format to be used for each line of the status line.
-The default builds the top status line from the various individual status
-options below.
+The default first status line is built from the various individual status
+options below, the second shows the panes in the current window and the third
+the sessions.
+A default line may be extended rather than replaced by saving its default value
+in a user option and expanding that in the new value, for example:
+.Bd -literal -offset indent
+set \-g status 2
+set \-gu status\-format # start with default status line
+set \-gF @old_status_format1 "#{status\-format[1]}"
+set \-g status\-format[1] "#{E:@old_status_format1}#[nolist align=right]#{pane_current_path}"
+.Ed
 .It Ic status\-interval Ar interval
 Update the status line every
 .Ar interval
@@ -5241,17 +5795,19 @@ seconds.
 By default, updates will occur every 15 seconds.
 A setting of zero disables redrawing at interval.
 .It Xo Ic status\-justify
-.Op Ic left | centre | right | absolute\-centre
+.Op Cm left | centre | right | absolute\-centre
 .Xc
 Set the position of the window list in the status line: left, centre or right.
 centre puts the window list in the relative centre of the available free space;
 absolute\-centre uses the centre of the entire horizontal space.
 .It Xo Ic status\-keys
-.Op Ic vi | emacs
+.Op Cm vi | emacs
 .Xc
 Use vi or emacs-style
 key bindings in the status line, for example at the command prompt.
-The default is emacs, unless the
+The default is
+.Cm emacs ,
+unless the
 .Ev VISUAL
 or
 .Ev EDITOR
@@ -5295,7 +5851,7 @@ see the
 .Sx STYLES
 section.
 .It Xo Ic status\-position
-.Op Ic top | bottom
+.Op Cm top | bottom
 .Xc
 Set the position of the status line.
 .It Ic status\-right Ar string
@@ -5339,7 +5895,7 @@ was given to the
 .Ic set\-environment
 command).
 .It Xo Ic visual\-activity
-.Op Ic on | off | both
+.Op Cm on | off | both
 .Xc
 If on, display a message instead of sending a bell when activity occurs in a
 window for which the
@@ -5347,7 +5903,7 @@ window for which the
 window option is enabled.
 If set to both, a bell and a message are produced.
 .It Xo Ic visual\-bell
-.Op Ic on | off | both
+.Op Cm on | off | both
 .Xc
 If on, a message is shown on a bell in a window for which the
 .Ic monitor\-bell
@@ -5358,7 +5914,7 @@ Also see the
 .Ic bell\-action
 option.
 .It Xo Ic visual\-silence
-.Op Ic on | off | both
+.Op Cm on | off | both
 .Xc
 If
 .Ic monitor\-silence
@@ -5369,13 +5925,18 @@ If set to both, a bell and a message are produced.
 Sets the session's conception of what characters are considered word
 separators, for the purposes of the next and previous word commands in
 copy mode.
+A space in
+.Ar string
+matches any character with the Unicode
+.Em White_Space
+property.
 .El
 .Pp
 Available window options are:
 .Pp
 .Bl -tag -width Ds -compact
 .It Xo Ic aggressive\-resize
-.Op Ic on | off
+.Op Cm on | off
 .Xc
 Aggressively resize the chosen window.
 This means that
@@ -5391,7 +5952,7 @@ session; this option is good for full-screen programs which support
 and poor for interactive programs such as shells.
 .Pp
 .It Xo Ic automatic\-rename
-.Op Ic on | off
+.Op Cm on | off
 .Xc
 Control automatic window renaming.
 When this setting is enabled,
@@ -5422,25 +5983,71 @@ option is enabled.
 Set clock colour.
 .Pp
 .It Xo Ic clock\-mode\-style
-.Op Ic 12 | 24 | 12\-with\-seconds | 24\-with\-seconds
+.Op Cm 12 | 24 | 12\-with\-seconds | 24\-with\-seconds
 .Xc
 Set clock hour format.
 .Pp
-.It Ic fill\-character Ar character
-Set the character used to fill areas of the terminal unused by a window.
+.It Ic display\-panes\-active\-colour Ar colour
+Set the colour used by the
+.Ic display\-panes
+command to show the indicator for the active pane.
+.Pp
+.It Ic display\-panes\-border\-style Ar style
+Set the style of borders in panes mode used by the
+.Ic display\-panes
+command.
+For how to specify
+.Ar style ,
+see the
+.Sx STYLES
+section.
+.Pp
+.It Ic display\-panes\-colour Ar colour
+Set the colour used by the
+.Ic display\-panes
+command to show the indicators for inactive panes.
+.Pp
+.It Ic display\-panes\-format Ar format
+Set the
+.Ar format
+of the text shown by the
+.Ic display\-panes
+command, expanded for each pane.
+.Pp
+.It Ic display\-panes\-time Ar time
+Set the time in milliseconds for which the indicators shown by the
+.Ic display\-panes
+command appear.
+.Pp
+.It Ic fill\-character Ar format
+Set the format used to fill areas of the terminal unused by a pane.
+The format is expanded once for areas inside the window with
+.Ql is_inside
+set, and once for areas outside the window with
+.Ql is_outside
+set.
 .Pp
 .It Ic main\-pane\-height Ar height
 .It Ic main\-pane\-width Ar width
 Set the width or height of the main (left or top) pane in the
-.Ic main\-horizontal ,
-.Ic main\-horizontal\-mirrored ,
-.Ic main\-vertical ,
+.Cm main\-horizontal ,
+.Cm main\-horizontal\-mirrored ,
+.Cm main\-vertical ,
 or
-.Ic main\-vertical\-mirrored
+.Cm main\-vertical\-mirrored
 layouts.
 If suffixed by
 .Ql % ,
 this is a percentage of the window size.
+.Pp
+.It Ic copy\-mode\-cursor\-colour Ar colour
+Set the colour of the cursor in copy mode.
+.Pp
+.It Ic copy\-mode\-cursor\-style Ar style
+Set the style of the cursor in copy mode.
+.Cm inherit
+means use
+.Ic cursor\-style .
 .Pp
 .It Ic copy\-mode\-match\-style Ar style
 Set the style of search matches in copy mode.
@@ -5493,6 +6100,14 @@ see the
 .Sx STYLES
 section.
 .Pp
+.It Ic copy\-mode\-current\-line\-style Ar style
+Set the style of the line containing the cursor in copy mode.
+For how to specify
+.Ar style ,
+see the
+.Sx STYLES
+section.
+.Pp
 .It Ic copy\-mode\-line\-number\-style Ar style
 Set style of line numbers in copy mode.
 For how to specify
@@ -5502,40 +6117,47 @@ see the
 section.
 .Pp
 .It Xo Ic copy\-mode\-line\-numbers
-.Op Ic off | default | absolute | relative | hybrid
+.Op Cm off | default | absolute | relative | hybrid
 .Xc
 Show line numbers in copy mode.
-.Ic off
+.Cm off
 hides line numbers,
-.Ic default
+.Cm default
 shows line numbers matching the copy mode position indicator and
 .Ic goto\-line ,
-.Ic absolute
+.Cm absolute
 shows absolute line numbers,
-.Ic relative
+.Cm relative
 shows line numbers relative to the cursor, and
-.Ic hybrid
+.Cm hybrid
 shows the current line number as absolute and other line numbers as
 relative.
 With
-.Ic off
+.Cm off
 or
-.Ic default ,
+.Cm default ,
 the position indicator and
 .Ic goto\-line
 use the same numbering;
 with
-.Ic absolute ,
-.Ic relative
+.Cm absolute ,
+.Cm relative
 and
-.Ic hybrid ,
+.Cm hybrid ,
 they use absolute line numbers.
 .Pp
+.It Xo Ic copy\-mode\-keep\-column
+.Op Cm on | off
+.Xc
+When on, keep the cursor column when moving vertically in copy mode.
+.Pp
 .It Xo Ic mode\-keys
-.Op Ic vi | emacs
+.Op Cm vi | emacs
 .Xc
 Use vi or emacs-style key bindings in copy mode.
-The default is emacs, unless
+The default is
+.Cm emacs ,
+unless
 .Ev VISUAL
 or
 .Ev EDITOR
@@ -5551,22 +6173,22 @@ see the
 section.
 .Pp
 .It Xo Ic monitor\-activity
-.Op Ic on | off
+.Op Cm on | off
 .Xc
 Monitor for activity in the window.
 Windows with activity are highlighted in the status line.
 .Pp
 .It Xo Ic monitor\-bell
-.Op Ic on | off
+.Op Cm on | off
 .Xc
 Monitor for a bell in the window.
 Windows with a bell are highlighted in the status line.
 .Pp
 .It Xo Ic monitor\-silence
-.Op Ic interval
+.Op Ar interval
 .Xc
 Monitor for silence (no activity) in the window within
-.Ic interval
+.Ar interval
 seconds.
 Windows that have been silent for the interval are highlighted in the
 status line.
@@ -5574,9 +6196,9 @@ An interval of zero disables the monitoring.
 .Pp
 .It Ic other\-pane\-height Ar height
 Set the height of the other panes (not the main pane) in the
-.Ic main\-horizontal
+.Cm main\-horizontal
 and
-.Ic main\-horizontal\-mirrored
+.Cm main\-horizontal\-mirrored
 layouts.
 If this option is set to 0 (the default), it will have no effect.
 If both the
@@ -5593,9 +6215,9 @@ this is a percentage of the window size.
 Like
 .Ic other\-pane\-height ,
 but set the width of other panes in the
-.Ic main\-vertical
+.Cm main\-vertical
 and
-.Ic main\-vertical\-mirrored
+.Cm main\-vertical\-mirrored
 layouts.
 .Pp
 .It Ic pane\-active\-border\-style Ar style
@@ -5616,7 +6238,7 @@ but set the starting index for pane numbers.
 Set the text shown in pane border status lines.
 .Pp
 .It Xo Ic pane\-border\-indicators
-.Op Ic off | colour | arrows | both
+.Op Cm off | colour | arrows | both
 .Xc
 Indicate active pane by colouring only half of the border in windows with
 exactly two panes, by displaying arrow markers, by drawing both or neither.
@@ -5625,36 +6247,39 @@ exactly two panes, by displaying arrow markers, by drawing both or neither.
 Set the type of characters used for drawing pane borders.
 .Ar type
 may be one of:
-.Bl -tag -width Ds
-.It single
+.Pp
+.Bl -tag -width rounded -compact
+.It Cm single
 single lines using ACS or UTF\-8 characters
-.It double
+.It Cm double
 double lines using UTF\-8 characters
-.It heavy
+.It Cm heavy
 heavy lines using UTF\-8 characters
-.It simple
+.It Cm rounded
+single lines with rounded corners using UTF\-8 characters
+.It Cm simple
 simple ASCII characters
-.It number
+.It Cm number
 the pane number
-.It spaces
+.It Cm spaces
 space characters
-.It none
+.It Cm none
 no border for floating panes
 .El
 .Pp
-.Ql double
+.Cm double
 and
-.Ql heavy
+.Cm heavy
 will fall back to standard ACS line drawing when UTF\-8 is not supported.
 .Pp
 .It Xo Ic pane\-border\-status
-.Op Ic off | top | bottom | top\-floating | bottom\-floating
+.Op Cm off | top | bottom | top\-floating | bottom\-floating
 .Xc
 Turn pane border status lines off or set their position.
 If set to
-.Ic top\-floating
+.Cm top\-floating
 or
-.Ic bottom\-floating ,
+.Cm bottom\-floating ,
 status lines are shown only on floating panes.
 .Pp
 .It Ic pane\-border\-style Ar style
@@ -5666,50 +6291,22 @@ see the
 section.
 Attributes are ignored.
 .Pp
-.It Ic popup\-style Ar style
-Set the popup style.
-See the
-.Sx STYLES
-section on how to specify
-.Ar style .
-Attributes are ignored.
-.Pp
-.It Ic popup\-border\-style Ar style
-Set the popup border style.
-See the
-.Sx STYLES
-section on how to specify
-.Ar style .
-Attributes are ignored.
-.Pp
-.It Ic popup\-border\-lines Ar type
-Set the type of characters used for drawing popup borders.
-.Ar type
-may be one of:
-.Bl -tag -width Ds
-.It single
-single lines using ACS or UTF\-8 characters (default)
-.It rounded
-variation of single with rounded corners using UTF\-8 characters
-.It double
-double lines using UTF\-8 characters
-.It heavy
-heavy lines using UTF\-8 characters
-.It simple
-simple ASCII characters
-.It padded
-simple ASCII space character
-.It none
-no border
-.El
-.Pp
-.Ql double
-and
-.Ql heavy
-will fall back to standard ACS line drawing when UTF\-8 is not supported.
+.It Xo Ic pane\-border\-type
+.Op Ic joined | separate | separate\-active
+.Xc
+Set how pane borders are drawn.
+If
+.Ic joined ,
+adjacent panes share a single border;
+.Ic separate ,
+a full border is drawn around each pane; and
+.Ic separate\-active ,
+panes are laid out as for
+.Ic separate
+but the border is only drawn around the active pane.
 .Pp
 .It Xo Ic pane\-scrollbars
-.Op Ic off | modal | on
+.Op Cm off | modal | on | auto\-hide
 .Xc
 When enabled, a character based scrollbar appears on the left or right
 of each pane.
@@ -5718,19 +6315,29 @@ A filled section of the scrollbar, known as the
 represents the position and size of the visible part of the pane content.
 .Pp
 If set to
-.Ic on
-the scrollbar is visible all the time.
+.Cm on
+the scrollbar is visible all the time and the pane is narrowed by the width of
+the scrollbar.
 If set to
-.Ic modal
-the scrollbar only appears when the pane is in copy mode or view mode.
-When the scrollbar is visible, the pane is narrowed by the width of the
-scrollbar and the text in the pane is reflowed.
+.Cm modal
+the scrollbar only appears when the pane is in copy mode or view mode and
+auto-hides when not in use.
 If set to
-.Ic modal ,
-the pane is narrowed only when the scrollbar is visible.
+.Cm auto\-hide
+the scrollbar is available all the time but auto-hides when not in use.
+With
+.Cm modal
+and
+.Cm auto\-hide ,
+the scrollbar overlays the pane and does not narrow or reflow the pane.
 .Pp
 See also
 .Ic pane\-scrollbars\-style .
+.Pp
+.It Xo Ic pane\-scrollbars\-position
+.Op Cm left | right
+.Xc
+Sets which side of the pane to display pane scrollbars on.
 .Pp
 .It Ic pane\-scrollbars\-style Ar style
 Set the scrollbars style.
@@ -5748,10 +6355,13 @@ attribute sets the width of the scrollbar and the
 attribute the padding between the scrollbar and the pane.
 Other attributes are ignored.
 .Pp
-.It Xo Ic pane\-scrollbars\-position
-.Op Ic left | right
-.Xc
-Sets which side of the pane to display pane scrollbars on.
+.It Ic pane\-scrollbars\-timeout Ar time
+Set the time in milliseconds before scrollbars are hidden when
+.Ic pane\-scrollbars
+is
+.Cm modal
+or
+.Cm auto\-hide .
 .Pp
 .It Ic pane\-status\-current\-style Ar style
 Set status line style for the currently active pane.
@@ -5785,13 +6395,25 @@ see the
 .Sx STYLES
 section.
 .Pp
+.It Ic tiled\-layout\-min\-columns Ar number
+Set the minimum number of columns that will be created in the
+.Cm tiled
+layout before the number of rows will be increased.
+.Pp
 .It Ic tiled\-layout\-max\-columns Ar number
 Set the maximum number of columns in the
-.Ic tiled
+.Cm tiled
 layout.
-A value of 0 (the default) means no limit.
 When a limit is set, panes are arranged to not exceed this number of columns,
 with additional panes stacked in extra rows.
+.Pp
+.It Ic tree\-mode\-border\-style Ar style
+Set the style of borders in tree mode.
+For how to specify
+.Ar style ,
+see the
+.Sx STYLES
+section.
 .Pp
 .It Ic tree\-mode\-preview\-format Ar format
 Format of the preview indicator in tree mode.
@@ -5803,6 +6425,19 @@ For how to specify
 see the
 .Sx STYLES
 section.
+.Pp
+.It Ic tree\-mode\-selection\-style Ar style
+Set the style of the selected line in tree mode.
+For how to specify
+.Ar style ,
+see the
+.Sx STYLES
+section.
+.Pp
+.It Ic window\-default\-command Ar shell\-command
+Per-window version of the
+.Ic default\-command
+option.
 .Pp
 .It Ic window\-status\-activity\-style Ar style
 Set status line style for windows with an activity alert.
@@ -5888,7 +6523,7 @@ command and the
 option.
 .Pp
 .It Xo Ic wrap\-search
-.Op Ic on | off
+.Op Cm on | off
 .Xc
 If this option is set, searches will wrap around the end of the pane contents.
 The default is on.
@@ -5898,32 +6533,32 @@ Available pane options are:
 .Pp
 .Bl -tag -width Ds -compact
 .It Xo Ic allow\-passthrough
-.Op Ic on | off | all
+.Op Cm on | off | all
 .Xc
 Allow programs in the pane to bypass
 .Nm
 using a terminal escape sequence (\eePtmux;...\ee\e\e).
 If set to
-.Ic on ,
+.Cm on ,
 passthrough sequences will be allowed only if the pane is visible.
 If set to
-.Ic all ,
+.Cm all ,
 they will be allowed even if the pane is invisible.
 .Pp
 .It Xo Ic allow\-rename
-.Op Ic on | off
+.Op Cm on | off
 .Xc
 Allow programs in the pane to change the window name using a terminal escape
 sequence (\eek...\ee\e\e).
 .Pp
 .It Xo Ic allow\-set\-title
-.Op Ic on | off
+.Op Cm on | off
 .Xc
 Allow programs in the pane to change the title using the terminal escape
 sequences (\ee]2;...\ee\e\e or \ee]0;...\ee\e\e).
 .Pp
 .It Xo Ic alternate\-screen
-.Op Ic on | off
+.Op Cm on | off
 .Xc
 This option configures whether programs running inside the pane may use the
 terminal alternate screen feature, which allows the
@@ -5942,13 +6577,13 @@ Set the colour of the cursor.
 .It Ic cursor\-style Ar style
 Set the style of the cursor.
 Available styles are:
-.Ic default ,
-.Ic blinking\-block ,
-.Ic block ,
-.Ic blinking\-underline ,
-.Ic underline ,
-.Ic blinking\-bar ,
-.Ic bar .
+.Cm default ,
+.Cm blinking\-block ,
+.Cm block ,
+.Cm blinking\-underline ,
+.Cm underline ,
+.Cm blinking\-bar ,
+.Cm bar .
 .Pp
 .It Ic pane\-colours[] Ar colour
 The default colour palette.
@@ -5958,16 +6593,20 @@ uses when the colour with that index is requested.
 The index may be from zero to 255.
 .Pp
 .It Xo Ic remain\-on\-exit
-.Op Ic on | off | failed | key
+.Op Cm on | off | failed | key | failed\-key
 .Xc
 A pane with this flag set is not destroyed when the program running in it
 exits.
 If set to
-.Ic failed ,
+.Cm failed ,
 then only when the program exit status is not zero.
 If set to
-.Ic key ,
+.Cm key ,
 the pane stays open and closes when a key is pressed.
+If set to
+.Cm failed\-key ,
+the pane stays open and closes when a key is pressed only if the program exit
+status is not zero.
 The pane may be reactivated with the
 .Ic respawn\-pane
 command.
@@ -5978,13 +6617,22 @@ Set the text shown at the bottom of exited panes when
 is enabled.
 .Pp
 .It Xo Ic scroll\-on\-clear
-.Op Ic on | off
+.Op Cm on | off
 .Xc
 When the entire screen is cleared and this option is on, scroll the contents of
 the screen into history before clearing it.
 .Pp
+.It Ic switch\-mode\-match\-style Ar style
+Set the style of characters matched by the filter in
+.Ic switch\-mode .
+For how to specify
+.Ar style ,
+see the
+.Sx STYLES
+section.
+.Pp
 .It Xo Ic synchronize\-panes
-.Op Ic on | off
+.Op Cm on | off
 .Xc
 Duplicate input to all other panes in the same window where this option is also
 on (only for panes that are not in any mode).
@@ -6044,11 +6692,11 @@ or
 .Fl H .
 The following two commands are equivalent:
 .Bd -literal -offset indent.
-set\-hook \-g pane\-mode\-changed[42] \[aq]set \-g status\-left\-style bg=red\[aq]
-set\-option \-g pane\-mode\-changed[42] \[aq]set \-g status\-left\-style bg=red\[aq]
+set\-hook \-g pane\-mode\-changed[style] \[aq]display\-message changed\[aq]
+set\-option \-g pane\-mode\-changed[style] \[aq]display\-message changed\[aq]
 .Ed
 .Pp
-Setting a hook without specifying an array index clears the hook and sets the
+Setting a hook without specifying an array key clears the hook and sets the
 first member of the array.
 .Pp
 A command's after
@@ -6057,7 +6705,8 @@ itself.
 They are named with an
 .Ql after\-
 prefix.
-For example, the following command adds a hook to select the even\-vertical
+For example, the following command adds a hook to select the
+.Cm even\-vertical
 layout after every
 .Ic split\-window :
 .Bd -literal -offset indent
@@ -6072,11 +6721,7 @@ For example, this could be used to write to a log file:
 set\-hook \-g command\-error "run\-shell \\"echo 'a tmux command failed' >>/tmp/log\\""
 .Ed
 .Pp
-All the notifications listed in the
-.Sx CONTROL MODE
-section are hooks (without any arguments), except
-.Ic %exit .
-The following additional hooks are available:
+The following hooks are available in addition to after hooks:
 .Bl -tag -width "XXXXXXXXXXXXXXXXXXXXXX"
 .It alert\-activity
 Run when a window has activity.
@@ -6094,12 +6739,16 @@ See
 Run when a client becomes the latest active client of its session.
 .It client\-attached
 Run when a client is attached.
+.It client\-closed
+Run when a client is closed.
+.It client\-created
+Run when a client is created.
 .It client\-detached
-Run when a client is detached
+Run when a client is detached.
 .It client\-focus\-in
-Run when focus enters a client
+Run when focus enters a client.
 .It client\-focus\-out
-Run when focus exits a client
+Run when focus exits a client.
 .It client\-resized
 Run when a client is resized.
 .It client\-session\-changed
@@ -6110,6 +6759,18 @@ Run when a client switches to a light theme.
 Run when a client switches to a dark theme.
 .It command\-error
 Run when a command fails.
+.It marked\-pane\-changed
+Run when the marked pane is set or cleared.
+.It pane\-activity
+Run when there is new output in a pane.
+.It pane\-bell
+Run when a pane receives a bell.
+.It pane\-command\-finished
+Run when an OSC 133 command finishes in a pane.
+.It pane\-command\-started
+Run when an OSC 133 command starts in a pane.
+.It pane\-created
+Run when a pane is created or respawned.
 .It pane\-died
 Run when the program running in a pane exits, but
 .Ic remain\-on\-exit
@@ -6124,20 +6785,50 @@ option is on.
 Run when the focus exits a pane, if the
 .Ic focus\-events
 option is on.
+.It pane\-mode\-changed
+Run when a pane changes mode.
+.It pane\-mode\-entered
+Run when a pane enters a mode.
+.It pane\-mode\-exited
+Run when a pane exits a mode.
+.It pane\-moved
+Run when a pane is moved to another window.
+.It pane\-prompt\-closed
+Run when a prompt in a pane is closed.
+.It pane\-prompt\-opened
+Run when a prompt is opened in a pane.
+.It pane\-resized
+Run when a pane is resized.
 .It pane\-set\-clipboard
 Run when the terminal clipboard is set using the
 .Xr xterm 1
 escape sequence.
-.It session\-created
-Run when a new session created.
+.It pane\-shell\-prompt
+Run when an OSC 133 shell prompt starts in a pane.
+.It pane\-title\-changed
+Run when a pane title is changed.
 .It session\-closed
-Run when a session closed.
+Run when a session is closed.
+.It session\-created
+Run when a new session is created.
+.It session\-added\-to\-group
+Run when a session is added to a session group.
+.It session\-removed\-from\-group
+Run when a session is removed from a session group.
 .It session\-renamed
 Run when a session is renamed.
+.It session\-window\-changed
+Run when a session changes its active window.
+.It window\-closed
+Run when a window is closed.
+.It window\-created
+Run when a window is created.
 .It window\-layout\-changed
 Run when a window layout is changed.
 .It window\-linked
 Run when a window is linked into a session.
+.It window\-pane\-changed
+Run when a window changes its active pane.
 .It window\-renamed
 Run when a window is renamed.
 .It window\-resized
@@ -6145,6 +6836,10 @@ Run when a window is resized.
 This may be after the
 .Ar client\-resized
 hook is run.
+.It window\-unzoomed
+Run when a window is unzoomed.
+.It window\-zoomed
+Run when a window is zoomed.
 .It window\-unlinked
 Run when a window is unlinked from a session.
 .El
@@ -6152,12 +6847,15 @@ Run when a window is unlinked from a session.
 Hooks are managed with these commands:
 .Bl -tag -width Ds
 .It Xo Ic set\-hook
-.Op Fl agpRuw
+.Op Fl agpERTuw
+.Op Fl B Ar name:what:format
 .Op Fl t Ar target\-pane
 .Ar hook\-name
 .Op Ar command
 .Xc
 Without
+.Fl E
+or
 .Fl R ,
 sets (or with
 .Fl u
@@ -6169,38 +6867,98 @@ The flags are the same as for
 .Ic set\-option .
 .Pp
 With
+.Fl B ,
+.Ar name:what:format
+uses the same subscription syntax as
+.Ic refresh\-client
+.Fl B :
+.Ar name
+is the hook to run,
+.Ar what
+selects the session, pane, all panes, window, or all windows, and
+.Ar format
+is expanded once a second.
+With
+.Fl T ,
+the hook is run only when
+.Ar format
+is true.
+For monitor hooks,
+.Ar name
+must begin with
+.Ql @ .
+If
+.Ar command
+is given, it is stored as the
+.Ql @
+hook command; otherwise only the monitor is created or replaced.
+Note that monitor hooks are not inherited, the hook is only run from
+the scope where it is created.
+With
+.Fl u ,
+the subscription named by
+.Fl B
+is removed.
+.Pp
+With
+.Fl E ,
+fire the user event named
+.Ar hook\-name .
+.Ar hook\-name
+must begin with
+.Ql @ .
+.Pp
+With
 .Fl R ,
 run
 .Ar hook\-name
 immediately.
 .It Xo Ic show\-hooks
-.Op Fl gpw
+.Op Fl Bgpw
+.Op Fl F Ar format
 .Op Fl t Ar target\-pane
 .Op Ar hook
 .Xc
 Shows hooks.
 The flags are the same as for
 .Ic show\-options .
+.Pp
+With
+.Fl B ,
+shows the subscriptions installed with
+.Em set\-hook
+.Fl B .
+With
+.Fl F ,
+.Ar format
+is used for each hook.
 .El
 .Sh MOUSE SUPPORT
 If the
 .Ic mouse
-option is on (the default is off),
+option is on,
 .Nm
 allows mouse events to be bound as keys.
 The name of each key is made up of a mouse event (such as
 .Ql MouseUp1 )
 and a location suffix, one of the following:
-.Bl -column "XXXXXXXXXXXXX" -offset indent
+.Bl -column "SideStatusControlN" -offset indent
 .It Li "Pane" Ta "the contents of a pane"
 .It Li "Border" Ta "a pane border"
 .It Li "Status" Ta "the status line window list"
 .It Li "StatusLeft" Ta "the left part of the status line"
 .It Li "StatusRight" Ta "the right part of the status line"
 .It Li "StatusDefault" Ta "any other part of the status line"
+.It Li "SideStatus" Ta "a tagged range in the side status line"
+.It Li "SideStatusLeft" Ta "a left range in the side status line"
+.It Li "SideStatusRight" Ta "a right range in the side status line"
+.It Li "SideStatusDefault" Ta "any other part of the side status line"
+.It Li "SideStatusBorder" Ta "the border between the side status line and panes"
+.It Li "SideStatusControlN" Ta "control range N in the side status line"
 .It Li "ScrollbarSlider" Ta "the scrollbar slider"
 .It Li "ScrollbarUp" Ta "above the scrollbar slider"
 .It Li "ScrollbarDown" Ta "below the scrollbar slider"
+.It Li "Empty" Ta "empty space in the window"
 .It Li "ControlN" Ta "on control range N"
 .El
 .Pp
@@ -6375,13 +7133,36 @@ An optional argument specifies flags:
 .Ql r
 means the pattern is a regular expression instead of the default
 .Xr glob 7
-pattern, and
+pattern;
 .Ql i
-means to ignore case.
+means to ignore case;
+.Ql z
+means to do a fuzzy match;
+.Ql p
+is like
+.Ql z
+but returns a list of matched positions.
+A fuzzy match matches plain terms as sequences where each character must appear
+in order but not necessarily consecutively; terms beginning with
+.Ql '
+are exact substring matches,
+.Ql ^
+anchors a term at the start,
+.Ql $
+anchors it at the end,
+.Ql !
+inverts a term and
+.Ql |
+separates alternative groups.
 For example:
 .Ql #{m:*foo*,#{host}}
 or
-.Ql #{m/ri:\[ha]A,MYVAR} .
+.Ql #{m/ri:\[ha]A,MYVAR}
+or
+.Ql #{m/z:dev bash,dev:1 bash}
+or
+.Ql #{m/z:^dev | ^prod,prod:1 ssh} .
+.Pp
 A
 .Ql C
 performs a search for a
@@ -6449,6 +7230,12 @@ results in
 replaces a
 .Nm
 colour by its six-digit hexadecimal RGB value.
+If an argument of
+.Ql f
+or
+.Ql b
+is given, it will instead produce the SGR escape sequence to set the foreground
+or background colour respectively.
 .Pp
 A limit may be placed on the length of the resultant string by prefixing it
 by an
@@ -6499,10 +7286,14 @@ Adding
 will use shorter but less accurate time format for times in the past.
 .Ql r
 .Pq Ql t/r
-will show the time relative to the current time, for example
-.Ql \1m
+will give the time relative to the current time, for example
+.Ql \&1m
 or
 .Ql 2m23s .
+.Ql d
+.Pq Ql t/d
+will give the difference from the time to current time in seconds (future
+times are negative).
 A custom format may be given using an
 .Ql f
 suffix (note that
@@ -6558,7 +7349,23 @@ or with
 .Ql a
 escape
 .Nm
-command arguments.
+command arguments; with
+.Ql s
+use single quotes.
+.Pp
+Some variables such as
+.Ic pane_title
+and
+.Ic pane_path
+are set by escape sequences received from pane and may contain arbitrary
+content including shell metacharacters.
+.Ql q:\&
+should be used to escape these with commands passed to
+.Ic run\-shell ,
+.Ic if\-shell ,
+or
+.Ic pipe\-pane .
+.Pp
 .Ql E:\&
 will expand the format twice, for example
 .Ql #{E:status\-left}
@@ -6592,7 +7399,13 @@ to sort in reverse order.
 .Ql /r\&
 can also be used with
 .Ql P:\&
-to reverse the sort order by pane index.
+to reverse the sort order; by default panes are sorted by creation order.
+.Ql P:\&
+can also take
+.Ql /i\&
+to sort by pane index or
+.Ql /z\&
+to sort by z-index.
 For example,
 .Ql S/nr:\&
 to sort sessions by name in reverse order.
@@ -6617,6 +7430,33 @@ prefix, for example a user option
 .Ql @color
 on the next window is available as
 .Ql next_@color .
+.Pp
+.Ql O:\&
+will loop over each option;
+array options are looped once for each array item.
+.Ql O:\&
+may be given a flag to choose the options table:
+.Bl -column "Flag" "Table" -offset indent
+.It Sy "Flag" Ta Sy "Table"
+.It Li "s" Ta "session"
+.It Li "w" Ta "window"
+.It Li "p" Ta "pane"
+.It Li "v" Ta "server"
+.El
+.Pp
+.Ql g
+chooses global options.
+The default is
+.Ql s .
+.Ql V:\&
+will loop over each environment variable.
+Its flags are:
+.Bl -column "Flag" "Environment" -offset indent
+.It Sy "Flag" Ta Sy "Environment"
+.It Li "s" Ta "session environment"
+.It Li "g" Ta "global environment"
+.It Li "c" Ta "client environment"
+.El
 .Pp
 .Ql N:\&
 checks if a window (without any suffix or with the
@@ -6690,6 +7530,26 @@ For example
 will be replaced by
 .Ql #{?pane_in_mode,yes,no} .
 .Pp
+The
+.Ql A
+modifier shows one of a list of frames in turn:
+.Ql #{A/count:frame,frame,...}
+or
+.Ql #{A:frame,frame,...} .
+Each frame is shown for
+.Ar count
+periods of 100 milliseconds before the next, wrapping back to the first after
+the last.
+If no count is given, one is used.
+The
+.Ql A
+modifier is expanded only in the status line and
+.Ic pane\-border\-format ;
+if present, the status line or pane borders are redrawn every 100 milliseconds.
+For example,
+.Ql #{A/2:|,/,\-,\e}
+shows the four frames in turn, changing every 200 milliseconds.
+.Pp
 The following variables are available, where appropriate:
 .Bl -column "XXXXXXXXXXXXXXXXXXX" "XXXXX"
 .It Sy "Variable name" Ta Sy "Alias" Ta Sy "Replaced with"
@@ -6703,9 +7563,11 @@ The following variables are available, where appropriate:
 .It Li "buffer_name" Ta "" Ta "Name of buffer"
 .It Li "buffer_sample" Ta "" Ta "Sample of start of buffer"
 .It Li "buffer_size" Ta "" Ta "Size of the specified buffer in bytes"
+.It Li "client_active_theme" Ta "" Ta "Theme in use"
 .It Li "client_activity" Ta "" Ta "Time client last had activity"
 .It Li "client_cell_height" Ta "" Ta "Height of each client cell in pixels"
 .It Li "client_cell_width" Ta "" Ta "Width of each client cell in pixels"
+.It Li "client_colours" Ta "" Ta "Number of colours client supports"
 .It Li "client_control_mode" Ta "" Ta "1 if client is in control mode"
 .It Li "client_created" Ta "" Ta "Time client created"
 .It Li "client_discarded" Ta "" Ta "Bytes discarded when client behind"
@@ -6714,6 +7576,7 @@ The following variables are available, where appropriate:
 .It Li "client_key_table" Ta "" Ta "Current key table"
 .It Li "client_last_session" Ta "" Ta "Name of the client's last session"
 .It Li "client_name" Ta "" Ta "Name of client"
+.It Li "client_pending" Ta "" Ta "Bytes queued for the client"
 .It Li "client_pid" Ta "" Ta "PID of client process"
 .It Li "client_prefix" Ta "" Ta "1 if prefix key has been pressed"
 .It Li "client_readonly" Ta "" Ta "1 if client is read-only"
@@ -6721,6 +7584,7 @@ The following variables are available, where appropriate:
 .It Li "client_termfeatures" Ta "" Ta "Terminal features of client, if any"
 .It Li "client_termname" Ta "" Ta "Terminal name of client"
 .It Li "client_termtype" Ta "" Ta "Terminal type of client, if available"
+.It Li "client_theme" Ta "" Ta "Theme reported by the terminal (light or dark), if any"
 .It Li "client_tty" Ta "" Ta "Pseudo terminal of client"
 .It Li "client_uid" Ta "" Ta "UID of client process"
 .It Li "client_user" Ta "" Ta "User of client process"
@@ -6729,7 +7593,9 @@ The following variables are available, where appropriate:
 .It Li "client_written" Ta "" Ta "Bytes written to client"
 .It Li "command" Ta "" Ta "Name of command in use, if any"
 .It Li "command_list_alias" Ta "" Ta "Command alias if listing commands"
+.It Li "command_list_description" Ta "" Ta "Command description if listing commands"
 .It Li "command_list_name" Ta "" Ta "Command name if listing commands"
+.It Li "command_list_name_width" Ta "" Ta "Maximum command name width in list"
 .It Li "command_list_usage" Ta "" Ta "Command usage if listing commands"
 .It Li "config_files" Ta "" Ta "List of configuration files loaded"
 .It Li "cursor_blinking" Ta "" Ta "1 if the cursor is blinking"
@@ -6738,6 +7604,7 @@ The following variables are available, where appropriate:
 .It Li "copy_cursor_word" Ta "" Ta "Word under cursor in copy mode"
 .It Li "copy_cursor_x" Ta "" Ta "Cursor X position in copy mode"
 .It Li "copy_cursor_y" Ta "" Ta "Cursor Y position in copy mode"
+.It Li "copy_line_numbers" Ta "" Ta "1 if line numbers are enabled in copy mode"
 .It Li "copy_position" Ta "" Ta "Position shown in the copy mode indicator"
 .It Li "copy_position_limit" Ta "" Ta "Limit shown in the copy mode indicator"
 .It Li "current_file" Ta "" Ta "Current configuration file"
@@ -6748,18 +7615,30 @@ The following variables are available, where appropriate:
 .It Li "cursor_very_visible" Ta "" Ta "1 if the cursor is in very visible mode"
 .It Li "cursor_x" Ta "" Ta "Cursor X position in pane"
 .It Li "cursor_y" Ta "" Ta "Cursor Y position in pane"
+.It Li "history_added" Ta "" Ta "Number of lines scrolled into pane history"
 .It Li "history_bytes" Ta "" Ta "Number of bytes in window history"
+.It Li "history_collected" Ta "" Ta "Number of oldest pane history lines discarded at the history limit"
+.It Li "history_generation" Ta "" Ta "Generation incremented when pane history is cleared or reflowed"
 .It Li "history_limit" Ta "" Ta "Maximum window history lines"
 .It Li "history_size" Ta "" Ta "Size of history in lines"
 .It Li "hook" Ta "" Ta "Name of running hook, if any"
 .It Li "hook_client" Ta "" Ta "Name of client where hook was run, if any"
+.It Li "hook_command_line" Ta "" Ta "Command line reported for an OSC 133 command hook, if any"
+.It Li "hook_fire_count" Ta "" Ta "Number of times hook has fired"
+.It Li "hook_fire_time" Ta "" Ta "Time hook last fired"
+.It Li "hook_last" Ta "" Ta "Previous value for a monitor hook"
+.It Li "hook_monitor_format" Ta "" Ta "Format for a monitor hook"
+.It Li "hook_monitor_target" Ta "" Ta "Target for a monitor hook"
 .It Li "hook_pane" Ta "" Ta "ID of pane where hook was run, if any"
 .It Li "hook_session" Ta "" Ta "ID of session where hook was run, if any"
 .It Li "hook_session_name" Ta "" Ta "Name of session where hook was run, if any"
+.It Li "hook_value" Ta "" Ta "New value for a monitor hook"
 .It Li "hook_window" Ta "" Ta "ID of window where hook was run, if any"
+.It Li "hook_window_index" Ta "" Ta "Index of window where hook was run, if any"
 .It Li "hook_window_name" Ta "" Ta "Name of window where hook was run, if any"
 .It Li "host" Ta "#H" Ta "Hostname of local host"
 .It Li "host_short" Ta "#h" Ta "Hostname of local host (no domain name)"
+.It Li "image_support" Ta "" Ta "1 if server has support for images"
 .It Li "insert_flag" Ta "" Ta "Pane insert flag"
 .It Li "key_string" Ta "" Ta "String representation of the key binding"
 .It Li "key_repeat" Ta "" Ta "1 if key binding is repeatable"
@@ -6776,6 +7655,8 @@ The following variables are available, where appropriate:
 .It Li "line" Ta "" Ta "Line number in the list"
 .It Li "loop_index" Ta "" Ta "Index of item in the W:, P:, S:, or L: loop"
 .It Li "loop_last_flag" Ta "" Ta "1 if last window, pane, session, client in the W:, P:, S:, or L: loop"
+.It Li "mouse_absolute_x" Ta "" Ta "Mouse X position in terminal, if any"
+.It Li "mouse_absolute_y" Ta "" Ta "Mouse Y position in terminal, if any"
 .It Li "mouse_all_flag" Ta "" Ta "Pane mouse all flag"
 .It Li "mouse_any_flag" Ta "" Ta "Pane mouse any flag"
 .It Li "mouse_button_flag" Ta "" Ta "Pane mouse button flag"
@@ -6792,6 +7673,17 @@ The following variables are available, where appropriate:
 .It Li "next_session_id" Ta "" Ta "Unique session ID for next new session"
 .It Li "next_window_active" Ta "" Ta "1 if next window in W: loop is active"
 .It Li "next_window_index" Ta "" Ta "Index of next window in W: loop"
+.It Li "option_array_key" Ta "" Ta "Array key, if option is an array item"
+.It Li "option_has_array_key" Ta "" Ta "1 if option array key is present"
+.It Li "option_has_value" Ta "" Ta "1 if option value is present"
+.It Li "option_is_array" Ta "" Ta "1 if option is an array"
+.It Li "option_is_hook" Ta "" Ta "1 if option is a hook"
+.It Li "option_is_parent" Ta "" Ta "1 if option is inherited"
+.It Li "option_is_string" Ta "" Ta "1 if option is a string"
+.It Li "option_is_user" Ta "" Ta "1 if option is a user option"
+.It Li "option_name" Ta "" Ta "Name of option"
+.It Li "option_value" Ta "" Ta "Value of option"
+.It Li "option_value_only" Ta "" Ta "1 if only option values will be shown"
 .It Li "origin_flag" Ta "" Ta "Pane origin flag"
 .It Li "pane_active" Ta "" Ta "1 if active pane"
 .It Li "pane_at_bottom" Ta "" Ta "1 if pane is at the bottom of window"
@@ -6800,6 +7692,12 @@ The following variables are available, where appropriate:
 .It Li "pane_at_top" Ta "" Ta "1 if pane is at the top of window"
 .It Li "pane_bg" Ta "" Ta "Pane background colour"
 .It Li "pane_bottom" Ta "" Ta "Bottom of pane"
+.It Li "pane_command_duration" Ta "" Ta "Current or most recent OSC 133 command duration in seconds"
+.It Li "pane_command_end_time" Ta "" Ta "Time most recent OSC 133 command ended"
+.It Li "pane_command_line" Ta "" Ta "Current or most recent OSC 133 command line, if reported"
+.It Li "pane_command_running" Ta "" Ta "1 if an OSC 133 command is running"
+.It Li "pane_command_start_time" Ta "" Ta "Time current or most recent OSC 133 command started"
+.It Li "pane_command_status" Ta "" Ta "Exit status from most recent OSC 133 command"
 .It Li "pane_current_command" Ta "" Ta "Current command if available"
 .It Li "pane_current_path" Ta "" Ta "Current path if available"
 .It Li "pane_dead" Ta "" Ta "1 if pane is dead"
@@ -6817,19 +7715,28 @@ The following variables are available, where appropriate:
 .It Li "pane_input_off" Ta "" Ta "1 if input to pane is disabled"
 .It Li "pane_key_mode" Ta "" Ta "Extended key reporting mode in this pane"
 .It Li "pane_last" Ta "" Ta "1 if last pane"
+.It Li "pane_last_output_time" Ta "" Ta "Time pane last produced output"
+.It Li "pane_last_prompt_time" Ta "" Ta "Time most recent OSC 133 prompt began"
 .It Li "pane_left" Ta "" Ta "Left of pane"
 .It Li "pane_marked" Ta "" Ta "1 if this is the marked pane"
 .It Li "pane_marked_set" Ta "" Ta "1 if a marked pane is set"
+.It Li "pane_modal_flag" Ta "" Ta "1 if pane is modal"
 .It Li "pane_mode" Ta "" Ta "Name of pane mode, if any"
+.It Li "pane_output_generation" Ta "" Ta "Generation incremented when pane output is processed"
 .It Li "pane_path" Ta "" Ta "Path of pane (can be set by application)"
 .It Li "pane_pid" Ta "" Ta "PID of first process in pane"
 .It Li "pane_pipe" Ta "" Ta "1 if pane is being piped"
 .It Li "pane_pipe_pid" Ta "" Ta "PID of pipe process, if any"
+.It Li "pane_private_modes" Ta "" Ta "List of enabled DECSET private modes"
 .It Li "pane_pb_state" Ta "" Ta "Pane progress bar state, one of hidden, normal, error, indeterminate, paused (can be set by application)"
 .It Li "pane_pb_progress" Ta "" Ta "Pane progress bar progress percentage (can be set by application)"
+.It Li "pane_program_message" Ta "" Ta "OSC 7501 program message"
+.It Li "pane_program_name" Ta "" Ta "OSC 7501 program name"
+.It Li "pane_program_state" Ta "" Ta "OSC 7501 program state: idle, working, done, blocked or error"
 .It Li "pane_right" Ta "" Ta "Right of pane"
 .It Li "pane_search_string" Ta "" Ta "Last search string in copy mode"
 .It Li "pane_start_command" Ta "" Ta "Command pane started with"
+.It Li "pane_start_command_list" Ta "" Ta "Command pane started with, quoted"
 .It Li "pane_start_path" Ta "" Ta "Path pane started with"
 .It Li "pane_synchronized" Ta "" Ta "1 if pane is synchronized"
 .It Li "pane_tabs" Ta "" Ta "Pane tab positions"
@@ -6837,6 +7744,8 @@ The following variables are available, where appropriate:
 .It Li "pane_top" Ta "" Ta "Top of pane"
 .It Li "pane_tty" Ta "" Ta "Pseudo terminal of pane"
 .It Li "pane_unseen_changes" Ta "" Ta "1 if there were changes in pane while in mode"
+.It Li "pane_unzoomed_height" Ta "" Ta "Height of pane when not zoomed"
+.It Li "pane_unzoomed_width" Ta "" Ta "Width of pane when not zoomed"
 .It Li "pane_width" Ta "" Ta "Width of pane"
 .It Li "pane_x" Ta "" Ta "X position of pane"
 .It Li "pane_y" Ta "" Ta "Y position of pane"
@@ -6846,11 +7755,14 @@ The following variables are available, where appropriate:
 .It Li "prev_window_active" Ta "" Ta "1 if previous window in W: loop is active"
 .It Li "prev_window_index" Ta "" Ta "Index of previous window in W: loop"
 .It Li "rectangle_toggle" Ta "" Ta "1 if rectangle selection is activated"
+.It Li "refresh_active" Ta "" Ta "1 if copy mode refresh is active"
 .It Li "scroll_position" Ta "" Ta "Scroll position in copy mode"
 .It Li "scroll_region_lower" Ta "" Ta "Bottom of scroll region in pane"
 .It Li "scroll_region_upper" Ta "" Ta "Top of scroll region in pane"
 .It Li "search_count" Ta "" Ta "Count of search results"
+.It Li "search_count_current" Ta "" Ta "Index of the current search result"
 .It Li "search_count_partial" Ta "" Ta "1 if search count is partial count"
+.It Li "search_count_present" Ta "" Ta "1 if search count is available"
 .It Li "search_match" Ta "" Ta "Search match if any"
 .It Li "search_present" Ta "" Ta "1 if search started in copy mode"
 .It Li "selection_active" Ta "" Ta "1 if selection started and changes with the cursor in copy mode"
@@ -6887,8 +7799,8 @@ The following variables are available, where appropriate:
 .It Li "session_stack" Ta "" Ta "Window indexes in most recent order"
 .It Li "session_windows" Ta "" Ta "Number of windows in session"
 .It Li "socket_path" Ta "" Ta "Server socket path"
-.It Li "sixel_support" Ta "" Ta "1 if server has support for SIXEL"
 .It Li "start_time" Ta "" Ta "Server start time"
+.It Li "switch_item" Ta "" Ta "Original input line in switch mode"
 .It Li "synchronized_output_flag" Ta "" Ta "1 if pane has synchronized output enabled"
 .It Li "uid" Ta "" Ta "Server UID"
 .It Li "user" Ta "" Ta "Server user"
@@ -6915,7 +7827,10 @@ The following variables are available, where appropriate:
 .It Li "window_linked" Ta "" Ta "1 if window is linked across sessions"
 .It Li "window_linked_sessions" Ta "" Ta "Number of sessions this window is linked to"
 .It Li "window_linked_sessions_list" Ta "" Ta "List of sessions this window is linked to"
+.It Li "window_manual_height" Ta "" Ta "Manual height of window, if set"
+.It Li "window_manual_width" Ta "" Ta "Manual width of window, if set"
 .It Li "window_marked_flag" Ta "" Ta "1 if window contains the marked pane"
+.It Li "window_modal_pane" Ta "" Ta "Modal pane in window, if any"
 .It Li "window_name" Ta "#W" Ta "Name of window"
 .It Li "window_offset_x" Ta "" Ta "X offset into window if larger than client"
 .It Li "window_offset_y" Ta "" Ta "Y offset into window if larger than client"
@@ -7020,6 +7935,28 @@ Set the width of the styled area.
 .Ar N
 may be a column count or a percentage (for example
 .Ql 50% ) .
+.It Xo Ic link=uri
+(or
+.Ic nolink )
+.Xc
+Make the styled text an OSC 8 hyperlink to
+.Ar uri ,
+for example
+.Ql #[link=https://example.com]text#[nolink] .
+This is emitted only to terminals with the
+.Ic hyperlinks
+feature (see
+.Ic terminal-features ) ;
+it works in the status line and in other formats drawn with styles.
+The link continues until
+.Ic nolink ,
+.Ic default ,
+or an empty
+.Ic link=
+is given.
+The
+.Ar uri
+may not contain spaces or commas and is limited in length.
 .It Xo Ic list=on ,
 .Ic list=focus ,
 .Ic list=left\-marker ,
@@ -7039,6 +7976,8 @@ and
 .Ic list=right\-marker
 mark the text to be used to mark that text has been trimmed from the left or
 right of the list if there is not enough space.
+.It Ic nl
+End the current row when drawn over multiple rows
 .It Ic noattr
 Do not copy attributes from the default style.
 .It Xo Ic push\-default ,
@@ -7066,7 +8005,22 @@ replaces the previous saved default).
 .Xc
 Mark a range for mouse events in the
 .Ic status\-format
+or
+.Ic side\-status\-format
 option.
+In the side status line, the bindings described below use
+.Ql SideStatus ,
+.Ql SideStatusLeft ,
+.Ql SideStatusRight
+and
+.Ql SideStatusControlN
+instead of
+.Ql Status ,
+.Ql StatusLeft ,
+.Ql StatusRight
+and
+.Ql ControlN .
+.Pp
 When a mouse event occurs in the
 .Ic range=left
 or
@@ -7352,7 +8306,7 @@ See
 for possible values for
 .Ar prompt\-type .
 .It Xo Ic command\-prompt
-.Op Fl 1bCeFiklN
+.Op Fl 1bCeFiklNP
 .Op Fl I Ar inputs
 .Op Fl p Ar prompts
 .Op Fl t Ar target\-client
@@ -7432,6 +8386,8 @@ user exits the command prompt.
 makes
 .Em BSpace
 cancel an empty prompt.
+.Fl P
+opens a prompt inside a pane instead of on the status line.
 .Pp
 .Fl T
 tells
@@ -7442,10 +8398,7 @@ This affects what completions are offered when
 is pressed.
 Available types are:
 .Ql command ,
-.Ql search ,
-.Ql target
-and
-.Ql window\-target .
+.Ql search .
 .Pp
 The following keys have a special meaning in the command prompt, depending
 on the value of the
@@ -7546,10 +8499,16 @@ command should be omitted.
 .Pp
 .Fl b
 sets the type of characters used for drawing menu borders.
-See
-.Ic popup\-border\-lines
-for possible values for
-.Ar border\-lines .
+.Ar border\-lines
+may be one of
+.Cm single ,
+.Cm rounded ,
+.Cm double ,
+.Cm heavy ,
+.Cm simple ,
+.Cm padded ,
+or
+.Cm none .
 .Pp
 .Fl H
 sets the style for the selected menu item (see
@@ -7575,22 +8534,28 @@ and
 give the position of the menu.
 Both may be a row or column number, or one of the following special values:
 .Bl -column "XXXXX" "XXXX" -offset indent
-.It Sy "Value" Ta Sy "Flag" Ta Sy "Meaning"
-.It Li "C" Ta "Both" Ta "The centre of the terminal"
-.It Li "R" Ta Fl x Ta "The right side of the terminal"
-.It Li "P" Ta "Both" Ta "The bottom left of the pane"
-.It Li "M" Ta "Both" Ta "The mouse position"
-.It Li "W" Ta "Both" Ta "The window position on the status line"
-.It Li "S" Ta Fl y Ta "The line above or below the status line"
+.It Sy Value Ta Sy Flag Ta Sy Meaning
+.It Cm C Ta both Ta "The centre of the terminal"
+.It Cm R Ta Fl x Ta "The right side of the terminal"
+.It Cm P Ta both Ta "The bottom left of the pane"
+.It Cm M Ta both Ta "The mouse position"
+.It Cm L Ta both Ta "The position of the last menu"
+.It Cm W Ta both Ta "The window position on the status line"
+.It Cm S Ta Fl y Ta "The line above or below the status line"
 .El
 .Pp
-Or a format, which is expanded including the following additional variables:
+Or a format, which is expanded with the following additional variables.
+The
+.Ql popup_
+prefix is retained for compatibility:
 .Bl -column "XXXXXXXXXXXXXXXXXXXXXXXXXX" -offset indent
 .It Sy "Variable name" Ta Sy "Replaced with"
-.It Li "popup_centre_x" Ta "Centered in the client"
-.It Li "popup_centre_y" Ta "Centered in the client"
-.It Li "popup_height" Ta "Height of menu or popup"
-.It Li "popup_mouse_bottom" Ta "Bottom of at the mouse"
+.It Li "popup_centre_x" Ta "Centered in the window"
+.It Li "popup_centre_y" Ta "Centered in the window"
+.It Li "popup_height" Ta "Height of the menu"
+.It Li "popup_last_x" Ta "Left of the last menu"
+.It Li "popup_last_y" Ta "Bottom of the last menu"
+.It Li "popup_mouse_bottom" Ta "Bottom at the mouse"
 .It Li "popup_mouse_centre_x" Ta "Horizontal centre at the mouse"
 .It Li "popup_mouse_centre_y" Ta "Vertical centre at the mouse"
 .It Li "popup_mouse_top" Ta "Top at the mouse"
@@ -7601,7 +8566,7 @@ Or a format, which is expanded including the following additional variables:
 .It Li "popup_pane_right" Ta "Right of the pane"
 .It Li "popup_pane_top" Ta "Top of the pane"
 .It Li "popup_status_line_y" Ta "Above or below the status line"
-.It Li "popup_width" Ta "Width of menu or popup"
+.It Li "popup_width" Ta "Width of the menu"
 .It Li "popup_window_status_line_x" Ta "At the window position in status line"
 .It Li "popup_window_status_line_y" Ta "At the status line showing the window"
 .El
@@ -7633,7 +8598,7 @@ The following keys are available in menus:
 .El
 .Tg display
 .It Xo Ic display\-message
-.Op Fl aCIlNpv
+.Op Fl aCIjlNpv
 .Op Fl c Ar target\-client
 .Op Fl d Ar delay
 .Op Fl t Ar target\-pane
@@ -7673,6 +8638,12 @@ if
 .Fl t
 is given, otherwise the active pane.
 .Pp
+If
+.Fl j
+is given,
+.Ar message
+is parsed as JSON and printed.
+.Pp
 .Fl v
 prints verbose logging as the format is parsed and
 .Fl a
@@ -7681,116 +8652,6 @@ lists the format variables and their values.
 .Fl I
 forwards any input read from stdin to the empty pane given by
 .Ar target\-pane .
-.Tg popup
-.It Xo Ic display\-popup
-.Op Fl BCEkN
-.Op Fl b Ar border\-lines
-.Op Fl c Ar target\-client
-.Op Fl d Ar start\-directory
-.Op Fl e Ar environment
-.Op Fl h Ar height
-.Op Fl s Ar style
-.Op Fl S Ar border\-style
-.Op Fl t Ar target\-pane
-.Op Fl T Ar title
-.Op Fl w Ar width
-.Op Fl x Ar position
-.Op Fl y Ar position
-.Op Ar shell\-command Op Ar argument ...
-.Xc
-.D1 Pq alias: Ic popup
-Display a popup running
-.Ar shell\-command
-(or
-.Ar default\-command
-when omitted) on
-.Ar target\-client .
-A popup is a rectangular box drawn over the top of any panes.
-If the command is run inside an existing popup, that popup is modified.
-Only the
-.Fl b ,
-.Fl B ,
-.Fl C ,
-.Fl E ,
-.Fl EE ,
-.Fl K ,
-.Fl N ,
-.Fl s ,
-and
-.Fl S
-options are accepted in this case;
-all others are ignored.
-.Pp
-.Fl E
-closes the popup automatically when
-.Ar shell\-command
-exits.
-Two
-.Fl E
-closes the popup only if
-.Ar shell\-command
-exited with success.
-.Fl k
-allows any key to dismiss the popup instead of only
-.Ql Escape
-or
-.Ql C\-c .
-.Pp
-.Fl x
-and
-.Fl y
-give the position of the popup, they have the same meaning as for the
-.Ic display\-menu
-command.
-.Fl w
-and
-.Fl h
-give the width and height - both may be a percentage (followed by
-.Ql % ) .
-If omitted, half of the terminal size is used.
-.Pp
-.Fl B
-does not surround the popup by a border.
-.Pp
-.Fl b
-sets the type of characters used for drawing popup borders.
-When
-.Fl B
-is specified, the
-.Fl b
-option is ignored.
-See
-.Ic popup\-border\-lines
-for possible values for
-.Ar border\-lines .
-.Pp
-.Fl s
-sets the style for the popup and
-.Fl S
-sets the style for the popup border (see
-.Sx STYLES ) .
-.Pp
-.Fl e
-takes the form
-.Ql VARIABLE=value
-and sets an environment variable for the popup; it may be specified multiple
-times.
-.Pp
-.Fl T
-is a format for the popup title (see
-.Sx FORMATS ) .
-.Pp
-The
-.Fl C
-flag closes any popup on the client.
-.Pp
-.Fl N
-disables any previously specified
-.Fl E ,
-.Fl EE ,
-or
-.Fl k
-option.
 .Tg showphist
 .It Xo Ic show\-prompt\-history
 .Op Fl T Ar prompt\-type
@@ -7890,6 +8751,7 @@ The following keys may be used in buffer mode:
 .It Li "D" Ta "Delete tagged buffers"
 .It Li "e" Ta "Open the buffer in an editor"
 .It Li "f" Ta "Enter a format to filter items"
+.It Li "c" Ta "Clear the current filter"
 .It Li "O" Ta "Change sort order"
 .It Li "r" Ta "Reverse sort order"
 .It Li "v" Ta "Toggle preview"
@@ -8148,7 +9010,7 @@ values are given, they are available as
 and so on.
 For example:
 .Bd -literal -offset indent
-run-shell 'myscript.sh #1 #2' foo bar
+run-shell 'myscript.sh #{1} #{2}' foo bar
 .Ed
 .Pp
 With
@@ -8173,8 +9035,10 @@ or the current pane if omitted) after the command finishes.
 If the command fails, the exit status is also displayed.
 .Tg wait
 .It Xo Ic wait\-for
-.Op Fl L | S | U
-.Ar channel
+.Op Fl ELSUlv
+.Op Fl F Ar format
+.Op Fl w Ar waiter
+.Ar name
 .Xc
 .D1 Pq alias: Ic wait
 When used without options, prevents the client from exiting until woken using
@@ -8187,6 +9051,41 @@ is used, the channel is locked and any clients that try to lock the same
 channel are made to wait until the channel is unlocked with
 .Ic wait\-for
 .Fl U .
+.Pp
+With
+.Fl E ,
+.Nm
+waits for the next event with
+.Ar name .
+Events include hook and notification names, and user
+.Ql @
+events generated by
+.Ic set-hook
+.Fl E
+or
+.Ic set-hook
+.Fl B .
+If
+.Fl F
+is given,
+.Ar format
+must also be true.
+If
+.Fl v
+is given, event payload keys are printed (whether or not
+.Ar format
+is true).
+.Pp
+.Fl l
+list the waiters for
+.Ar name
+and
+.Fl w
+wakes
+.Ar waiter
+on
+.Ar name
+immediately.
 .El
 .Sh EXIT MESSAGES
 When a
@@ -8265,13 +9164,20 @@ These are set automatically if the
 capability is present.
 .It Em \&Dseks , \&Eneks
 Disable and enable extended keys.
+.It Em \&Dsesc , \&Enesc
+Disable and enable application escape key mode.
 .It Em \&Dsfcs , \&Enfcs
 Disable and enable focus reporting.
 These are set automatically if the
 .Em XT
 capability is present.
+.It Em \&Esgr
+Indicates that the terminal supports the separate attribute resets from
+ECMA-48 third edition.
 .It Em \&Hls
 Set or clear a hyperlink annotation.
+.It Em \&Iscrl
+Indicates that the terminal moves image content with scroll regions.
 .It Em \&Nobr
 Tell
 .Nm
@@ -8380,7 +9286,7 @@ and flags (currently not used).
 For example:
 .Bd -literal -offset indent
 %begin 1363006971 2 1
-0: ksh* (1 panes) [80x24] [layout b25f,80x24,0,0,2] @2 (active)
+0: ksh* (1 panes) [80x24] [layout {"V":2,"L":{"t":"p","w":80,"h":24,"x":0,"y":0,"a":true,"i":0,"I":"%2"}}] @2 (active)
 %end 1363006971 2 1
 .Ed
 .Pp
@@ -8407,7 +9313,7 @@ which is named
 An error has happened in a configuration file.
 .It Ic %continue Ar pane\-id
 The pane has been continued after being paused (if the
-.Ar pause\-after
+.Cm pause\-after
 flag is set, see
 .Ic refresh\-client
 .Fl A ) .
@@ -8423,7 +9329,7 @@ describes why the client exited.
 New form of
 .Ic %output
 sent when the
-.Ar pause\-after
+.Cm pause\-after
 flag is set.
 .Ar age
 is the time in milliseconds for which tmux had buffered the output before it
@@ -8441,10 +9347,15 @@ The layout of a window with ID
 .Ar window\-id
 changed.
 The new layout is
-.Ar window\-layout .
-The window's visible layout is
-.Ar window\-visible\-layout
-and the window flags are
+.Ar window\-layout
+and the window's visible layout is
+.Ar window\-visible\-layout .
+If the
+.Cm new\-layouts
+flag is set, both layout fields use the new format string; see
+.Ic refresh\-client
+.Fl f .
+The window flags are
 .Ar window\-flags .
 .It Ic %message Ar message
 A message sent with the
@@ -8468,7 +9379,7 @@ Paste buffer
 has been deleted.
 .It Ic %pause Ar pane\-id
 The pane has been paused (if the
-.Ar pause\-after
+.Cm pause\-after
 flag is set).
 .It Ic %session\-changed Ar session\-id Ar name
 The client is now attached to the session with ID
@@ -8608,6 +9519,9 @@ See the
 option for details.
 .It Ev TMUX_TMPDIR
 The parent directory of the directory containing the server sockets.
+It must be an absolute path to an existing directory and must not contain
+.Ql .. ;
+if it is empty it is ignored.
 See the
 .Fl L
 option for details.

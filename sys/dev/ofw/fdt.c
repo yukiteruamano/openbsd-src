@@ -1,4 +1,4 @@
-/*	$OpenBSD: fdt.c,v 1.39 2026/05/29 15:54:54 mglocker Exp $	*/
+/*	$OpenBSD: fdt.c,v 1.44 2026/11/06 03:16:30 kettenis Exp $	*/
 
 /*
  * Copyright (c) 2009 Dariusz Swiderski <sfires@sfires.net>
@@ -1148,9 +1148,46 @@ OF_is_enabled(int handle)
 }
 
 int
+OF_getnextcells(int handle, const char *prop, const char *ncellsprop,
+    int offset, uint32_t *buf, int buflen)
+{
+	void *node = (char *)tree.header + handle;
+	uint32_t ncells, phandle;
+	char *data;
+	int i, len;
+
+	len = fdt_node_property(node, (char *)prop, &data);
+	if (len < 0 || offset + sizeof(uint32_t) > len)
+		return -1;
+	data += offset;
+	len -= offset;
+
+	phandle = bemtoh32(data);
+	handle = OF_getnodebyphandle(phandle);
+	if (handle == 0)
+		return -1;
+
+	ncells = OF_getpropint(handle, (char *)ncellsprop, 0) + 1;
+	if (ncells > buflen / sizeof(uint32_t)) {
+		panic("%s: %s is too large (%d)",
+		    __func__, ncellsprop, ncells);
+	}
+	if (ncells > len / sizeof(uint32_t))
+		return -1;
+	for (i = 0; i < ncells; i++) {
+		buf[i] = bemtoh32(data);
+		data += sizeof(uint32_t);
+		offset += sizeof(uint32_t);
+	}
+
+	return offset;
+}
+
+int
 OF_getindex(int handle, const char *entry, const char *prop)
 {
-	char *names;
+	void *node = (char *)tree.header + handle;
+	char *data;
 	char *name;
 	char *end;
 	int idx = 0;
@@ -1159,22 +1196,93 @@ OF_getindex(int handle, const char *entry, const char *prop)
 	if (entry == NULL)
 		return 0;
 
-	len = OF_getproplen(handle, (char *)prop);
+	len = fdt_node_property(node, (char *)prop, &data);
 	if (len <= 0)
 		return -1;
 
-	names = malloc(len, M_TEMP, M_WAITOK);
-	OF_getprop(handle, (char *)prop, names, len);
-	end = names + len;
-	name = names;
+	end = data + len;
+	name = data;
 	while (name < end) {
-		if (strcmp(name, entry) == 0) {
-			free(names, M_TEMP, len);
+		if (strcmp(name, entry) == 0)
 			return idx;
-		}
 		name += strlen(name) + 1;
 		idx++;
 	}
-	free(names, M_TEMP, len);
 	return -1;
+}
+
+int
+OF_translate(int node, char *name, uint64_t *addr, uint64_t *size)
+{
+	int len = OF_getproplen(node, name);
+	int acells, pacells, scells;
+	int parent;
+
+	parent = OF_parent(node);
+	while (parent) {
+		pacells = OF_getpropint(parent, "#address-cells", 0);
+		if (pacells > 0)
+			break;
+		parent = OF_parent(parent);
+	}
+	parent = OF_parent(node);
+	while (parent) {
+		scells = OF_getpropint(parent, "#size-cells", 0);
+		if (scells > 0)
+			break;
+		parent = OF_parent(parent);
+	}
+
+	acells = OF_getpropint(node, "#address-cells", pacells);
+	scells = OF_getpropint(node, "#size-cells", scells);
+
+	if (pacells == 0 || acells == 0 || scells == 0)
+		return EINVAL;
+
+	if (len > 0) {
+		uint64_t rfrom, rto, rsize;
+		uint32_t *range, *ranges;
+		int rlen, rone;
+
+		rlen = len / sizeof(uint64_t);
+		rone = pacells + acells + scells;
+
+		ranges = malloc(len, M_TEMP, M_WAITOK);
+		OF_getpropintarray(node, name, ranges, len);
+
+		for (range = ranges; rlen >= rone;
+		     rlen -= rone, range += rone) {
+			/* Extract from and size, so we can see if we fit. */
+			rfrom = range[0];
+			if (acells == 2)
+				rfrom = (rfrom << 32) + range[1];
+
+			rsize = range[acells + pacells];
+			if (scells == 2)
+				rsize = (rsize << 32) +
+				    range[acells + pacells + 1];
+
+			/* Try next, if we're not in the range. */
+			if (*addr < rfrom || (*addr + *size) > (rfrom + rsize))
+				continue;
+
+			/* All good, extract to address and translate. */
+			rto = range[acells];
+			if (acells == 2)
+				rto = (rto << 32) + range[acells + 1];
+
+			*addr -= rfrom;
+			*addr += rto;
+			break;
+		}
+		free(ranges, M_TEMP, len);
+		if (rlen < rone)
+			return ERANGE;
+	}
+
+	parent = OF_parent(node);
+	if (parent)
+		return OF_translate(parent, name, addr, size);
+
+	return 0;
 }

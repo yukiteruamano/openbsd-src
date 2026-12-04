@@ -31,7 +31,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 ***************************************************************************/
 
-/* $OpenBSD: if_em.c,v 1.380 2026/03/04 14:15:36 bluhm Exp $ */
+/* $OpenBSD: if_em.c,v 1.388 2026/11/08 14:24:42 deraadt Exp $ */
 /* $FreeBSD: if_em.c,v 1.46 2004/09/29 18:28:28 mlaier Exp $ */
 
 #include <dev/pci/if_em.h>
@@ -171,6 +171,8 @@ const struct pci_matchid em_devices[] = {
 	{ PCI_VENDOR_INTEL, PCI_PRODUCT_INTEL_I219_LM22 },
 	{ PCI_VENDOR_INTEL, PCI_PRODUCT_INTEL_I219_LM23 },
 	{ PCI_VENDOR_INTEL, PCI_PRODUCT_INTEL_I219_LM24 },
+	{ PCI_VENDOR_INTEL, PCI_PRODUCT_INTEL_I219_LM25 },
+	{ PCI_VENDOR_INTEL, PCI_PRODUCT_INTEL_I219_LM27 },
 	{ PCI_VENDOR_INTEL, PCI_PRODUCT_INTEL_I219_V },
 	{ PCI_VENDOR_INTEL, PCI_PRODUCT_INTEL_I219_V2 },
 	{ PCI_VENDOR_INTEL, PCI_PRODUCT_INTEL_I219_V4 },
@@ -194,6 +196,8 @@ const struct pci_matchid em_devices[] = {
 	{ PCI_VENDOR_INTEL, PCI_PRODUCT_INTEL_I219_V22 },
 	{ PCI_VENDOR_INTEL, PCI_PRODUCT_INTEL_I219_V23 },
 	{ PCI_VENDOR_INTEL, PCI_PRODUCT_INTEL_I219_V24 },
+	{ PCI_VENDOR_INTEL, PCI_PRODUCT_INTEL_I219_V25 },
+	{ PCI_VENDOR_INTEL, PCI_PRODUCT_INTEL_I219_V27 },
 	{ PCI_VENDOR_INTEL, PCI_PRODUCT_INTEL_82580_COPPER },
 	{ PCI_VENDOR_INTEL, PCI_PRODUCT_INTEL_82580_FIBER },
 	{ PCI_VENDOR_INTEL, PCI_PRODUCT_INTEL_82580_SERDES },
@@ -273,8 +277,8 @@ int  em_setup_receive_structures(struct em_softc *);
 void em_initialize_receive_unit(struct em_softc *);
 void em_enable_intr(struct em_softc *);
 void em_disable_intr(struct em_softc *);
-void em_free_transmit_structures(struct em_softc *);
-void em_free_receive_structures(struct em_softc *);
+void em_free_transmit_structures(struct em_softc *, int);
+void em_free_receive_structures(struct em_softc *, int);
 void em_disable_aspm(struct em_softc *);
 void em_txeof(struct em_queue *);
 int  em_allocate_receive_structures(struct em_softc *);
@@ -513,6 +517,8 @@ em_attach(struct device *parent, struct device *self, void *aux)
 		case em_pch_cnp:
 		case em_pch_tgp:
 		case em_pch_adp:
+		case em_pch_mtp:
+		case em_pch_ptp:
 		case em_80003es2lan:
 			/* 9K Jumbo Frame size */
 			sc->hw.max_frame_size = 9234;
@@ -612,6 +618,16 @@ em_attach(struct device *parent, struct device *self, void *aux)
 	if (em_check_phy_reset_block(&sc->hw))
 		printf("%s: PHY reset is blocked due to SOL/IDER session.\n",
 		    DEVNAME(sc));
+
+	/* Indicate whether the BMC is reachable via this port */
+	if (sc->hw.mac_type == em_i210 || sc->hw.mac_type == em_i350) {
+		uint32_t manc = E1000_READ_REG(&sc->hw, MANC);
+
+		if (ISSET(manc, E1000_MANC_RCV_TCO_EN) &&
+		    ISSET(manc, E1000_MANC_EN_BMC2NET))
+			printf("%s: warning - BMC is enabled on this interface\n",
+			    DEVNAME(sc));
+	}
 
 	/* Identify 82544 on PCI-X */
 	if (sc->hw.bus_type == em_bus_type_pcix &&
@@ -929,6 +945,8 @@ em_init(void *arg)
 	case em_pch_cnp:
 	case em_pch_tgp:
 	case em_pch_adp:
+	case em_pch_mtp:
+	case em_pch_ptp:
 		pba = E1000_PBA_26K;
 		break;
 	default:
@@ -1599,12 +1617,11 @@ em_update_link_status(struct em_softc *sc)
 /*********************************************************************
  *
  *  This routine disables all traffic on the adapter by issuing a
- *  global reset on the MAC and deallocates TX/RX buffers. 
- *
+ *  global reset on the MAC.
  **********************************************************************/
 
 void
-em_stop(void *arg, int softonly)
+em_stop(void *arg, int detaching)
 {
 	struct em_softc *sc = arg;
 	struct em_queue *que = sc->queues; /* Use only first queue. */
@@ -1619,11 +1636,11 @@ em_stop(void *arg, int softonly)
 	timeout_del(&sc->timer_handle);
 	timeout_del(&sc->tx_fifo_timer_handle);
 
-	if (!softonly)
+	if (!detaching)
 		em_disable_intr(sc);
 	if (sc->hw.mac_type >= em_pch_spt)
 		em_flush_desc_rings(sc);
-	if (!softonly)
+	if (!detaching)
 		em_reset_hw(&sc->hw);
 
 	intr_barrier(sc->sc_intrhand);
@@ -1634,8 +1651,8 @@ em_stop(void *arg, int softonly)
 	ifq_clr_oactive(&ifp->if_snd);
 	ifp->if_timer = 0;
 
-	em_free_transmit_structures(sc);
-	em_free_receive_structures(sc);
+	em_free_transmit_structures(sc, detaching);
+	em_free_receive_structures(sc, detaching);
 }
 
 /*********************************************************************
@@ -1684,8 +1701,7 @@ em_legacy_irq_quirk_spt(struct em_softc *sc)
 	uint32_t	reg;
 
 	/* Legacy interrupt: SPT needs a quirk. */
-	if (sc->hw.mac_type != em_pch_spt && sc->hw.mac_type != em_pch_cnp &&
-	    sc->hw.mac_type != em_pch_tgp && sc->hw.mac_type != em_pch_adp) 
+	if (sc->hw.mac_type < em_pch_spt)
 		return;
 	if (sc->legacy_irq == 0)
 		return;
@@ -1994,6 +2010,8 @@ em_setup_interface(struct em_softc *sc)
 	ifp->if_softc = sc;
 	ifp->if_flags = IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST;
 	ifp->if_xflags = IFXF_MPSAFE;
+	if (ISSET(sc->sc_dmaflags, BUS_DMA_64BIT))
+		ifp->if_xflags |= IFXF_MBUF_64BIT;
 	ifp->if_ioctl = em_ioctl;
 	ifp->if_qstart = em_start;
 	ifp->if_watchdog = em_watchdog;
@@ -2219,8 +2237,10 @@ em_allocate_transmit_structures(struct em_softc *sc)
 		    0, que->tx.sc_tx_dma.dma_map->dm_mapsize,
 		    BUS_DMASYNC_PREREAD | BUS_DMASYNC_PREWRITE);
 
-		que->tx.sc_tx_pkts_ring = mallocarray(sc->sc_tx_slots,
-		    sizeof(*que->tx.sc_tx_pkts_ring), M_DEVBUF, M_NOWAIT | M_ZERO);
+		if (que->tx.sc_tx_pkts_ring == NULL)
+			que->tx.sc_tx_pkts_ring = mallocarray(sc->sc_tx_slots,
+			    sizeof(*que->tx.sc_tx_pkts_ring), M_DEVBUF,
+			    M_NOWAIT | M_ZERO);
 		if (que->tx.sc_tx_pkts_ring == NULL) {
 			printf("%s: Unable to allocate tx_buffer memory\n", 
 			    DEVNAME(sc));
@@ -2274,7 +2294,7 @@ em_setup_transmit_structures(struct em_softc *sc)
 	return (0);
 
 fail:
-	em_free_transmit_structures(sc);
+	em_free_transmit_structures(sc, 0);
 	return (error);
 }
 
@@ -2386,7 +2406,7 @@ em_initialize_transmit_unit(struct em_softc *sc)
  *
  **********************************************************************/
 void
-em_free_transmit_structures(struct em_softc *sc)
+em_free_transmit_structures(struct em_softc *sc, int detaching)
 {
 	struct em_queue *que;
 	struct em_packet *pkt;
@@ -2400,8 +2420,9 @@ em_free_transmit_structures(struct em_softc *sc)
 				pkt = &que->tx.sc_tx_pkts_ring[i];
 
 				if (pkt->pkt_m != NULL) {
-					bus_dmamap_sync(sc->sc_dmat, pkt->pkt_map,
-					    0, pkt->pkt_map->dm_mapsize,
+					bus_dmamap_sync(sc->sc_dmat,
+					    pkt->pkt_map, 0,
+					    pkt->pkt_map->dm_mapsize,
 					    BUS_DMASYNC_POSTWRITE);
 					bus_dmamap_unload(sc->sc_dmat,
 					    pkt->pkt_map);
@@ -2417,9 +2438,12 @@ em_free_transmit_structures(struct em_softc *sc)
 				}
 			}
 
-			free(que->tx.sc_tx_pkts_ring, M_DEVBUF,
-			    sc->sc_tx_slots * sizeof(*que->tx.sc_tx_pkts_ring));
-			que->tx.sc_tx_pkts_ring = NULL;
+			if (detaching) {
+				free(que->tx.sc_tx_pkts_ring, M_DEVBUF,
+				    sc->sc_tx_slots *
+				    sizeof(*que->tx.sc_tx_pkts_ring));
+				que->tx.sc_tx_pkts_ring = NULL;
+			}
 		}
 
 		bus_dmamap_sync(sc->sc_dmat, que->tx.sc_tx_dma.dma_map,
@@ -2761,9 +2785,10 @@ em_allocate_receive_structures(struct em_softc *sc)
 	int error;
 
 	FOREACH_QUEUE(sc, que) {
-		que->rx.sc_rx_pkts_ring = mallocarray(sc->sc_rx_slots,
-		    sizeof(*que->rx.sc_rx_pkts_ring),
-		    M_DEVBUF, M_NOWAIT | M_ZERO);
+		if (que->rx.sc_rx_pkts_ring == NULL)
+			que->rx.sc_rx_pkts_ring = mallocarray(sc->sc_rx_slots,
+			    sizeof(*que->rx.sc_rx_pkts_ring),
+			    M_DEVBUF, M_NOWAIT | M_ZERO);
 		if (que->rx.sc_rx_pkts_ring == NULL) {
 			printf("%s: Unable to allocate rx_buffer memory\n",
 			    DEVNAME(sc));
@@ -2793,7 +2818,7 @@ em_allocate_receive_structures(struct em_softc *sc)
         return (0);
 
 fail:
-	em_free_receive_structures(sc);
+	em_free_receive_structures(sc, 0);
 	return (error);
 }
 
@@ -2959,7 +2984,7 @@ em_initialize_receive_unit(struct em_softc *sc)
  *
  **********************************************************************/
 void
-em_free_receive_structures(struct em_softc *sc)
+em_free_receive_structures(struct em_softc *sc, int detaching)
 {
 	struct em_queue *que;
 	struct em_packet *pkt;
@@ -2977,22 +3002,32 @@ em_free_receive_structures(struct em_softc *sc)
 		if (que->rx.sc_rx_pkts_ring != NULL) {
 			for (i = 0; i < sc->sc_rx_slots; i++) {
 				pkt = &que->rx.sc_rx_pkts_ring[i];
+
 				if (pkt->pkt_m != NULL) {
 					bus_dmamap_sync(sc->sc_dmat,
-					    pkt->pkt_map,
-					    0, pkt->pkt_map->dm_mapsize,
+					    pkt->pkt_map, 0,
+					    pkt->pkt_map->dm_mapsize,
 					    BUS_DMASYNC_POSTREAD);
 					bus_dmamap_unload(sc->sc_dmat,
 					    pkt->pkt_map);
+
 					m_freem(pkt->pkt_m);
 					pkt->pkt_m = NULL;
 				}
-				bus_dmamap_destroy(sc->sc_dmat, pkt->pkt_map);
+
+				if (pkt->pkt_map != NULL) {
+					bus_dmamap_destroy(sc->sc_dmat,
+					    pkt->pkt_map);
+					pkt->pkt_map = NULL;
+				}
 			}
 
-			free(que->rx.sc_rx_pkts_ring, M_DEVBUF,
-			    sc->sc_rx_slots * sizeof(*que->rx.sc_rx_pkts_ring));
-			que->rx.sc_rx_pkts_ring = NULL;
+			if (detaching) {
+				free(que->rx.sc_rx_pkts_ring, M_DEVBUF,
+				    sc->sc_rx_slots *
+				    sizeof(*que->rx.sc_rx_pkts_ring));
+				que->rx.sc_rx_pkts_ring = NULL;
+			}
 		}
 
 		if (que->rx.fmp != NULL) {

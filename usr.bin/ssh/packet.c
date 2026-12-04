@@ -1,4 +1,4 @@
-/* $OpenBSD: packet.c,v 1.338 2026/05/31 04:44:38 djm Exp $ */
+/* $OpenBSD: packet.c,v 1.356 2026/11/29 05:05:35 dtucker Exp $ */
 /*
  * Author: Tatu Ylonen <ylo@cs.hut.fi>
  * Copyright (c) 1995 Tatu Ylonen <ylo@cs.hut.fi>, Espoo, Finland
@@ -74,6 +74,9 @@
 #include "packet.h"
 #include "ssherr.h"
 #include "sshbuf.h"
+#include "version.h"
+#include "utf8.h"
+#include "ssh.h"
 
 #ifdef PACKET_DEBUG
 #define DBG(x) x
@@ -82,6 +85,18 @@
 #endif
 
 #define PACKET_MAX_SIZE (256 * 1024)
+
+/*
+ * Limits on the packets that may be queued for sending until a key exchange
+ * completes. The queue is flushed to the output buffer in one go, so there
+ * is no point in holding more data than could fit there.
+ */
+#define PACKET_MAX_QUEUED	(64 * 1024)
+#define PACKET_MAX_QUEUED_BYTES	SSHBUF_SIZE_MAX
+
+/* Channels will keep enqueuing data until these thresholds are hit */
+#define PACKET_QUEUED_FULL	((3 * PACKET_MAX_QUEUED) / 4)
+#define PACKET_QUEUED_BYTES	((3 * PACKET_MAX_QUEUED_BYTES) / 4)
 
 struct packet_state {
 	uint32_t seqnr;
@@ -210,11 +225,20 @@ struct session_state {
 	/* Nagle disabled on socket */
 	int nodelay_set;
 
+	/* Set to permanently poison this connection instance */
+	int poisoned;
+
+	/* Number of packets of unsupported type recevied in preauth */
+	int nunimpl_packets;
+
 	/* Hook for fuzzing inbound packets */
 	ssh_packet_hook_fn *hook_in;
 	void *hook_in_ctx;
 
+	/* Packets held by ssh_packet_send2() until key exchange completes */
 	TAILQ_HEAD(, packet) outgoing;
+	u_int outgoing_npackets;
+	size_t outgoing_nbytes;
 };
 
 struct ssh *
@@ -277,6 +301,16 @@ ssh_packet_is_rekeying(struct ssh *ssh)
 {
 	return ssh->state->rekeying ||
 	    (ssh->kex != NULL && ssh->kex->done == 0);
+}
+
+/* Returns nonzero if a packet can be enqueued at this time */
+int
+ssh_packet_can_enqueue(struct ssh *ssh)
+{
+	if (ssh == NULL || ssh->state == NULL || !ssh_packet_is_rekeying(ssh))
+		return 1;
+	return ssh->state->outgoing_npackets < PACKET_QUEUED_FULL &&
+	    ssh->state->outgoing_nbytes < PACKET_QUEUED_BYTES;
 }
 
 /*
@@ -438,22 +472,22 @@ ssh_packet_connection_is_on_socket(struct ssh *ssh)
 	state = ssh->state;
 	if (state->connection_in == -1 || state->connection_out == -1)
 		return 0;
-	/* filedescriptors in and out are the same, so it's a socket */
-	if (state->connection_in == state->connection_out)
-		return 1;
 	fromlen = sizeof(from);
 	memset(&from, 0, sizeof(from));
 	if (getpeername(state->connection_in, (struct sockaddr *)&from,
 	    &fromlen) == -1)
 		return 0;
+	if (from.ss_family != AF_INET && from.ss_family != AF_INET6)
+		return 0;
+	/* filedescriptors in and out are the same, so it's a socket */
+	if (state->connection_in == state->connection_out)
+		return 1;
 	tolen = sizeof(to);
 	memset(&to, 0, sizeof(to));
 	if (getpeername(state->connection_out, (struct sockaddr *)&to,
 	    &tolen) == -1)
 		return 0;
 	if (fromlen != tolen || memcmp(&from, &to, fromlen) != 0)
-		return 0;
-	if (from.ss_family != AF_INET && from.ss_family != AF_INET6)
 		return 0;
 	return 1;
 }
@@ -787,14 +821,13 @@ ssh_packet_init_compression(struct ssh *ssh)
 
 #ifdef WITH_ZLIB
 static int
-start_compression_out(struct ssh *ssh, int level)
+start_compression_out(struct ssh *ssh)
 {
-	if (level < 1 || level > 9)
-		return SSH_ERR_INVALID_ARGUMENT;
-	debug("Enabling compression at level %d.", level);
+	debug("Enabling compression.");
 	if (ssh->state->compression_out_started == 1)
 		deflateEnd(&ssh->state->compression_out_stream);
-	switch (deflateInit(&ssh->state->compression_out_stream, level)) {
+	switch (deflateInit2(&ssh->state->compression_out_stream,
+	    Z_BEST_SPEED, Z_DEFLATED, 15, 8, Z_HUFFMAN_ONLY)) {
 	case Z_OK:
 		ssh->state->compression_out_started = 1;
 		break;
@@ -896,6 +929,8 @@ uncompress_buffer(struct ssh *ssh, struct sshbuf *in, struct sshbuf *out)
 			if ((r = sshbuf_put(out, buf, sizeof(buf) -
 			    ssh->state->compression_in_stream.avail_out)) != 0)
 				return r;
+			if (sshbuf_len(out) >= PACKET_MAX_SIZE)
+				return SSH_ERR_INVALID_FORMAT;
 			break;
 		case Z_BUF_ERROR:
 			/*
@@ -920,7 +955,7 @@ uncompress_buffer(struct ssh *ssh, struct sshbuf *in, struct sshbuf *out)
 #else	/* WITH_ZLIB */
 
 static int
-start_compression_out(struct ssh *ssh, int level)
+start_compression_out(struct ssh *ssh)
 {
 	return SSH_ERR_INTERNAL_ERROR;
 }
@@ -1026,7 +1061,7 @@ ssh_set_newkeys(struct ssh *ssh, int mode)
 		if ((r = ssh_packet_init_compression(ssh)) < 0)
 			return r;
 		if (mode == MODE_OUT) {
-			if ((r = start_compression_out(ssh, 6)) != 0)
+			if ((r = start_compression_out(ssh)) != 0)
 				return r;
 		} else {
 			if ((r = start_compression_in(ssh)) != 0)
@@ -1171,7 +1206,7 @@ ssh_packet_enable_delayed_compress(struct ssh *ssh)
 			if ((r = ssh_packet_init_compression(ssh)) != 0)
 				return r;
 			if (mode == MODE_OUT) {
-				if ((r = start_compression_out(ssh, 6)) != 0)
+				if ((r = start_compression_out(ssh)) != 0)
 					return r;
 			} else {
 				if ((r = start_compression_in(ssh)) != 0)
@@ -1294,10 +1329,10 @@ ssh_packet_send2_wrapped(struct ssh *ssh)
 		/* clear padding */
 		explicit_bzero(cp, padlen);
 	}
-	/* sizeof (packet_len + pad_len + payload + padding) */
 	len = sshbuf_len(state->outgoing_packet);
 	cp = sshbuf_mutable_ptr(state->outgoing_packet);
-	if (cp == NULL) {
+	/* packet_len(4) + pad_len(1) + payload(min 1) + padding (min 4) */
+	if (cp == NULL || len < 10) {
 		r = SSH_ERR_INTERNAL_ERROR;
 		goto out;
 	}
@@ -1408,12 +1443,25 @@ ssh_packet_send2(struct ssh *ssh)
 		if (need_rekey)
 			debug3_f("rekex triggered");
 		debug("enqueue packet: %u", type);
+		/*
+		 * The queue only drains once the peer has completed the key
+		 * exchange. Don't let a peer that stalls it exhaust our memory.
+		 */
+		if (state->outgoing_npackets >= PACKET_MAX_QUEUED ||
+		    sshbuf_len(state->outgoing_packet) >
+		    PACKET_MAX_QUEUED_BYTES - state->outgoing_nbytes) {
+			error("too many packets queued while waiting for "
+			    "peer to complete key exchange");
+			return SSH_ERR_NO_BUFFER_SPACE;
+		}
 		p = calloc(1, sizeof(*p));
 		if (p == NULL)
 			return SSH_ERR_ALLOC_FAIL;
 		p->type = type;
 		p->payload = state->outgoing_packet;
 		TAILQ_INSERT_TAIL(&state->outgoing, p, next);
+		state->outgoing_npackets++;
+		state->outgoing_nbytes += sshbuf_len(p->payload);
 		state->outgoing_packet = sshbuf_new();
 		if (state->outgoing_packet == NULL)
 			return SSH_ERR_ALLOC_FAIL;
@@ -1455,6 +1503,8 @@ ssh_packet_send2(struct ssh *ssh)
 			sshbuf_free(state->outgoing_packet);
 			state->outgoing_packet = p->payload;
 			TAILQ_REMOVE(&state->outgoing, p, next);
+			state->outgoing_npackets--;
+			state->outgoing_nbytes -= sshbuf_len(p->payload);
 			memset(p, 0, sizeof(*p));
 			free(p);
 			if ((r = ssh_packet_send2_wrapped(ssh)) != 0)
@@ -1481,6 +1531,9 @@ ssh_packet_read_seqnr(struct ssh *ssh, u_char *typep, uint32_t *seqnr_p)
 	struct timespec timespec, *timespecp = NULL;
 
 	DBG(debug("packet_read()"));
+
+	if (state->poisoned)
+		return SSH_ERR_PROTOCOL_ERROR;
 
 	/*
 	 * Since we are blocking, ensure that all written packets have
@@ -1558,7 +1611,7 @@ ssh_packet_read(struct ssh *ssh)
 	int r;
 
 	if ((r = ssh_packet_read_seqnr(ssh, &type, NULL)) != 0)
-		fatal_fr(r, "read");
+		sshpkt_fatal(ssh, r, "read");
 	return type;
 }
 
@@ -1572,6 +1625,8 @@ ssh_packet_read_poll2_mux(struct ssh *ssh, u_char *typep, uint32_t *seqnr_p)
 
 	if (ssh->kex)
 		return SSH_ERR_INTERNAL_ERROR;
+	if (state->poisoned)
+		return SSH_ERR_PROTOCOL_ERROR;
 	*typep = SSH_MSG_NONE;
 	cp = sshbuf_ptr(state->input);
 	if (state->packlen == 0) {
@@ -1614,6 +1669,8 @@ ssh_packet_read_poll2(struct ssh *ssh, u_char *typep, uint32_t *seqnr_p)
 
 	if (state->mux)
 		return ssh_packet_read_poll2_mux(ssh, typep, seqnr_p);
+	if (state->poisoned)
+		return SSH_ERR_PROTOCOL_ERROR;
 
 	*typep = SSH_MSG_NONE;
 
@@ -1917,6 +1974,11 @@ ssh_packet_read_poll_seqnr(struct ssh *ssh, u_char *typep, uint32_t *seqnr_p)
 				DBG(debug("Won't reply to PING during KEX"));
 				break;
 			}
+			/* Don't let replies pile up if the peer isn't reading */
+			if (!ssh_packet_not_very_much_data_to_write(ssh)) {
+				DBG(debug("Won't reply to PING with backlog"));
+				break;
+			}
 			if ((r = sshpkt_start(ssh, SSH2_MSG_PONG)) != 0 ||
 			    (r = sshpkt_put_string(ssh, d, len)) != 0 ||
 			    (r = sshpkt_send(ssh)) != 0)
@@ -2027,7 +2089,7 @@ ssh_packet_send_debug(struct ssh *ssh, const char *fmt,...)
 	    (r = sshpkt_put_cstring(ssh, "")) != 0 ||
 	    (r = sshpkt_send(ssh)) != 0 ||
 	    (r = ssh_packet_write_wait(ssh)) != 0)
-		fatal_fr(r, "send DEBUG");
+		sshpkt_fatal(ssh, r, "send DEBUG");
 }
 
 void
@@ -2334,6 +2396,9 @@ ssh_packet_get_maxsize(struct ssh *ssh)
 void
 ssh_packet_set_rekey_limits(struct ssh *ssh, uint64_t bytes, uint32_t seconds)
 {
+	if (bytes == 0 && seconds == 0)
+		return;
+
 	debug3("rekey after %llu bytes, %u seconds", (unsigned long long)bytes,
 	    (unsigned int)seconds);
 	ssh->state->rekey_limit = bytes;
@@ -2409,7 +2474,10 @@ kex_to_blob(struct sshbuf *m, struct kex *kex)
 	    (r = sshbuf_put_stringb(m, kex->client_version)) != 0 ||
 	    (r = sshbuf_put_stringb(m, kex->server_version)) != 0 ||
 	    (r = sshbuf_put_stringb(m, kex->session_id)) != 0 ||
-	    (r = sshbuf_put_u32(m, kex->flags)) != 0)
+	    (r = sshbuf_put_u32(m, kex->flags)) != 0 ||
+	    (r = sshbuf_put_u32(m, kex->warn_weak_crypto)) != 0 ||
+	    (r = sshbuf_put_u32(m, kex->pq_kex_negotiated)) != 0 ||
+	    (r = sshbuf_put_u32(m, kex->non_pq_kex_warned)) != 0)
 		return r;
 	return 0;
 }
@@ -2526,6 +2594,11 @@ newkeys_from_blob(struct sshbuf *m, struct ssh *ssh, int mode)
 		r = SSH_ERR_INVALID_FORMAT;
 		goto out;
 	}
+	if (keylen != cipher_keylen(enc->cipher) ||
+	    ivlen != cipher_ivlen(enc->cipher)) {
+		r = SSH_ERR_INVALID_FORMAT;
+		goto out;
+	}
 	if (cipher_authlen(enc->cipher) == 0) {
 		if ((r = sshbuf_get_cstring(b, &mac->name, NULL)) != 0)
 			goto out;
@@ -2578,7 +2651,10 @@ kex_from_blob(struct sshbuf *m, struct kex **kexp)
 	    (r = sshbuf_get_stringb(m, kex->client_version)) != 0 ||
 	    (r = sshbuf_get_stringb(m, kex->server_version)) != 0 ||
 	    (r = sshbuf_get_stringb(m, kex->session_id)) != 0 ||
-	    (r = sshbuf_get_u32(m, &kex->flags)) != 0)
+	    (r = sshbuf_get_u32(m, &kex->flags)) != 0 ||
+	    (r = sshbuf_get_u32(m, &kex->warn_weak_crypto)) != 0 ||
+	    (r = sshbuf_get_u32(m, &kex->pq_kex_negotiated)) != 0 ||
+	    (r = sshbuf_get_u32(m, &kex->non_pq_kex_warned)) != 0)
 		goto out;
 	if (kex->we_need > 1024) {
 		r = SSH_ERR_INVALID_FORMAT;
@@ -2901,6 +2977,8 @@ sshpkt_msg_ignore(struct ssh *ssh, u_int nbytes)
 int
 sshpkt_send(struct ssh *ssh)
 {
+	if (ssh->state && ssh->state->poisoned)
+		return SSH_ERR_PROTOCOL_ERROR;
 	if (ssh->state && ssh->state->mux)
 		return ssh_packet_send_mux(ssh);
 	return ssh_packet_send2(ssh);
@@ -2925,6 +3003,55 @@ sshpkt_disconnect(struct ssh *ssh, const char *fmt,...)
 	    (r = sshpkt_send(ssh)) != 0)
 		return r;
 	return 0;
+}
+
+/*
+ * Logs a protocol violation by the peer, sends a disconnect packet and
+ * returns SSH_ERR_PROTOCOL_ERROR for the caller to propagate.
+ * This does not terminate the connection, but does "poison" the packet
+ * code so further attempts to read/write will fail with the same error.
+ */
+int
+sshpkt_protocol_error(struct ssh *ssh, const char *fmt,...)
+{
+	char buf[1024], remote_id[512];
+	va_list args;
+	int r;
+
+	sshpkt_fmt_connection_id(ssh, remote_id, sizeof(remote_id));
+	va_start(args, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, args);
+	va_end(args);
+
+	logit("Disconnecting %s: %.100s", remote_id, buf);
+	if (ssh->state == NULL)
+		cleanup_exit(255); /* Can't poison? then exit */
+
+	if ((r = sshpkt_disconnect(ssh, "%s", buf)) != 0) {
+		ssh->state->poisoned = 1;
+		return r;
+	}
+	if ((r = ssh_packet_write_wait(ssh)) != 0) {
+		ssh->state->poisoned = 1;
+		return r;
+	}
+	ssh->state->poisoned = 1;
+	return SSH_ERR_PROTOCOL_ERROR;
+}
+
+/*
+ * Record reception of an unknown packet type.
+ * We limit these in preauth to avoid logspam.
+ */
+int
+sshpkt_record_unimplemented(struct ssh *ssh, int type, uint32_t seq)
+{
+	if (ssh == NULL || ssh->state == NULL ||
+	    ssh->state->after_authentication || !ssh->state->server_side)
+		return 0;
+	if (++ssh->state->nunimpl_packets < SSH_MAX_PREAUTH_UNIMPL_MESSAGES)
+		return 0;
+	return sshpkt_protocol_error(ssh, "too many unknown packets");
 }
 
 /* roundup current message to pad bytes */
@@ -3013,8 +3140,9 @@ connection_info_message(struct ssh *ssh)
 	struct kex *kex;
 	struct session_state *state;
 	struct newkeys *nk_in, *nk_out;
-	char *stats_in = NULL, *stats_out = NULL;
+	char *stats_in = NULL, *stats_out = NULL, *remote_version = NULL;
 	uint64_t epoch = (uint64_t)time(NULL) - monotime();
+	int w;
 
 	if (ssh == NULL)
 		return NULL;
@@ -3069,7 +3197,17 @@ connection_info_message(struct ssh *ssh)
 	}
 	comp_info = comp_status_message(ssh);
 
+	/*
+	 * The remote version string was supplied by the peer; don't let
+	 * control characters in it mess up the display.
+	 */
+	w = INT_MAX;
+	asmprintf(&remote_version, INT_MAX, &w, "%s", ssh->remote_version);
+	if (remote_version == NULL)
+		fatal_f("asmprintf failed");
+
 	xasprintf(&ret, "Connection information for %s pid %lld\r\n"
+	    "  versions %s -> %s\r\n"
 	    "%s"
 	    "  duration %s\r\n"
 	    "  kexalgorithm %s\r\n  hostkeyalgorithm %s\r\n"
@@ -3078,6 +3216,7 @@ connection_info_message(struct ssh *ssh)
 	    "  traffic %s in, %s out\r\n"
 	    "%s",
 	    thishost, (long long)getpid(),
+	    SSH_RELEASE, remote_version,
 	    tcp_info,
 	    fmt_timeframe(monotime() - state->start_time),
 	    kex->name, kex->hostkey_alg,
@@ -3095,6 +3234,7 @@ connection_info_message(struct ssh *ssh)
 	free(rekey_volume);
 	free(rekey_time);
 	free(comp_info);
+	free(remote_version);
 	return ret;
 }
 

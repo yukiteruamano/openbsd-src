@@ -1,4 +1,4 @@
-/*	$OpenBSD: parse.y,v 1.74 2026/04/14 21:41:19 dv Exp $	*/
+/*	$OpenBSD: parse.y,v 1.77 2026/11/11 18:29:25 hshoexer Exp $	*/
 
 /*
  * Copyright (c) 2007-2016 Reyk Floeter <reyk@openbsd.org>
@@ -119,7 +119,8 @@ typedef struct {
 
 
 %token	INCLUDE ERROR
-%token	ADD AGENTX ALLOW BOOT CDROM CONTEXT DEVICE DISABLE DISK DOWN ENABLE
+%token	ADD AGENTX ALLOW BOOT CDROM CONTEXT CPUS DESCRIPTION DEVICE DISABLE
+%token	DISK DOWN ENABLE
 %token	FORMAT GROUP
 %token	INET6 INSTANCE INTERFACE LLADDR LOCAL LOCKED MEMORY NET NIFS OWNER
 %token	PATH PREFIX RDOMAIN SIZE SOCKET SWITCH UP VM VMID STAGGERED START
@@ -300,6 +301,21 @@ switch_opts	: disable			{
 		| LOCKED LLADDR			{
 			vsw->sw_flags |= VMIFF_LOCKED;
 		}
+		| DESCRIPTION			{
+			free(vsw->sw_description);
+			vsw->sw_description = NULL;
+			vsw->sw_flags |= VMSWF_DESCRIPTION;
+		}
+		| DESCRIPTION string		{
+			if (strlen($2) >= IFDESCRSIZE) {
+				yyerror("switch description too long: %s", $2);
+				free($2);
+				YYERROR;
+			}
+			free(vsw->sw_description);
+			vsw->sw_description = $2;
+			vsw->sw_flags |= VMSWF_DESCRIPTION;
+		}
 		| RDOMAIN NUMBER		{
 			if ($2 < 0 || $2 > RT_TABLEID_MAX) {
 				yyerror("invalid rdomain: %lld", $2);
@@ -380,6 +396,8 @@ vm		: VM string vm_instance		{
 				} else if (ret == -1) {
 					yyerror("vm \"%s\" failed: %s",
 					    vmc.vmc_name, strerror(errno));
+					free(kernel);
+					kernel = NULL;
 					YYERROR;
 				} else {
 					if (vmc_disable)
@@ -393,10 +411,13 @@ vm		: VM string vm_instance		{
 					    vmc_disable ?
 					    "disabled" : "enabled");
 				}
+				free(vm->vm_kernel_path);
 				vm->vm_kernel_path = kernel;
+				kernel = NULL;
 				vm->vm_kernel = -1;
 				vm->vm_from_config = 1;
 			}
+			free(kernel);
 			kernel = NULL;
 		}
 		;
@@ -503,6 +524,18 @@ vm_opts		: disable			{
 			free($2);
 			vmc.vmc_flags |= VMOP_CREATE_CDROM;
 		}
+		| CPUS NUMBER			{
+			if (vmc.vmc_ncpus != 0) {
+				yyerror("cpus specified more than once");
+				YYERROR;
+			}
+			if ($2 < 1 || $2 > VMM_MAX_VCPUS_PER_VM) {
+				yyerror("invalid number of cpus: %lld", $2);
+				YYERROR;
+			}
+			vmc.vmc_ncpus = (size_t)$2;
+			vmc.vmc_flags |= VMOP_CREATE_CPU;
+		}
 		| NIFS NUMBER			{
 			if (vmc.vmc_nnics != 0) {
 				yyerror("interfaces specified more than once");
@@ -560,6 +593,7 @@ instance_l	: instance_flags optcommanl instance_l
 
 instance_flags	: BOOT		{ vmc.vmc_insflags |= VMOP_CREATE_KERNEL; }
 		| MEMORY	{ vmc.vmc_insflags |= VMOP_CREATE_MEMORY; }
+		| CPUS		{ vmc.vmc_insflags |= VMOP_CREATE_CPU; }
 		| INTERFACE	{ vmc.vmc_insflags |= VMOP_CREATE_NETWORK; }
 		| DISK		{ vmc.vmc_insflags |= VMOP_CREATE_DISK; }
 		| CDROM		{ vmc.vmc_insflags |= VMOP_CREATE_CDROM; }
@@ -827,7 +861,9 @@ lookup(char *s)
 		{ "boot",		BOOT },
 		{ "cdrom",		CDROM },
 		{ "context",		CONTEXT},
+		{ "cpus",		CPUS },
 		{ "delay",		DELAY },
+		{ "description",	DESCRIPTION },
 		{ "device",		DEVICE },
 		{ "disable",		DISABLE },
 		{ "disk",		DISK },

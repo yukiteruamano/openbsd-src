@@ -3,9 +3,9 @@
 # THIS FILE AUTOMATICALLY GENERATED.  DO NOT EDIT.
 # generated from:
 #
-#	OpenBSD: etc.sparc64/MAKEDEV.md,v 1.102 2025/09/29 01:00:14 deraadt Exp 
-#	OpenBSD: MAKEDEV.common,v 1.124 2025/10/15 17:53:36 deraadt Exp 
-#	OpenBSD: MAKEDEV.mi,v 1.91 2025/11/19 17:49:42 deraadt Exp 
+#	OpenBSD: etc.sparc64/MAKEDEV.md,v 1.103 2026/10/24 20:04:43 miod Exp 
+#	OpenBSD: MAKEDEV.common,v 1.127 2026/11/24 05:48:13 robert Exp 
+#	OpenBSD: MAKEDEV.mi,v 1.93 2026/11/24 05:48:13 robert Exp 
 #	OpenBSD: MAKEDEV.sub,v 1.14 2005/02/07 06:14:18 david Exp 
 #
 #
@@ -103,6 +103,7 @@
 #	ldom*	Logical domain services channels
 #	vdsp*	Virtual disk server ports
 #	kstat	Kernel Statistics
+#	radio*	FM tuner devices
 PATH=/sbin:/usr/sbin:/bin:/usr/bin
 UNITMULT=64
 MAKEDEV_PARTITIONS=${MAKEDEV_PARTITIONS:-`sysctl -n kern.maxpartitions`}
@@ -265,6 +266,11 @@ std)
 	M vcons0	c 125 0 600
 	;;
 
+radio*)
+	M radio$U	c 140 $U
+	MKlist[${#MKlist[*]}]=";[ -e radio ] || ln -s radio$U radio"
+	;;
+
 kstat)
 	M kstat c 51 0 640
 	;;
@@ -290,7 +296,7 @@ vscsi*)
 	;;
 
 video*)
-	M video$U  c 44 $U 600
+	M video$U  c 44 $U 660 wscons root
 	MKlist[${#MKlist[*]}]=";[ -e video ] || ln -s video$U video"
 	;;
 
@@ -364,9 +370,9 @@ dri)
 	n=0
 	while [ $n -lt 4 ]
 	do
-		M dri/card$n c 87 $n 600
+		M dri/card$n c 87 $n 660 wscons root
 		r=$(($n+128))
-		M dri/renderD$r c 87 $r 600
+		M dri/renderD$r c 87 $r 660 wscons root
 		n=$(($n+1))
 	done
 	MKlist[${#MKlist[*]}]=";chmod 555 dri"
@@ -401,7 +407,7 @@ ulpt*)
 
 ujoy)
 	RMlist[${#RMlist[*]}]=";mkdir -p ujoy;rm -f" n=0
-	while [ $n -lt 4 ];do M ujoy/$n c 139 $n 444;n=$(($n+1));done
+	while [ $n -lt 4 ];do M ujoy/$n c 139 $n 440 wscons root;n=$(($n+1));done
 	MKlist[${#MKlist[*]}]=";chmod 555 ujoy"
 	;;
 
@@ -450,16 +456,16 @@ bpp*)
 	;;
 
 wsmouse[0-9]*)
-	M wsmouse$U c 80 $U 600
+	M wsmouse$U c 80 $U 660 wscons root
 	;;
 
 wsmux|wsmouse|wskbd)
-	M wsmouse c 81 0 600
-	M wskbd c 81 1 600
+	M wsmouse c 81 0 660 wscons root
+	M wskbd c 81 1 660 wscons root
 	;;
 
 wskbd[0-9]*)
-	M wskbd$U c 79 $U 600
+	M wskbd$U c 79 $U 660 wscons root
 	;;
 
 wscons)
@@ -676,10 +682,11 @@ all)
 	R fd0C fd0D fd0E fd0F fd0G fd0H diskmap vscsi0 ch0 audio0
 	R audio1 audio2 audio3 kstat dt bpf fuse pppac pppx hotplug
 	R ptm local wscons pci0 pci1 pci2 pci3 uall rmidi0 rmidi1
-	R rmidi2 rmidi3 rmidi4 rmidi5 rmidi6 rmidi7 video0 video1
-	R video2 video3 uk0 random lpa0 lpa1 lpa2 lpt0 lpt1 lpt2 tty00
-	R tty01 tty02 tty03 tty04 tty05 tty06 tty07 tty08 tty09 tty0a
-	R tty0b ttyh0 ttyh1 pf wd0 wd1 wd2 wd3 std st0 st1 fd
+	R rmidi2 rmidi3 rmidi4 rmidi5 rmidi6 rmidi7 radio0 video0
+	R video1 video2 video3 uk0 random lpa0 lpa1 lpa2 lpt0 lpt1
+	R lpt2 tty00 tty01 tty02 tty03 tty04 tty05 tty06 tty07 tty08
+	R tty09 tty0a tty0b ttyh0 ttyh1 pf wd0 wd1 wd2 wd3 std st0 st1
+	R fd
 	;;
 
 wd*|sd*)

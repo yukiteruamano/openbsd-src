@@ -1,4 +1,4 @@
-/*	$OpenBSD: ip_input.c,v 1.428 2026/05/26 20:43:31 claudio Exp $	*/
+/*	$OpenBSD: ip_input.c,v 1.436 2026/11/25 21:01:18 bluhm Exp $	*/
 /*	$NetBSD: ip_input.c,v 1.30 1996/03/16 23:53:58 christos Exp $	*/
 
 /*
@@ -105,7 +105,8 @@ int	ip_directedbcast = 0;			/* [a] */
 struct mutex	ipq_mutex = MUTEX_INITIALIZER(IPL_SOFTNET);
 
 /* IP reassembly queue */
-LIST_HEAD(, ipq) ipq;				/* [Q] */
+LIST_HEAD(, ipq) ipq =				/* [Q] */
+    LIST_HEAD_INITIALIZER(ipq);
 
 /* Keep track of memory used for reassembly */
 int	ip_maxqueue = 300;			/* [a] */
@@ -151,7 +152,7 @@ int	ip_dooptions(struct mbuf *, struct ifnet *, int);
 int	in_ouraddr(struct mbuf *, struct ifnet *, struct route *, int);
 
 int		ip_fragcheck(struct mbuf **, int *);
-struct mbuf *	ip_reass(struct ipqent *, struct ipq *);
+struct mbuf *	ip_reass(struct ipqent *, struct ipq *, u_int);
 void		ip_freef(struct ipq *);
 void		ip_flush(int);
 
@@ -192,6 +193,8 @@ ip_init(void)
 	const u_int16_t defrootonlyports_tcp[] = DEFROOTONLYPORTS_TCP;
 	const u_int16_t defrootonlyports_udp[] = DEFROOTONLYPORTS_UDP;
 
+	ip_randomid_init();
+
 	ipcounters = counters_alloc(ips_ncounters);
 
 	pool_init(&ipqent_pool, sizeof(struct ipqent), 0,
@@ -210,7 +213,6 @@ ip_init(void)
 		    pr->pr_protocol && pr->pr_protocol != IPPROTO_RAW &&
 		    pr->pr_protocol < IPPROTO_MAX)
 			ip_protox[pr->pr_protocol] = pr - inetsw;
-	LIST_INIT(&ipq);
 
 	/* Fill in list of ports not to allocate dynamically. */
 	memset(&baddynamicports, 0, sizeof(baddynamicports));
@@ -530,7 +532,7 @@ ip_input_if(struct mbuf **mp, int *offp, int nxt, int af, struct ifnet *ifp,
 
 #ifdef MROUTING
 		if (atomic_load_int(&ipmforwarding) &&
-		    ip_mrouter[ifp->if_rdomain]) {
+		    ip_mrouter_active(ifp->if_rdomain)) {
 			int error;
 
 			if (m->m_flags & M_EXT) {
@@ -636,6 +638,7 @@ ip_fragcheck(struct mbuf **mp, int *offp)
 	struct ipq *fp;
 	struct ipqent *ipqe;
 	int hlen;
+	u_int rdomain;
 	uint16_t mff;
 
 	ip = mtod(*mp, struct ip *);
@@ -684,11 +687,13 @@ ip_fragcheck(struct mbuf **mp, int *offp)
 		 * Look for queue of fragments
 		 * of this datagram.
 		 */
+		rdomain = rtable_l2((*mp)->m_pkthdr.ph_rtableid);
 		LIST_FOREACH(fp, &ipq, ipq_q) {
 			if (ip->ip_id == fp->ipq_id &&
 			    ip->ip_src.s_addr == fp->ipq_src.s_addr &&
 			    ip->ip_dst.s_addr == fp->ipq_dst.s_addr &&
-			    ip->ip_p == fp->ipq_p)
+			    ip->ip_p == fp->ipq_p &&
+			    rdomain == fp->ipq_rdomain)
 				break;
 		}
 
@@ -703,20 +708,20 @@ ip_fragcheck(struct mbuf **mp, int *offp)
 			ipstat_inc(ips_fragments);
 			if (ip_frags + 1 > ip_maxqueue_local) {
 				ip_flush(ip_maxqueue_local);
-				ipstat_inc(ips_rcvmemdrop);
+				ipstat_inc(ips_fragoverflow);
 				goto bad;
 			}
 
 			ipqe = pool_get(&ipqent_pool, PR_NOWAIT);
 			if (ipqe == NULL) {
-				ipstat_inc(ips_rcvmemdrop);
+				ipstat_inc(ips_fragnomem);
 				goto bad;
 			}
 			ip_frags++;
 			ipqe->ipqe_mff = mff;
 			ipqe->ipqe_m = *mp;
 			ipqe->ipqe_ip = ip;
-			*mp = ip_reass(ipqe, fp);
+			*mp = ip_reass(ipqe, fp, rdomain);
 			if (*mp == NULL)
 				goto bad;
 			ipstat_inc(ips_reassembled);
@@ -724,8 +729,10 @@ ip_fragcheck(struct mbuf **mp, int *offp)
 			hlen = ip->ip_hl << 2;
 			ip->ip_len = htons(ntohs(ip->ip_len) + hlen);
 		} else {
-			if (fp != NULL)
+			if (fp != NULL) {
+				ipstat_inc(ips_fragfail);
 				ip_freef(fp);
+			}
 		}
 
 		mtx_leave(&ipq_mutex);
@@ -921,7 +928,7 @@ in_ouraddr(struct mbuf *m, struct ifnet *ifp, struct route *ro, int flags)
 	} else if (!ISSET(flags, IP_FORWARDING) &&
 	    rt->rt_ifidx != ifp->if_index &&
 	    !((ifp->if_flags & IFF_LOOPBACK) || (ifp->if_type == IFT_ENC) ||
-	    (m->m_pkthdr.pf.flags & PF_TAG_TRANSLATE_LOCALHOST))) {
+	    (m->m_pkthdr.pf.flags & PF_FLAG_TRANSLATE_LOCALHOST))) {
 		/* received on wrong interface. */
 #if NCARP > 0
 		struct ifnet *out_if;
@@ -953,7 +960,7 @@ in_ouraddr(struct mbuf *m, struct ifnet *ifp, struct route *ro, int flags)
  * is given as fp; otherwise have to make a chain.
  */
 struct mbuf *
-ip_reass(struct ipqent *ipqe, struct ipq *fp)
+ip_reass(struct ipqent *ipqe, struct ipq *fp, u_int rdomain)
 {
 	struct mbuf *m = ipqe->ipqe_m;
 	struct ipqent *nq, *p, *q;
@@ -977,12 +984,15 @@ ip_reass(struct ipqent *ipqe, struct ipq *fp)
 	 */
 	if (fp == NULL) {
 		fp = pool_get(&ipq_pool, PR_NOWAIT);
-		if (fp == NULL)
-			goto dropfrag;
+		if (fp == NULL) {
+			ipstat_inc(ips_fragnomem);
+			goto freefrag;
+		}
 		LIST_INSERT_HEAD(&ipq, fp, ipq_q);
+		fp->ipq_rdomain = rdomain;
+		fp->ipq_id = ipqe->ipqe_ip->ip_id;
 		fp->ipq_ttl = IPFRAGTTL;
 		fp->ipq_p = ipqe->ipqe_ip->ip_p;
-		fp->ipq_id = ipqe->ipqe_ip->ip_id;
 		LIST_INIT(&fp->ipq_fragq);
 		fp->ipq_src = ipqe->ipqe_ip->ip_src;
 		fp->ipq_dst = ipqe->ipqe_ip->ip_dst;
@@ -1052,6 +1062,7 @@ ip_reass(struct ipqent *ipqe, struct ipq *fp)
 			break;
 		}
 		nq = LIST_NEXT(q, ipqe_q);
+		ipstat_inc(ips_fragdropped);
 		m_freem(q->ipqe_m);
 		LIST_REMOVE(q, ipqe_q);
 		pool_put(&ipqent_pool, q);
@@ -1123,6 +1134,7 @@ insert:
 
 dropfrag:
 	ipstat_inc(ips_fragdropped);
+freefrag:
 	m_freem(m);
 	pool_put(&ipqent_pool, ipqe);
 	ip_frags--;
@@ -1180,7 +1192,7 @@ ip_flush(int maxqueue)
 	MUTEX_ASSERT_LOCKED(&ipq_mutex);
 
 	while (!LIST_EMPTY(&ipq) && ip_frags > maxqueue * 3 / 4 && --max) {
-		ipstat_inc(ips_fragdropped);
+		ipstat_inc(ips_fragfail);
 		ip_freef(LIST_FIRST(&ipq));
 	}
 }
@@ -1579,7 +1591,9 @@ ip_forward(struct mbuf *m, struct ifnet *ifp, struct route *ro, int flags)
 	u_int32_t dest;
 
 	dest = 0;
-	if (m->m_flags & (M_BCAST|M_MCAST) || in_canforward(ip->ip_dst) == 0) {
+	if (m->m_flags & (M_BCAST|M_MCAST) ||
+	    in_canforward(ip->ip_dst) == 0 ||
+	    ip->ip_src.s_addr == INADDR_ANY) {
 		ipstat_inc(ips_cantforward);
 		m_freem(m);
 		goto done;
@@ -1715,7 +1729,7 @@ ip_forward(struct mbuf *m, struct ifnet *ifp, struct route *ro, int flags)
 	mcopy->m_pkthdr.ph_rtableid = rtableid;
 	mcopy->m_pkthdr.ph_ifidx = ifp->if_index;
 	mcopy->m_pkthdr.ph_loopcnt = loopcnt;
-	mcopy->m_pkthdr.pf.flags |= (pfflags & PF_TAG_GENERATED);
+	mcopy->m_pkthdr.pf.flags |= (pfflags & PF_FLAG_GENERATED);
 	memcpy(mcopy->m_data, icmp_buf, icmp_len);
 	icmp_error(mcopy, type, code, dest, destmtu);
 
@@ -1920,7 +1934,7 @@ ip_savecontrol(struct inpcb *inp, struct mbuf **mp, struct ip *ip,
 		u_int rtableid = inp->inp_rtableid;
 
 #if NPF > 0
-		if (m && m->m_pkthdr.pf.flags & PF_TAG_DIVERTED) {
+		if (m && m->m_pkthdr.pf.flags & PF_FLAG_DIVERTED) {
 			struct pf_divert *divert;
 
 			divert = pf_find_divert(m);
@@ -1950,11 +1964,11 @@ ip_send_do_dispatch(void *xmq, int flags)
 
 	NET_LOCK_SHARED();
 	while ((m = ml_dequeue(&ml)) != NULL) {
-		u_int32_t ipsecflowinfo = 0;
+		uint32_t ipsecflowinfo = 0;
 
 		if ((mtag = m_tag_find(m, PACKET_TAG_IPSEC_FLOWINFO, NULL))
 		    != NULL) {
-			ipsecflowinfo = *(u_int32_t *)(mtag + 1);
+			ipsecflowinfo = *(uint32_t *)(mtag + 1);
 			m_tag_delete(m, mtag);
 		}
 		ip_output(m, NULL, NULL, flags, NULL, NULL, ipsecflowinfo);

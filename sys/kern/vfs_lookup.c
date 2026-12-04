@@ -1,4 +1,4 @@
-/*	$OpenBSD: vfs_lookup.c,v 1.93 2026/05/21 02:20:53 deraadt Exp $	*/
+/*	$OpenBSD: vfs_lookup.c,v 1.96 2026/11/20 01:15:47 kirill Exp $	*/
 /*	$NetBSD: vfs_lookup.c,v 1.17 1996/02/09 19:00:59 christos Exp $	*/
 
 /*
@@ -55,6 +55,8 @@
 #ifdef KTRACE
 #include <sys/ktrace.h>
 #endif
+
+static int vfs_lookup_internal(struct nameidata *, int);
 
 int
 component_push(struct componentname *cnp, char *component, size_t len)
@@ -210,7 +212,7 @@ namei(struct nameidata *ndp)
 	if (cnp->cn_pnbuf[0] == '/') {
 		dp = ndp->ni_rootdir;
 		vref(dp);
-		if (cnp->cn_flags & REALPATH && cnp->cn_rpi == 0) {
+		if (cnp->cn_flags & (REALPATH|EXECPATH) && cnp->cn_rpi == 0) {
 			cnp->cn_rpbuf[0] = '/';
 			cnp->cn_rpbuf[1] = '\0';
 			cnp->cn_rpi = 1;
@@ -247,7 +249,7 @@ namei(struct nameidata *ndp)
 
 		cnp->cn_nameptr = cnp->cn_pnbuf;
 		ndp->ni_startdir = dp;
-		if ((error = vfs_lookup(ndp)) != 0)
+		if ((error = vfs_lookup_internal(ndp, 1)) != 0)
 			goto fail;
 
 		/*
@@ -255,17 +257,30 @@ namei(struct nameidata *ndp)
 		 */
 		if ((cnp->cn_flags & ISSYMLINK) == 0) {
 			if ((error = unveil_check_final(p, ndp))) {
-				if ((cnp->cn_flags & LOCKPARENT) &&
-				    (cnp->cn_flags & ISLASTCN) &&
-				    (ndp->ni_vp != ndp->ni_dvp))
-					vput(ndp->ni_dvp);
+				if (ndp->ni_dvp != NULL) {
+					if ((cnp->cn_flags & LOCKPARENT) &&
+					    (cnp->cn_flags & ISLASTCN) &&
+					    (ndp->ni_vp != ndp->ni_dvp))
+						vput(ndp->ni_dvp);
+					else
+						vrele(ndp->ni_dvp);
+				}
 				if (ndp->ni_vp) {
 					if ((cnp->cn_flags & LOCKLEAF))
 						vput(ndp->ni_vp);
 					else
 						vrele(ndp->ni_vp);
 				}
+				if (ndp->ni_startdir != NULL) {
+					vrele(ndp->ni_startdir);
+					ndp->ni_startdir = NULL;
+				}
 				goto fail;
+			}
+			if ((cnp->cn_flags & (LOCKPARENT | WANTPARENT)) == 0 &&
+			    ndp->ni_vp != NULL && ndp->ni_dvp != NULL) {
+				vrele(ndp->ni_dvp);
+				ndp->ni_dvp = NULL;
 			}
 			if ((cnp->cn_flags & (SAVENAME | SAVESTART)) == 0)
 				pool_put(&namei_pool, cnp->cn_pnbuf);
@@ -339,12 +354,12 @@ badlink:
 			vref(dp);
 			ndp->ni_unveil_match = NULL;
 			unveil_check_component(p, ndp, dp);
-			if (cnp->cn_flags & REALPATH) {
+			if (cnp->cn_flags & (REALPATH|EXECPATH)) {
 				cnp->cn_rpbuf[0] = '/';
 				cnp->cn_rpbuf[1] = '\0';
 				cnp->cn_rpi = 1;
 			}
-		} else if (cnp->cn_flags & REALPATH) {
+		} else if (cnp->cn_flags & (REALPATH|EXECPATH)) {
 			component_pop(cnp);
 		}
 	}
@@ -397,6 +412,12 @@ fail:
  */
 int
 vfs_lookup(struct nameidata *ndp)
+{
+	return (vfs_lookup_internal(ndp, 0));
+}
+
+static int
+vfs_lookup_internal(struct nameidata *ndp, int keep_parent)
 {
 	char *cp;			/* pointer into pathname argument */
 	struct vnode *dp = NULL;	/* the directory we are searching */
@@ -485,15 +506,20 @@ dirloop:
 	printf("{%s}: ", cnp->cn_nameptr);
 	*cp = c; }
 #endif
-	if (cnp->cn_flags & REALPATH) {
+	if (cnp->cn_flags & (REALPATH|EXECPATH)) {
 		size_t len = cp - cnp->cn_nameptr;
 		if (len == 2 && cnp->cn_nameptr[0] == '.' &&
 		    cnp->cn_nameptr[1] == '.')
 			component_pop(cnp);
 		else if (!(len == 1 && cnp->cn_nameptr[0] == '.')) {
 			if (!component_push(cnp, cnp->cn_nameptr, len)) {
-				error = ENAMETOOLONG;
-				goto bad;
+				if (cnp->cn_flags & REALPATH) {
+					error = ENAMETOOLONG;
+					goto bad;
+				}
+				/* EXECPATH: give up building path */
+				cnp->cn_rpi = 0;
+				cnp->cn_flags &= ~EXECPATH;
 			}
 		}
 	}
@@ -727,7 +753,7 @@ terminal:
 			ndp->ni_startdir = ndp->ni_dvp;
 			vref(ndp->ni_startdir);
 		}
-		if (!wantparent)
+		if (!wantparent && !keep_parent)
 			vrele(ndp->ni_dvp);
 	}
 	if ((cnp->cn_flags & LOCKLEAF) == 0)
@@ -876,5 +902,3 @@ bad:
 	*vpp = NULL;
 	return (error);
 }
-
-

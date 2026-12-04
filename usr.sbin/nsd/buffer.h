@@ -260,6 +260,14 @@ buffer_write(buffer_type *buffer, const void *data, size_t count)
 	buffer->_position += count;
 }
 
+static inline void
+buffer_fill(buffer_type *buffer, const int c, size_t count)
+{
+	assert(buffer_available_at(buffer, buffer->_position, count));
+	memset(buffer->_data + buffer->_position, c, count);
+	buffer->_position += count;
+}
+
 static inline int
 try_buffer_write_at(buffer_type *buffer, size_t at, const void *data, size_t count)
 {
@@ -512,5 +520,19 @@ buffer_read_u64(buffer_type *buffer)
  */
 int buffer_printf(buffer_type *buffer, const char *format, ...)
 	ATTR_FORMAT(printf, 2, 3);
+
+static inline void
+buffer_print_char(buffer_type *buffer, char data)
+{
+	buffer_reserve(buffer, 1);
+	buffer_write_u8(buffer, (uint8_t)data);
+}
+
+static inline void
+buffer_print(buffer_type *buffer, const void *data, size_t count)
+{
+	buffer_reserve(buffer, count);
+	buffer_write(buffer, data, count);
+}
 
 #endif /* BUFFER_H */

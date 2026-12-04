@@ -1,4 +1,4 @@
-/*	$OpenBSD: parse.y,v 1.725 2026/04/29 08:18:55 renaud Exp $	*/
+/*	$OpenBSD: parse.y,v 1.727 2026/10/14 16:37:35 deraadt Exp $	*/
 
 /*
  * Copyright (c) 2001 Markus Friedl.  All rights reserved.
@@ -3487,7 +3487,7 @@ uid		: STRING			{
 			free($1);
 		}
 		| NUMBER			{
-			if ($1 < 0 || $1 >= UID_MAX) {
+			if ($1 < 0 || $1 >= UINT_MAX) {
 				yyerror("illegal uid value %lld", $1);
 				YYERROR;
 			}
@@ -3565,7 +3565,7 @@ gid		: STRING			{
 			free($1);
 		}
 		| NUMBER			{
-			if ($1 < 0 || $1 >= GID_MAX) {
+			if ($1 < 0 || $1 >= UINT_MAX) {
 				yyerror("illegal gid value %lld", $1);
 				YYERROR;
 			}
@@ -6144,7 +6144,7 @@ mv_tables(struct pfctl *pf, struct pfr_ktablehead *ktables,
 				sz = snprintf(new_path, sizeof (new_path),
 				    "%s", a->path);
 			if (sz >= sizeof (new_path))
-				errx(1, "new path is too long for %s@%s\n",
+				errx(1, "new path is too long for %s@%s",
 				    kt->pfrkt_name, kt->pfrkt_anchor);
 
 			DBGPRINT("%s %s@%s -> %s@%s\n", __func__,
@@ -6162,7 +6162,7 @@ mv_tables(struct pfctl *pf, struct pfr_ktablehead *ktables,
 		SLIST_REMOVE_HEAD(&ukt_list, pfrukt_entry);
 		if (RB_INSERT(pfr_ktablehead, ktables,
 		    (struct pfr_ktable *)ukt) != NULL)
-			errx(1, "%s@%s exists already\n",
+			errx(1, "%s@%s exists already",
 			    ukt->pfrukt_name,
 			    ukt->pfrukt_anchor);
 	}

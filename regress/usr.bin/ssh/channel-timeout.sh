@@ -1,4 +1,4 @@
-#	$OpenBSD: channel-timeout.sh,v 1.2 2024/01/09 22:19:36 djm Exp $
+#	$OpenBSD: channel-timeout.sh,v 1.4 2026/11/29 05:18:25 djm Exp $
 #	Placed in the Public Domain.
 
 tid="channel timeout"
@@ -40,6 +40,17 @@ fi
 
 verbose "command timeout"
 (cat $OBJ/sshd_proxy.orig ; echo "ChannelTimeout session:command=1") \
+	> $OBJ/sshd_proxy
+${SSH} -F $OBJ/ssh_proxy somehost "sleep 5 ; exit 23"
+r=$?
+if [ $r -ne 255 ]; then
+	fail "ssh returned unexpected error code $r"
+fi
+
+verbose "match command timeout"
+(cat $OBJ/sshd_proxy.orig ;
+ echo "match user *" ;
+ echo "ChannelTimeout session:command=1") \
 	> $OBJ/sshd_proxy
 ${SSH} -F $OBJ/ssh_proxy somehost "sleep 5 ; exit 23"
 r=$?
@@ -107,6 +118,17 @@ wait
 test -f $OBJ/finished.1 && fail "first mux process completed"
 test -f $OBJ/finished.2 && fail "second mux process completed"
 test -f $OBJ/finished.3 || fail "third mux process did not complete"
+close_mux
+
+verbose "client timeout in mux proxy mode"
+cp $OBJ/sshd_proxy.orig $OBJ/sshd_proxy
+open_mux
+${SSH} -F $OBJ/ssh_proxy -oControlPath=$MUXPATH -Oproxy \
+    -oChannelTimeout=session=1 somehost "sleep 5 ; exit 23"
+r=$?
+if [ $r -ne 255 ]; then
+	fail "ssh returned unexpected error code $r"
+fi
 close_mux
 
 # Set up a "slow sftp server" that sleeps before executing the real one.

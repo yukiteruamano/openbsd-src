@@ -1,4 +1,4 @@
-/*	$OpenBSD: pf.c,v 1.1236 2026/02/05 03:26:00 dlg Exp $ */
+/*	$OpenBSD: pf.c,v 1.1256 2026/11/27 18:39:22 gnezdo Exp $ */
 
 /*
  * Copyright (c) 2001 Daniel Hartmeier
@@ -579,7 +579,7 @@ pf_source_find(struct pf_sourcelim *srlim, const struct pf_source *key)
 	return (RBT_FIND(pf_source_tree, &srlim->pfsrlim_sources, key));
 }
 
-struct pf_src_tree tree_src_tracking;
+struct pf_src_tree tree_src_tracking = RB_INITIALIZER(tree_src_tracking);
 
 struct pf_state_tree_id tree_id;
 struct pf_state_list pf_state_list = PF_STATE_LIST_INITIALIZER(pf_state_list);
@@ -756,16 +756,26 @@ pf_src_connlimit(struct pf_state **stp)
 {
 	int			 bad = 0;
 	struct pf_src_node	*sn;
+	u_int32_t		 sn_conn;
+	int			 rv = 0;
+
+	PF_LOCK();
 
 	if ((sn = pf_get_src_node((*stp), PF_SN_NONE)) == NULL)
-		return (0);
+		goto done;
 
-	sn->conn++;
+	/*
+	 * Note: conn limit is bumped on SYN_SENT->ESTBLISHED
+	 * state transition. packet does not hold any locks
+	 * when running here, therefore atomic is needed.
+	 */
+	sn_conn = atomic_inc_int_nv(&sn->conn);
+
 	(*stp)->src.tcp_est = 1;
 	pf_add_threshold(&sn->conn_rate);
 
 	if ((*stp)->rule.ptr->max_src_conn &&
-	    (*stp)->rule.ptr->max_src_conn < sn->conn) {
+	    (*stp)->rule.ptr->max_src_conn < sn_conn) {
 		pf_status.lcounters[LCNT_SRCCONN]++;
 		bad++;
 	}
@@ -777,7 +787,7 @@ pf_src_connlimit(struct pf_state **stp)
 	}
 
 	if (!bad)
-		return (0);
+		goto done;
 
 	if ((*stp)->rule.ptr->overload_tbl) {
 		struct pfr_addr p;
@@ -787,13 +797,12 @@ pf_src_connlimit(struct pf_state **stp)
 		if (pf_status.debug >= LOG_NOTICE) {
 			log(LOG_NOTICE,
 			    "pf: pf_src_connlimit: blocking address ");
-			pf_print_host(&sn->addr, 0,
-			    (*stp)->key[PF_SK_WIRE]->af);
+			pf_print_host(&sn->addr, 0, sn->af);
 		}
 
 		memset(&p, 0, sizeof(p));
-		p.pfra_af = (*stp)->key[PF_SK_WIRE]->af;
-		switch ((*stp)->key[PF_SK_WIRE]->af) {
+		p.pfra_af = sn->af;
+		switch (sn->af) {
 		case AF_INET:
 			p.pfra_net = 32;
 			p.pfra_ip4addr = sn->addr.v4;
@@ -813,21 +822,25 @@ pf_src_connlimit(struct pf_state **stp)
 		if ((*stp)->rule.ptr->flush) {
 			struct pf_state_key *sk;
 			struct pf_state *st;
+			int sidx;
 
 			pf_status.lcounters[LCNT_OVERLOAD_FLUSH]++;
+			PF_STATE_ENTER_READ();
 			RBT_FOREACH(st, pf_state_tree_id, &tree_id) {
-				sk = st->key[PF_SK_WIRE];
+				if (st->direction == PF_IN) {
+					sk = st->key[PF_SK_WIRE];
+					sidx = 0;
+				} else {
+					sk = st->key[PF_SK_STACK];
+					sidx = 1;
+				}
 				/*
 				 * Kill states from this source.  (Only those
 				 * from the same rule if PF_FLUSH_GLOBAL is not
 				 * set)
 				 */
-				if (sk->af ==
-				    (*stp)->key[PF_SK_WIRE]->af &&
-				    (((*stp)->direction == PF_OUT &&
-				    PF_AEQ(&sn->addr, &sk->addr[1], sk->af)) ||
-				    ((*stp)->direction == PF_IN &&
-				    PF_AEQ(&sn->addr, &sk->addr[0], sk->af))) &&
+				if (sk->af == sn->af &&
+				    PF_AEQ(&sn->addr, &sk->addr[sidx], sk->af) &&
 				    ((*stp)->rule.ptr->flush &
 				    PF_FLUSH_GLOBAL ||
 				    (*stp)->rule.ptr == st->rule.ptr)) {
@@ -837,6 +850,7 @@ pf_src_connlimit(struct pf_state **stp)
 					killed++;
 				}
 			}
+			PF_STATE_EXIT_READ();
 			if (pf_status.debug >= LOG_NOTICE)
 				addlog(", %u states killed", killed);
 		}
@@ -847,7 +861,12 @@ pf_src_connlimit(struct pf_state **stp)
 	/* kill this state */
 	pf_update_state_timeout(*stp, PFTM_PURGE);
 	pf_set_protostate(*stp, PF_PEER_BOTH, TCPS_CLOSED);
-	return (1);
+
+	rv = 1;
+done:
+	PF_UNLOCK();
+
+	return (rv);
 }
 
 int
@@ -1321,10 +1340,14 @@ pf_state_insert(struct pfi_kif *kif, struct pf_state_key **skwp,
 			sks = pf_state_key_ref(skw);
 		}
 		st->key[PF_SK_STACK] = sks;
-	} else if (pf_state_key_attach(sks, st, PF_SK_STACK) == NULL) {
-		pf_state_key_detach(st, PF_SK_WIRE);
-		PF_STATE_EXIT_WRITE();
-		return (-1);
+	} else {
+		sks = pf_state_key_attach(sks, st, PF_SK_STACK);
+		if (sks == NULL) {
+			pf_state_key_detach(st, PF_SK_WIRE);
+			pf_state_key_unref(skw);
+			PF_STATE_EXIT_WRITE();
+			return (-1);
+		}
 	}
 
 	if (st->id == 0 && st->creatorid == 0) {
@@ -1693,6 +1716,17 @@ pf_state_import(const struct pfsync_state *sp, int flags)
 		return (EINVAL);
 	}
 
+	if ((ntohs(sp->state_flags) & PFSTATE_SETPRIO) &&
+	    (sp->set_prio[0] > IFQ_MAXPRIO || sp->set_prio[1] > IFQ_MAXPRIO))
+		return (EINVAL);
+
+	/* the name comes from userland or a pfsync peer */
+	if (strnlen(sp->ifname, sizeof(sp->ifname)) == sizeof(sp->ifname))
+		return (EINVAL);
+
+	if (sp->af == 0)
+		return (0);	/* skip this state */
+
 	if ((kif = pfi_kif_get(sp->ifname, NULL)) == NULL) {
 		DPFPRINTF(LOG_NOTICE, "%s: unknown interface: %s", __func__,
 		    sp->ifname);
@@ -1700,9 +1734,6 @@ pf_state_import(const struct pfsync_state *sp, int flags)
 			return (EINVAL);
 		return (0);	/* skip this state */
 	}
-
-	if (sp->af == 0)
-		return (0);	/* skip this state */
 
 	/*
 	 * If the ruleset checksums match or the state is coming from the ioctl,
@@ -1863,6 +1894,8 @@ pf_state_import(const struct pfsync_state *sp, int flags)
 		pf_state_key_unref(sks);
 
  cleanup_state: /* pf_state_insert frees the state keys */
+	/* drop the kif pfi_kif_get() made if nothing references it */
+	pfi_kif_unref(kif, PFI_KIF_REF_NONE);
 	if (st) {
 		if (st->dst.scrub)
 			pool_put(&pf_state_scrub_pl, st->dst.scrub);
@@ -2054,7 +2087,7 @@ pf_src_tree_remove_state(struct pf_state *st)
 	while ((sni = SLIST_FIRST(&st->src_nodes)) != NULL) {
 		SLIST_REMOVE_HEAD(&st->src_nodes, next);
 		if (st->src.tcp_est)
-			--sni->sn->conn;
+			atomic_dec_int(&sni->sn->conn);
 		if (--sni->sn->states == 0) {
 			timeout = st->rule.ptr->timeout[PFTM_SRC_NODE];
 			if (!timeout)
@@ -2122,16 +2155,24 @@ pf_remove_state(struct pf_state *st)
 		case PF_STATE_LINK_TYPE_SOURCELIM: {
 			struct pf_sourcelim *srlim;
 			struct pf_source key, *sr;
+			int sidx, kidx;
 
+			if (st->direction == PF_IN) {
+				sidx = 0;
+				kidx = PF_SK_WIRE;
+			} else {
+				sidx = 1;
+				kidx = PF_SK_STACK;
+			}
 			srlim = pf_sourcelim_find(st->sourcelim);
 			KASSERTMSG(srlim != NULL,
 			    "pf_state %p pfl %p cannot find sourcelim %u",
 			    st, pfl, st->sourcelim);
 
 			pf_source_key(srlim, &key,
-			    st->key[PF_SK_WIRE]->af,
-			    st->key[PF_SK_WIRE]->rdomain,
-			    &st->key[PF_SK_WIRE]->addr[0 /* XXX or 1? */]);
+			    st->key[kidx]->af,
+			    st->key[kidx]->rdomain,
+			    &st->key[kidx]->addr[sidx]);
 
 			sr = pf_source_find(srlim, &key);
 			KASSERTMSG(sr != NULL,
@@ -2245,7 +2286,6 @@ pf_free_state(struct pf_state *st)
 			pf_rm_rule(NULL, ri->r);
 		pool_put(&pf_rule_item_pl, ri);
 	}
-	pf_normalize_tcp_cleanup(st);
 	pfi_kif_unref(st->kif, PFI_KIF_REF_STATE);
 	pf_state_list_remove(&pf_state_list, st);
 	if (st->tag)
@@ -3663,7 +3703,7 @@ pf_build_tcp(const struct pf_rule *r, sa_family_t af,
 		return (NULL);
 	}
 	if (tag)
-		m->m_pkthdr.pf.flags |= PF_TAG_GENERATED;
+		m->m_pkthdr.pf.flags |= PF_FLAG_GENERATED;
 	m->m_pkthdr.pf.tag = rtag;
 	m->m_pkthdr.ph_rtableid = rdom;
 	if (r && (r->scrub_flags & PFSTATE_SETPRIO))
@@ -3788,7 +3828,7 @@ pf_send_icmp(struct mbuf *m, u_int8_t type, u_int8_t code, int param,
 	if ((m0 = m_copym(m, 0, M_COPYALL, M_NOWAIT)) == NULL)
 		return;
 
-	m0->m_pkthdr.pf.flags |= PF_TAG_GENERATED;
+	m0->m_pkthdr.pf.flags |= PF_FLAG_GENERATED;
 	m0->m_pkthdr.ph_rtableid = rdomain;
 	if (r && (r->scrub_flags & PFSTATE_SETPRIO))
 		m0->m_pkthdr.pf.prio = r->set_prio[0];
@@ -5542,7 +5582,7 @@ pf_tcp_track_full(struct pf_pdesc *pd, struct pf_state **stp, u_short *reason,
 	struct tcphdr		*th = &pd->hdr.tcp;
 	struct pf_state_peer	*src, *dst;
 	u_int16_t		 win = ntohs(th->th_win);
-	u_int32_t		 ack, end, data_end, seq, orig_seq;
+	u_int32_t		 ack, orig_ack, end, data_end, seq, orig_seq;
 	u_int8_t		 sws, dws, psrc, pdst;
 	int			 ackskew;
 
@@ -5652,6 +5692,7 @@ pf_tcp_track_full(struct pf_pdesc *pd, struct pf_state **stp, u_short *reason,
 		if (th->th_flags & TH_FIN)
 			end++;
 	}
+	orig_ack = ack;
 
 	if ((th->th_flags & TH_ACK) == 0) {
 		/* Let it pass through the ack skew check */
@@ -5707,7 +5748,7 @@ pf_tcp_track_full(struct pf_pdesc *pd, struct pf_state **stp, u_short *reason,
 	    (orig_seq == src->seqlo + 1) || (orig_seq + 1 == src->seqlo) ||
 	    /* Require an exact/+1 sequence match on resets when possible */
 	    (SEQ_GEQ(orig_seq, src->seqlo - (dst->max_win << dws)) &&
-	    SEQ_LEQ(orig_seq, src->seqlo + 1) && ackskew == 0 &&
+	    SEQ_LEQ(orig_seq, src->seqlo + 1) && orig_ack == dst->seqlo &&
 	    (th->th_flags & (TH_ACK|TH_RST)) == (TH_ACK|TH_RST)))) {
 	    /* Allow resets to match sequence window if ack is perfect match */
 
@@ -7680,7 +7721,7 @@ int
 pf_walk_header(struct pf_pdesc *pd, struct ip *h, u_short *reason)
 {
 	struct ip6_ext		 ext;
-	u_int32_t		 hlen, end;
+	u_int32_t		 hlen, end, extlen;
 	int			 hdr_cnt;
 
 	hlen = h->ip_hl << 2;
@@ -7729,7 +7770,16 @@ pf_walk_header(struct pf_pdesc *pd, struct ip *h, u_short *reason)
 				DPFPRINTF(LOG_NOTICE, "IP short exthdr");
 				return (PF_DROP);
 			}
-			pd->off += (ext.ip6e_len + 2) * 4;
+			extlen = (ext.ip6e_len + 2) * 4;
+			if (end < pd->off + extlen) {
+				if ((h->ip_off & htons(IP_MF | IP_OFFMASK))
+				    != 0)
+					return (PF_PASS);
+				DPFPRINTF(LOG_NOTICE, "IP long exthdr");
+				REASON_SET(reason, PFRES_SHORT);
+				return (PF_DROP);
+			}
+			pd->off += extlen;
 			pd->proto = ext.ip6e_nxt;
 			break;
 		default:
@@ -7818,7 +7868,7 @@ pf_walk_header6(struct pf_pdesc *pd, struct ip6_hdr *h, u_short *reason)
 	struct ip6_ext		 ext;
 	struct icmp6_hdr	 icmp6;
 	struct ip6_rthdr	 rthdr;
-	u_int32_t		 end;
+	u_int32_t		 end, extlen;
 	int			 hdr_cnt, fraghdr_cnt = 0, rthdr_cnt = 0;
 
 	pd->off += sizeof(struct ip6_hdr);
@@ -7930,9 +7980,20 @@ pf_walk_header6(struct pf_pdesc *pd, struct ip6_hdr *h, u_short *reason)
 				return (PF_DROP);
 			}
 			if (pd->proto == IPPROTO_AH)
-				pd->off += (ext.ip6e_len + 2) * 4;
+				extlen = (ext.ip6e_len + 2) * 4;
 			else
-				pd->off += (ext.ip6e_len + 1) * 8;
+				extlen = (ext.ip6e_len + 1) * 8;
+			if (end < pd->off + extlen) {
+				if (pd->fragoff != 0) {
+					pd->off = pd->fragoff;
+					pd->proto = IPPROTO_FRAGMENT;
+					return (PF_PASS);
+				}
+				DPFPRINTF(LOG_NOTICE, "IPv6 long exthdr");
+				REASON_SET(reason, PFRES_SHORT);
+				return (PF_DROP);
+			}
+			pd->off += extlen;
 			pd->proto = ext.ip6e_nxt;
 			break;
 		case IPPROTO_ICMPV6:
@@ -7959,9 +8020,17 @@ pf_walk_header6(struct pf_pdesc *pd, struct ip6_hdr *h, u_short *reason)
 				 * local source address.  If either one is
 				 * missing then MLD message is invalid and
 				 * should be discarded.
+				 * RFC 3590 clarifies that during initial
+				 * duplicate address detection nodes may not
+				 * have an address, so are permitted to use
+				 * the unspecified address, but only for Report
+				 * and Done messages.
 				 */
 				if ((h->ip6_hlim != 1) ||
-				    !IN6_IS_ADDR_LINKLOCAL(&h->ip6_src)) {
+				    (!IN6_IS_ADDR_LINKLOCAL(&h->ip6_src) &&
+				     icmp6.icmp6_type == MLD_LISTENER_QUERY) ||
+				    (!IN6_IS_ADDR_LINKLOCAL(&h->ip6_src) &&
+				    !IN6_IS_ADDR_UNSPECIFIED(&h->ip6_src))) {
 					DPFPRINTF(LOG_NOTICE, "Invalid MLD");
 					REASON_SET(reason, PFRES_IPOPTIONS);
 					return (PF_DROP);
@@ -8212,6 +8281,49 @@ pf_setup_pdesc(struct pf_pdesc *pd, sa_family_t af, int dir,
 }
 
 void
+pf_st_counters_inc(struct pf_pdesc *pd, struct pf_state *st, int dirndx)
+{
+	struct pf_rule_item	*ri;
+	struct pf_sn_item	*sni;
+
+	mtx_enter(&st->mtx);
+	if (st->timeout != PFTM_UNLINKED) {
+		SLIST_FOREACH(sni, &st->src_nodes, next) {
+			sni->sn->packets[dirndx]++;
+			sni->sn->bytes[dirndx] += pd->tot_len;
+		}
+		/*
+		 * af-to states only see inbound packets; the reply
+		 * is told apart by its address family.
+		 */
+		if (pd->af != st->key[PF_SK_WIRE]->af)
+			dirndx = 1;
+		else
+			dirndx = (pd->dir == st->direction) ? 0 : 1;
+
+		st->packets[dirndx]++;
+		st->bytes[dirndx] += pd->tot_len;
+
+		SLIST_FOREACH(ri, &st->match_rules, entry) {
+			ri->r->packets[dirndx]++;
+			ri->r->bytes[dirndx] += pd->tot_len;
+
+			if (ri->r->src.addr.type == PF_ADDR_TABLE)
+				pfr_update_stats(ri->r->src.addr.p.tbl,
+				    &st->key[(st->direction == PF_IN)]->
+					addr[(st->direction == PF_OUT)],
+				    pd, ri->r->action, ri->r->src.neg);
+			if (ri->r->dst.addr.type == PF_ADDR_TABLE)
+				pfr_update_stats(ri->r->dst.addr.p.tbl,
+				    &st->key[(st->direction == PF_IN)]->
+					addr[(st->direction == PF_IN)],
+				    pd, ri->r->action, ri->r->dst.neg);
+		}
+	}
+	mtx_leave(&st->mtx);
+}
+
+void
 pf_counters_inc(int action, struct pf_pdesc *pd, struct pf_state *st,
     struct pf_rule *r, struct pf_rule *a)
 {
@@ -8229,34 +8341,8 @@ pf_counters_inc(int action, struct pf_pdesc *pd, struct pf_state *st,
 			a->packets[dirndx]++;
 			a->bytes[dirndx] += pd->tot_len;
 		}
-		if (st != NULL) {
-			struct pf_rule_item	*ri;
-			struct pf_sn_item	*sni;
-
-			SLIST_FOREACH(sni, &st->src_nodes, next) {
-				sni->sn->packets[dirndx]++;
-				sni->sn->bytes[dirndx] += pd->tot_len;
-			}
-			dirndx = (pd->dir == st->direction) ? 0 : 1;
-			st->packets[dirndx]++;
-			st->bytes[dirndx] += pd->tot_len;
-
-			SLIST_FOREACH(ri, &st->match_rules, entry) {
-				ri->r->packets[dirndx]++;
-				ri->r->bytes[dirndx] += pd->tot_len;
-
-				if (ri->r->src.addr.type == PF_ADDR_TABLE)
-					pfr_update_stats(ri->r->src.addr.p.tbl,
-					    &st->key[(st->direction == PF_IN)]->
-						addr[(st->direction == PF_OUT)],
-					    pd, ri->r->action, ri->r->src.neg);
-				if (ri->r->dst.addr.type == PF_ADDR_TABLE)
-					pfr_update_stats(ri->r->dst.addr.p.tbl,
-					    &st->key[(st->direction == PF_IN)]->
-						addr[(st->direction == PF_IN)],
-					    pd, ri->r->action, ri->r->dst.neg);
-			}
-		}
+		if (st != NULL)
+			pf_st_counters_inc(pd, st, dirndx);
 		if (r->src.addr.type == PF_ADDR_TABLE)
 			pfr_update_stats(r->src.addr.p.tbl,
 			    (st == NULL) ? pd->src :
@@ -8315,16 +8401,16 @@ pf_test(sa_family_t af, int fwdir, struct ifnet *ifp, struct mbuf **m0)
 		panic("non-M_PKTHDR is passed to pf_test");
 #endif /* DIAGNOSTIC */
 
-	if ((*m0)->m_pkthdr.pf.flags & PF_TAG_GENERATED)
+	if ((*m0)->m_pkthdr.pf.flags & PF_FLAG_GENERATED)
 		return (PF_PASS);
 
-	if ((*m0)->m_pkthdr.pf.flags & PF_TAG_DIVERTED_PACKET) {
-		(*m0)->m_pkthdr.pf.flags &= ~PF_TAG_DIVERTED_PACKET;
+	if ((*m0)->m_pkthdr.pf.flags & PF_FLAG_DIVERTED_PACKET) {
+		(*m0)->m_pkthdr.pf.flags &= ~PF_FLAG_DIVERTED_PACKET;
 		return (PF_PASS);
 	}
 
-	if ((*m0)->m_pkthdr.pf.flags & PF_TAG_REFRAGMENTED) {
-		(*m0)->m_pkthdr.pf.flags &= ~PF_TAG_REFRAGMENTED;
+	if ((*m0)->m_pkthdr.pf.flags & PF_FLAG_REFRAGMENTED) {
+		(*m0)->m_pkthdr.pf.flags &= ~PF_FLAG_REFRAGMENTED;
 		return (PF_PASS);
 	}
 
@@ -8369,7 +8455,7 @@ pf_test(sa_family_t af, int fwdir, struct ifnet *ifp, struct mbuf **m0)
 			goto done;
 		}
 	}
-	pd.m->m_pkthdr.pf.flags |= PF_TAG_PROCESSED;
+	pd.m->m_pkthdr.pf.flags |= PF_FLAG_PROCESSED;
 
 	/*
 	 * Avoid pcb-lookups from the forwarding path.  They should never
@@ -8639,10 +8725,10 @@ done:
 		if ((pd.af == AF_INET && (ntohl(pd.dst->v4.s_addr) >>
 		    IN_CLASSA_NSHIFT) == IN_LOOPBACKNET) ||
 		    (pd.af == AF_INET6 && IN6_IS_ADDR_LOOPBACK(&pd.dst->v6)))
-			pd.m->m_pkthdr.pf.flags |= PF_TAG_TRANSLATE_LOCALHOST;
+			pd.m->m_pkthdr.pf.flags |= PF_FLAG_TRANSLATE_LOCALHOST;
 	/* We need to redo the route lookup on outgoing routes. */
 	if (pd.destchg && pd.dir == PF_OUT)
-		pd.m->m_pkthdr.pf.flags |= PF_TAG_REROUTE;
+		pd.m->m_pkthdr.pf.flags |= PF_FLAG_REROUTE;
 
 	if (pd.dir == PF_IN && action == PF_PASS &&
 	    (r->divert.type == PF_DIVERT_TO ||
@@ -8650,7 +8736,7 @@ done:
 		struct pf_divert *divert;
 
 		if ((divert = pf_get_divert(pd.m))) {
-			pd.m->m_pkthdr.pf.flags |= PF_TAG_DIVERTED;
+			pd.m->m_pkthdr.pf.flags |= PF_FLAG_DIVERTED;
 			divert->addr = r->divert.addr;
 			divert->port = r->divert.port;
 			divert->rdomain = pd.rdomain;
@@ -8668,10 +8754,14 @@ done:
 		if (pd.pflog & PF_LOG_FORCE || r->log & PF_LOG_ALL)
 			pflog_packet(&pd, reason, r, a, ruleset, NULL);
 		if (st) {
-			SLIST_FOREACH(ri, &st->match_rules, entry)
-				if (ri->r->log & PF_LOG_ALL)
-					pflog_packet(&pd, reason, ri->r, a,
-					    ruleset, NULL);
+			mtx_enter(&st->mtx);
+			if (st->timeout != PFTM_UNLINKED) {
+				SLIST_FOREACH(ri, &st->match_rules, entry)
+					if (ri->r->log & PF_LOG_ALL)
+						pflog_packet(&pd, reason,
+						    ri->r, a, ruleset, NULL);
+			}
+			mtx_leave(&st->mtx);
 		}
 	}
 #endif	/* NPFLOG > 0 */
@@ -8707,7 +8797,7 @@ done:
 			action = PF_DROP;
 			goto out;
 		}
-		pd.m->m_pkthdr.pf.flags |= PF_TAG_GENERATED;
+		pd.m->m_pkthdr.pf.flags |= PF_FLAG_GENERATED;
 		switch (pd.naf) {
 		case AF_INET:
 			if (pd.dir == PF_IN) {
@@ -8808,7 +8898,7 @@ pf_ouraddr(struct mbuf *m)
 {
 	struct pf_state_key	*sk;
 
-	if (m->m_pkthdr.pf.flags & PF_TAG_DIVERTED)
+	if (m->m_pkthdr.pf.flags & PF_FLAG_DIVERTED)
 		return (1);
 
 	sk = m->m_pkthdr.pf.statekey;
@@ -9074,6 +9164,7 @@ pf_state_unref(struct pf_state *st)
 		KASSERT((TAILQ_NEXT(st, entry_list) == NULL) ||
 		    (TAILQ_NEXT(st, entry_list) == _Q_INVALID));
 
+		pf_normalize_tcp_cleanup(st);
 		pf_state_key_unref(st->key[PF_SK_WIRE]);
 		pf_state_key_unref(st->key[PF_SK_STACK]);
 
@@ -9136,11 +9227,14 @@ pf_status_clear(void)
 	counters_zero(pf_status_fcounters, FCNT_MAX);
 }
 
-void
+int
 pf_status_read(struct pf_status *pfs)
 {
 	uint64_t scratch[FCNT_MAX];
 
+	if (strnlen(pfs->ifname, sizeof(pfs->ifname)) >=
+	    sizeof(pfs->ifname))
+		return ENAMETOOLONG;
 	NET_LOCK();
 	PF_LOCK();
 	PF_FRAG_LOCK();
@@ -9151,4 +9245,5 @@ pf_status_read(struct pf_status *pfs)
 	NET_UNLOCK();
 
 	counters_read(pf_status_fcounters, pfs->fcounters, FCNT_MAX, scratch);
+	return 0;
 }

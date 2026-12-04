@@ -1,4 +1,4 @@
-/*	$OpenBSD: vioblk.c,v 1.30 2026/05/28 17:10:44 deraadt Exp $	*/
+/*	$OpenBSD: vioblk.c,v 1.39 2026/11/09 19:34:04 hshoexer Exp $	*/
 
 /*
  * Copyright (c) 2023 Dave Voutila <dv@openbsd.org>
@@ -43,7 +43,7 @@ static uint32_t vioblk_dev_read(struct virtio_dev *, struct viodev_msg *);
 
 static int vioblk_notifyq(struct virtio_dev *, uint16_t);
 static ssize_t vioblk_io(struct vioblk_dev *, struct virtio_vq_info *, int,
-    off_t, struct vring_desc *, struct vring_desc **);
+    uint64_t, struct vring_desc *, struct vring_desc **);
 
 static void dev_dispatch_vm(int, short, void *);
 static void handle_sync_io(int, short, void *);
@@ -61,7 +61,7 @@ disk_type(enum vm_disk_fmt type)
 }
 
 __dead void
-vioblk_main(int fd, int fd_vmm)
+vioblk_main(int fd, int vm_fd)
 {
 	struct virtio_dev	 dev;
 	struct vioblk_dev	*vioblk = NULL;
@@ -99,9 +99,9 @@ vioblk_main(int fd, int fd_vmm)
 	vioblk = &dev.vioblk;
 
 	log_debug("%s: got viblk dev. num disk fds = %d, sync fd = %d, "
-	    "async fd = %d, capacity = %lld seg_max = %u, vmm fd = %d",
+	    "async fd = %d, capacity = %lld seg_max = %u, vm fd = %d",
 	    __func__, vioblk->ndisk_fd, dev.sync_fd, dev.async_fd,
-	    vioblk->capacity, vioblk->seg_max, fd_vmm);
+	    vioblk->capacity, vioblk->seg_max, vm_fd);
 
 	/* Receive our vm information from the vm process. */
 	memset(&vm, 0, sizeof(vm));
@@ -117,16 +117,16 @@ vioblk_main(int fd, int fd_vmm)
 	log_procinit("vm/%s/vioblk%d", vm.vm_params.vmc_name, vioblk->idx);
 
 	/* Now that we have our vm information, we can remap memory. */
-	ret = remap_guest_mem(&vm, fd_vmm);
+	ret = remap_guest_mem(&vm, vm_fd);
 	if (ret) {
 		log_warnx("failed to remap guest memory");
 		goto fail;
 	}
 
 	/*
-	 * We no longer need /dev/vmm access.
+	 * We no longer need VM fd access.
 	 */
-	close_fd(fd_vmm);
+	close_fd(vm_fd);
 	if (pledge("stdio", NULL) == -1)
 		fatal("pledge2");
 
@@ -254,7 +254,6 @@ vioblk_notifyq(struct virtio_dev *dev, uint16_t vq_idx)
 	uint32_t cmd_len;
 	uint16_t idx, cmd_desc_idx;
 	uint8_t ds;
-	off_t offset;
 	ssize_t sz;
 	int is_write, notify = 0;
 	char *vr;
@@ -273,13 +272,14 @@ vioblk_notifyq(struct virtio_dev *dev, uint16_t vq_idx)
 	vq_info = &dev->vq[vq_idx];
 	idx = vq_info->last_avail;
 	vr = vq_info->q_hva;
-	if (vr == NULL)
+	if (vr == NULL || vq_info->q_avail_hva == NULL ||
+	    vq_info->q_used_hva == NULL)
 		fatalx("%s: null vring", __func__);
 
-	/* Compute offsets in table of descriptors, avail ring, and used ring */
+	/* Locate the independently mapped split virtqueue areas. */
 	table = (struct vring_desc *)(vr);
-	avail = (struct vring_avail *)(vr + vq_info->vq_availoffset);
-	used = (struct vring_used *)(vr + vq_info->vq_usedoffset);
+	avail = vq_info->q_avail_hva;
+	used = vq_info->q_used_hva;
 
 	while (idx != avail->idx) {
 		/* Retrieve Command descriptor. */
@@ -287,6 +287,10 @@ vioblk_notifyq(struct virtio_dev *dev, uint16_t vq_idx)
 		if (cmd_desc_idx >= vq_info->qs) {
 			log_warnx("%s: invalid head descriptor index",
 			    __func__);
+			goto reset;
+		}
+		if (!virtio_desc_chain_valid(vq_info, table, cmd_desc_idx)) {
+			log_warnx("%s: invalid descriptor chain", __func__);
 			goto reset;
 		}
 		desc = &table[cmd_desc_idx];
@@ -319,9 +323,8 @@ vioblk_notifyq(struct virtio_dev *dev, uint16_t vq_idx)
 		case VIRTIO_BLK_T_OUT:
 			/* Read (IN) & Write (OUT) */
 			is_write = (cmd->type == VIRTIO_BLK_T_OUT) ? 1 : 0;
-			offset = cmd->sector * VIRTIO_BLK_SECTOR_SIZE;
-			sz = vioblk_io(vioblk, vq_info, is_write, offset, table,
-			    &desc);
+			sz = vioblk_io(vioblk, vq_info, is_write,
+			    cmd->sector, table, &desc);
 			if (sz == -1)
 				ds = VIRTIO_BLK_S_IOERR;
 			else
@@ -399,8 +402,7 @@ dev_dispatch_vm(int fd, short event, void *arg)
 	struct imsgev		*iev = &dev->async_iev;
 	struct imsgbuf		*ibuf = &iev->ibuf;
 	struct imsg	 	 imsg;
-	ssize_t			 n = 0;
-	int			 verbose;
+	int			 n, verbose;
 	uint32_t		 type;
 
 	if (event & EV_READ) {
@@ -429,8 +431,8 @@ dev_dispatch_vm(int fd, short event, void *arg)
 	}
 
 	for (;;) {
-		if ((n = imsg_get(ibuf, &imsg)) == -1)
-			fatal("%s: imsg_get", __func__);
+		if ((n = imsgbuf_get(ibuf, &imsg)) == -1)
+			fatal("%s: imsgbuf_get", __func__);
 		if (n == 0)
 			break;
 
@@ -467,8 +469,7 @@ handle_sync_io(int fd, short event, void *arg)
 	struct imsgbuf *ibuf = &iev->ibuf;
 	struct viodev_msg msg;
 	struct imsg imsg;
-	ssize_t n;
-	int deassert = 0;
+	int n, deassert = 0;
 
 	if (event & EV_READ) {
 		if ((n = imsgbuf_read(ibuf)) == -1)
@@ -496,12 +497,12 @@ handle_sync_io(int fd, short event, void *arg)
 	}
 
 	for (;;) {
-		if ((n = imsg_get(ibuf, &imsg)) == -1)
-			fatalx("%s: imsg_get (n=%ld)", __func__, n);
+		if ((n = imsgbuf_get(ibuf, &imsg)) == -1)
+			fatal("%s: imsgbuf_get", __func__);
 		if (n == 0)
 			break;
 
-		/* Unpack our message. They ALL should be dev messeges! */
+		/* Unpack our message. They ALL should be dev messages! */
 		viodev_msg_read(&imsg, &msg);
 		imsg_free(&imsg);
 
@@ -520,7 +521,9 @@ handle_sync_io(int fd, short event, void *arg)
 		case VIODEV_MSG_IO_WRITE:
 			/* Write IO: no reply needed, but maybe an irq assert */
 			if (vioblk_write(dev, &msg))
-				virtio_assert_irq(dev, 0);
+				virtio_assert_irq(dev, 0,
+				    (dev->isr & VIRTIO_CONFIG_ISR_CONFIG_CHANGE) ?
+				    VIODEV_QUEUE_CONFIG : (uint16_t)msg.data);
 			break;
 		case VIODEV_MSG_SHUTDOWN:
 			event_del(&dev->sync_iev.ev);
@@ -647,9 +650,10 @@ vioblk_dev_read(struct virtio_dev *dev, struct viodev_msg *msg)
  */
 static ssize_t
 vioblk_io(struct vioblk_dev *dev, struct virtio_vq_info *vq_info, int is_write,
-    off_t offset, struct vring_desc *desc_tbl, struct vring_desc **desc)
+    uint64_t sector, struct vring_desc *desc_tbl, struct vring_desc **desc)
 {
 	struct iovec *iov = NULL;
+	off_t offset;
 	ssize_t sz = 0;
 	size_t io_idx = 0;		/* Index into iovec workqueue. */
 	size_t xfer_sz = 0;		/* Total accumulated io bytes. */
@@ -688,14 +692,17 @@ vioblk_io(struct vioblk_dev *dev, struct virtio_vq_info *vq_info, int is_write,
 		*desc = &desc_tbl[(*desc)->next & vq_info->mask];
 	} while ((*desc)->flags & VRING_DESC_F_NEXT);
 
-	/*
-	 * Validate the requested block io operation alignment and size.
-	 * Checking offset is just an extra caution as it is derived from
-	 * a disk sector and is done for completeness in bounds checking.
-	 */
-	if (offset % VIRTIO_BLK_SECTOR_SIZE != 0 &&
-	    xfer_sz % VIRTIO_BLK_SECTOR_SIZE != 0) {
-		log_warnx("%s: unaligned read", __func__);
+	if (sector > dev->capacity ||
+	    xfer_sz > (dev->capacity - sector) * VIRTIO_BLK_SECTOR_SIZE) {
+		log_warnx("%s: request exceeds disk capacity", __func__);
+		return (-1);
+	}
+	offset = sector * VIRTIO_BLK_SECTOR_SIZE;
+
+	/* Validate the requested block io operation alignment and size. */
+	if (xfer_sz % VIRTIO_BLK_SECTOR_SIZE != 0) {
+		log_warnx("%s: unaligned %s", __func__,
+		    is_write ? "write" : "read");
 		return (-1);
 	}
 	if (xfer_sz > SSIZE_MAX) {	/* iovec_copyin limit */

@@ -1,4 +1,4 @@
-/* $OpenBSD: exchange.h,v 1.37 2018/01/15 09:54:48 mpi Exp $	 */
+/* $OpenBSD: exchange.h,v 1.39 2026/10/21 06:03:35 hshoexer Exp $	 */
 /* $EOM: exchange.h,v 1.28 2000/09/28 12:54:28 niklas Exp $	 */
 
 /*
@@ -224,6 +224,7 @@ struct exchange {
 #define EXCHANGE_FLAG_NAT_T_RFC		0x0080	/* Peer does RFC NAT-T. */
 #define EXCHANGE_FLAG_NAT_T_DRAFT	0x0100	/* Peer does draft NAT-T.*/
 #define EXCHANGE_FLAG_OPENBSD		0x0200	/* Peer is OpenBSD */
+#define EXCHANGE_FLAG_FINALIZED		0x0400	/* Finalize function called. */
 
 extern int      exchange_add_certs(struct message *);
 extern int      exchange_add_certreqs(struct message *);
@@ -242,7 +243,6 @@ extern void     exchange_init(void);
 extern struct exchange *exchange_lookup(u_int8_t *, int);
 extern struct exchange *exchange_lookup_by_name(char *, int);
 extern struct exchange *exchange_lookup_from_icookie(u_int8_t *);
-extern void     exchange_report(void);
 extern void     exchange_run(struct message *);
 extern int      exchange_save_nonce(struct message *);
 extern int      exchange_save_certreq(struct message *);

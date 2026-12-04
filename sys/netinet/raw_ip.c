@@ -1,4 +1,4 @@
-/*	$OpenBSD: raw_ip.c,v 1.167 2025/07/08 00:47:41 jsg Exp $	*/
+/*	$OpenBSD: raw_ip.c,v 1.170 2026/11/12 13:59:44 henning Exp $	*/
 /*	$NetBSD: raw_ip.c,v 1.25 1996/02/18 18:58:33 christos Exp $	*/
 
 /*
@@ -145,7 +145,7 @@ rip_input(struct mbuf **mp, int *offp, int proto, int af, struct netstack *ns)
 
 	key = &ip->ip_dst;
 #if NPF > 0
-	if (m->m_pkthdr.pf.flags & PF_TAG_DIVERTED) {
+	if (m->m_pkthdr.pf.flags & PF_FLAG_DIVERTED) {
 		struct pf_divert *divert;
 
 		divert = pf_find_divert(m);
@@ -278,7 +278,7 @@ rip_output(struct mbuf *m, struct socket *so, struct sockaddr *dstaddr,
 			return (EMSGSIZE);
 		}
 		M_PREPEND(m, sizeof(struct ip), M_DONTWAIT);
-		if (!m)
+		if (m == NULL)
 			return (ENOBUFS);
 		ip = mtod(m, struct ip *);
 		ip->ip_tos = inp->inp_ip.ip_tos;
@@ -310,8 +310,10 @@ rip_output(struct mbuf *m, struct socket *so, struct sockaddr *dstaddr,
 
 	if (ip->ip_src.s_addr == INADDR_ANY) {
 		error = in_pcbselsrc(&ip->ip_src, dst, inp);
-		if (error != 0)
+		if (error != 0) {
+			m_freem(m);
 			return (error);
+		}
 	}
 
 #ifdef INET6
@@ -504,8 +506,7 @@ rip_detach(struct socket *so)
 		return (EINVAL);
 
 #ifdef MROUTING
-	if (so == ip_mrouter[inp->inp_rtableid])
-		ip_mrouter_done(so);
+	ip_mrouter_done(so);
 #endif
 	in_pcbdetach(inp);
 

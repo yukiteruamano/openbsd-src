@@ -1,4 +1,4 @@
-/* $OpenBSD: sftp-client.c,v 1.185 2026/03/03 09:57:25 dtucker Exp $ */
+/* $OpenBSD: sftp-client.c,v 1.194 2026/12/01 10:43:50 djm Exp $ */
 /*
  * Copyright (c) 2001-2004 Damien Miller <djm@openbsd.org>
  *
@@ -782,7 +782,8 @@ sftp_lsreaddir(struct sftp_conn *conn, const char *path, int print_flag,
 			 * These can be used to attack recursive ops
 			 * (e.g. send '../../../../etc/passwd')
 			 */
-			if (strchr(filename, '/') != NULL) {
+			if (*filename == '\0' ||
+			    strchr(filename, '/') != NULL) {
 				error("Server sent suspect path \"%s\" "
 				    "during readdir of \"%s\"", filename, path);
 			} else if (dir) {
@@ -869,6 +870,39 @@ sftp_mkdir(struct sftp_conn *conn, const char *path, Attrib *a, int print_flag)
 		error("remote mkdir \"%s\": %s", path, fx2txt(status));
 
 	return status == SSH2_FX_OK ? 0 : -1;
+}
+
+int
+sftp_mkpath(struct sftp_conn *conn, const char *path, Attrib *a, int print_flag)
+{
+	char *slash, *tmp_path;
+	int done;
+
+	tmp_path = xstrdup(path);
+	slash = tmp_path;
+
+	for (;;) {
+		slash += strspn(slash, "/");
+		slash += strcspn(slash, "/");
+
+		done = (*slash == '\0');
+		*slash = '\0';
+
+		if (!sftp_remote_is_dir(conn, tmp_path)) {
+			if (sftp_mkdir(conn, tmp_path, a, print_flag) != 0) {
+				free(tmp_path);
+				return -1;
+			}
+		}
+
+		if (done)
+			break;
+
+		*slash = '/';
+	}
+
+	free(tmp_path);
+	return 0;
 }
 
 int
@@ -1576,7 +1610,7 @@ sftp_download(struct sftp_conn *conn, const char *remote_path,
 {
 	struct sshbuf *msg;
 	u_char *handle;
-	int local_fd = -1, write_error;
+	int local_fd = -1, write_error, seen_zerolen = 0;
 	int read_error, write_errno, lmodified = 0, reordered = 0, r;
 	uint64_t offset = 0, size, highwater = 0, maxack = 0;
 	u_int mode, id, buflen, num_req, max_req, status = SSH2_FX_OK;
@@ -1602,8 +1636,10 @@ sftp_download(struct sftp_conn *conn, const char *remote_path,
 	/* Do not preserve set[ug]id here, as we do not preserve ownership */
 	if (a->flags & SSH2_FILEXFER_ATTR_PERMISSIONS)
 		mode = a->perm & 0777;
-	else
+	else {
+		/* NB: The user's umask will apply to this */
 		mode = 0666;
+	}
 
 	if ((a->flags & SSH2_FILEXFER_ATTR_PERMISSIONS) &&
 	    (!S_ISREG(a->perm))) {
@@ -1724,6 +1760,11 @@ sftp_download(struct sftp_conn *conn, const char *remote_path,
 			if (len > req->len)
 				fatal("Received more data than asked for "
 				    "%zu > %zu", len, req->len);
+			if (len == 0) {
+				if (seen_zerolen)
+					fatal_f("server sent zero data length");
+				seen_zerolen = 1;
+			}
 			lmodified = 1;
 			if ((lseek(local_fd, req->offset, SEEK_SET) == -1 ||
 			    atomicio(vwrite, local_fd, data, len) != len) &&
@@ -1829,30 +1870,46 @@ sftp_download(struct sftp_conn *conn, const char *remote_path,
 			status = SSH2_FX_FAILURE;
 		else
 			status = SSH2_FX_OK;
-		/* Override umask and utimes if asked */
-		if (preserve_flag && fchmod(local_fd, mode) == -1)
+		/*
+		 * Override umask and utimes if asked, but only with
+		 * attributes that the server actually sent.
+		 */
+		if (preserve_flag &&
+		    (a->flags & SSH2_FILEXFER_ATTR_PERMISSIONS) == 0) {
+			debug("download remote \"%s\": server "
+			    "did not send permissions", remote_path);
+		} else if (preserve_flag && fchmod(local_fd, mode) == -1) {
 			error("local chmod \"%s\": %s", local_path,
 			    strerror(errno));
+			status = SSH2_FX_FAILURE;
+		}
 		if (preserve_flag &&
 		    (a->flags & SSH2_FILEXFER_ATTR_ACMODTIME)) {
 			struct timeval tv[2];
 			tv[0].tv_sec = a->atime;
 			tv[1].tv_sec = a->mtime;
 			tv[0].tv_usec = tv[1].tv_usec = 0;
-			if (utimes(local_path, tv) == -1)
+			if (utimes(local_path, tv) == -1) {
 				error("local set times \"%s\": %s",
 				    local_path, strerror(errno));
+				status = SSH2_FX_FAILURE;
+			}
 		}
 		if (resume_flag && !lmodified)
 			logit("File \"%s\" was not modified", local_path);
 		else if (fsync_flag) {
 			debug("syncing \"%s\"", local_path);
-			if (fsync(local_fd) == -1)
+			if (fsync(local_fd) == -1) {
 				error("local sync \"%s\": %s",
 				    local_path, strerror(errno));
+				status = SSH2_FX_FAILURE;
+			}
 		}
 	}
-	close(local_fd);
+	if (close(local_fd) == -1) {
+		error("close local \"%s\": %s", local_path, strerror(errno));
+		status = SSH2_FX_FAILURE;
+	}
 	sshbuf_free(msg);
 	free(handle);
 
@@ -2023,7 +2080,7 @@ sftp_upload(struct sftp_conn *conn, const char *local_path,
 
 	TAILQ_INIT(&acks);
 
-	if ((local_fd = open(local_path, O_RDONLY)) == -1) {
+	if ((local_fd = open(local_path, O_RDONLY|O_NONBLOCK)) == -1) {
 		error("open local \"%s\": %s", local_path, strerror(errno));
 		return(-1);
 	}
@@ -2037,6 +2094,7 @@ sftp_upload(struct sftp_conn *conn, const char *local_path,
 		close(local_fd);
 		return(-1);
 	}
+	unset_nonblock(local_fd);
 	stat_to_attrib(&sb, &a);
 
 	a.flags &= ~SSH2_FILEXFER_ATTR_SIZE;
@@ -2197,7 +2255,19 @@ sftp_upload(struct sftp_conn *conn, const char *local_path,
 		attrib_clear(&t);
 		t.flags = SSH2_FILEXFER_ATTR_SIZE;
 		t.size = highwater;
-		sftp_fsetstat(conn, handle, handle_len, &t);
+		/*
+		 * The truncation may legitimately fail, e.g. when the
+		 * destination is a device or the server refuses fsetstat.
+		 * This only matters if it leaves stale data from a previous,
+		 * longer file after the end of what was just written.
+		 */
+		if (sftp_fsetstat(conn, handle, handle_len, &t) != 0 &&
+		    (sftp_stat(conn, remote_path, 1, &c) != 0 ||
+		    (c.flags & SSH2_FILEXFER_ATTR_SIZE) == 0 ||
+		    c.size > highwater)) {
+			error("truncate remote \"%s\" failed", remote_path);
+			status = SSH2_FX_FAILURE;
+		}
 	}
 
 	if (close(local_fd) == -1) {
@@ -2206,8 +2276,9 @@ sftp_upload(struct sftp_conn *conn, const char *local_path,
 	}
 
 	/* Override umask and utimes if asked */
-	if (preserve_flag)
-		sftp_fsetstat(conn, handle, handle_len, &a);
+	if (preserve_flag &&
+	    sftp_fsetstat(conn, handle, handle_len, &a) != 0)
+		status = SSH2_FX_FAILURE;
 
 	if (fsync_flag)
 		(void)sftp_fsync(conn, handle, handle_len);
@@ -2218,6 +2289,20 @@ sftp_upload(struct sftp_conn *conn, const char *local_path,
 	free(handle);
 
 	return status == SSH2_FX_OK ? 0 : -1;
+}
+
+/*
+ * Set the final attributes of a remote directory once the transfer into
+ * it has completed. A user who can write to the parent directory may
+ * have replaced it with a symlink in the meantime, so don't follow links
+ * if the server supports it.
+ */
+static int
+setstat_dir(struct sftp_conn *conn, const char *path, Attrib *a)
+{
+	if ((conn->exts & SFTP_EXT_LSETSTAT) != 0)
+		return sftp_lsetstat(conn, path, a);
+	return sftp_setstat(conn, path, a);
 }
 
 static int
@@ -2332,8 +2417,13 @@ upload_dir_internal(struct sftp_conn *conn, const char *src, const char *dst,
 	free(new_dst);
 	free(new_src);
 
-	if (created || preserve_flag)
-		sftp_setstat(conn, dst, &a);
+	/*
+	 * Restore the directory's mode unless mkdir already left it as
+	 * we want it; always set the attributes if preserving them.
+	 */
+	if (preserve_flag ||
+	    (created && (a.perm & (S_IWUSR|S_IXUSR)) != (S_IWUSR|S_IXUSR)))
+		setstat_dir(conn, dst, &a);
 
 	(void) closedir(dirp);
 	return ret;
@@ -2432,7 +2522,7 @@ sftp_crossload(struct sftp_conn *from, struct sftp_conn *to,
     Attrib *a, int preserve_flag)
 {
 	struct sshbuf *msg;
-	int write_error, read_error, r;
+	int write_error, read_error, r, seen_zerolen = 0;
 	uint64_t offset = 0, size;
 	u_int id, buflen, num_req, max_req, status = SSH2_FX_OK;
 	u_int num_upload_req;
@@ -2562,6 +2652,11 @@ sftp_crossload(struct sftp_conn *from, struct sftp_conn *to,
 			if (len > req->len)
 				fatal("Received more data than asked for "
 				    "%zu > %zu", len, req->len);
+			if (len == 0) {
+				if (seen_zerolen)
+					fatal_f("server sent zero data length");
+				seen_zerolen = 1;
+			}
 
 			/* Write this chunk out to the destination */
 			sshbuf_reset(msg);
@@ -2661,8 +2756,9 @@ sftp_crossload(struct sftp_conn *from, struct sftp_conn *to,
 			status = SSH2_FX_OK;
 		if (to_handle != NULL) {
 			/* Need to resend utimes after write */
-			if (preserve_flag)
-				sftp_fsetstat(to, to_handle, to_handle_len, a);
+			if (preserve_flag && sftp_fsetstat(to, to_handle,
+			    to_handle_len, a) != 0)
+				status = SSH2_FX_FAILURE;
 			sftp_close(to, to_handle, to_handle_len);
 		}
 	}
@@ -2789,8 +2885,13 @@ crossload_dir_internal(struct sftp_conn *from, struct sftp_conn *to,
 	free(new_to_path);
 	free(new_from_path);
 
-	if (created || preserve_flag)
-		sftp_setstat(to, to_path, &curdir);
+	/*
+	 * Restore the directory's mode unless mkdir already left it as
+	 * we want it; always set the attributes if preserving them.
+	 */
+	if (preserve_flag ||
+	    (created && (mode & (S_IWUSR|S_IXUSR)) != (S_IWUSR|S_IXUSR)))
+		setstat_dir(to, to_path, &curdir);
 
 	sftp_free_dirents(dir_entries);
 

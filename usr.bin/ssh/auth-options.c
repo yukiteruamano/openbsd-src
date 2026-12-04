@@ -1,4 +1,4 @@
-/* $OpenBSD: auth-options.c,v 1.102 2025/09/15 04:38:00 djm Exp $ */
+/* $OpenBSD: auth-options.c,v 1.106 2026/11/29 08:54:53 djm Exp $ */
 /*
  * Copyright (c) 2018 Damien Miller <djm@mindrot.org>
  *
@@ -76,6 +76,7 @@ cert_option_list(struct sshauthopt *opts, struct sshbuf *oblob,
 	char *name = NULL;
 	struct sshbuf *c = NULL, *data = NULL;
 	int r, ret = -1, found;
+	u_int nunsupported = 0;
 
 	if ((c = sshbuf_fromb(oblob)) == NULL) {
 		error_f("sshbuf_fromb failed");
@@ -165,7 +166,11 @@ cert_option_list(struct sshauthopt *opts, struct sshbuf *oblob,
 				error("Certificate critical option \"%s\" "
 				    "is not supported", name);
 				goto out;
-			} else {
+			} else if (nunsupported++ == 0) {
+				/*
+				 * Only log the first one; a certificate
+				 * may contain an arbitrary number of them.
+				 */
 				logit("Certificate extension \"%s\" "
 				    "is not supported", name);
 			}
@@ -176,6 +181,10 @@ cert_option_list(struct sshauthopt *opts, struct sshbuf *oblob,
 		}
 		free(name);
 		name = NULL;
+	}
+	if (nunsupported > 1) {
+		logit("Certificate has %u unsupported extensions",
+		    nunsupported);
 	}
 	/* successfully parsed all options */
 	ret = 0;
@@ -602,13 +611,14 @@ sshauthopt_merge(const struct sshauthopt *primary,
 	OPTFLAG_AND(no_require_user_presence);
 	/* Restrictive flags are logical-OR (i.e. must be set in either) */
 	OPTFLAG_OR(require_verify);
+	OPTFLAG_OR(restricted);
 #undef OPTFLAG_AND
 
 	/* Earliest expiry time should win */
 	if (primary->valid_before != 0)
 		ret->valid_before = primary->valid_before;
-	if (additional->valid_before != 0 &&
-	    additional->valid_before < ret->valid_before)
+	if (additional->valid_before != 0 && (ret->valid_before == 0 ||
+	    additional->valid_before < ret->valid_before))
 		ret->valid_before = additional->valid_before;
 
 	/*
@@ -818,11 +828,17 @@ sshauthopt_serialise(const struct sshauthopt *opts, struct sshbuf *m,
 	    0 : (u_int)opts->force_tun_device)) != 0)
 		return r;
 
-	/* String options; these may be NULL */
+	/*
+	 * String options; these may be NULL. In untrusted mode the
+	 * contents of the forced command are hidden, but its presence
+	 * must be preserved as PermitRootLogin=forced-commands-only
+	 * depends on it.
+	 */
 	if ((r = serialise_nullable_string(m,
 	    untrusted ? "yes" : opts->cert_principals)) != 0 ||
 	    (r = serialise_nullable_string(m,
-	    untrusted ? "true" : opts->force_command)) != 0 ||
+	    (untrusted && opts->force_command != NULL) ?
+	    "true" : opts->force_command)) != 0 ||
 	    (r = serialise_nullable_string(m,
 	    untrusted ? NULL : opts->required_from_host_cert)) != 0 ||
 	    (r = serialise_nullable_string(m,

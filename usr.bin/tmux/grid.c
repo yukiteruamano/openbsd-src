@@ -1,4 +1,4 @@
-/* $OpenBSD: grid.c,v 1.149 2026/06/10 14:29:08 nicm Exp $ */
+/* $OpenBSD: grid.c,v 1.177 2026/12/02 15:11:57 nicm Exp $ */
 
 /*
  * Copyright (c) 2008 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -42,19 +42,23 @@ const struct grid_cell grid_default_cell = {
 
 /*
  * Padding grid cell data. Padding cells are the only zero width cell that
- * appears in the grid - because of this, they are always extended cells.
+ * appears in the grid.
  */
 static const struct grid_cell grid_padding_cell = {
 	{ { '!' }, 0, 0, 0 }, 0, GRID_FLAG_PADDING, 8, 8, 8, 0
 };
 
 /* Cleared grid cell data. */
-static const struct grid_cell grid_cleared_cell = {
-	{ { ' ' }, 0, 1, 1 }, 0, GRID_FLAG_CLEARED, 8, 8, 8, 0
-};
 static const struct grid_cell_entry grid_cleared_entry = {
 	{ .data = { 0, 8, 8, ' ' } }, GRID_FLAG_CLEARED
 };
+
+/* Cache discarded cell buffers. */
+static struct {
+	struct grid_cell_entry	*data;
+	u_int			 size;
+} grid_line_cache[512];
+static u_int grid_line_cache_used;
 
 /* Store cell in entry. */
 static void
@@ -75,18 +79,16 @@ grid_store_cell(struct grid_cell_entry *gce, const struct grid_cell *gc,
 	gce->data.data = c;
 }
 
-/* Check if a cell should be an extended cell. */
+/* Check if the cell requires extended storage. */
 static int
-grid_need_extended_cell(const struct grid_cell_entry *gce,
-    const struct grid_cell *gc)
+grid_cell_needs_extended(const struct grid_cell *gc)
 {
-	if (gce->flags & GRID_FLAG_EXTENDED)
-		return (1);
-	if (gc->attr > 0xff)
+	if (gc->attr > 0xff || gc->flags > 0xff)
 		return (1);
 	if (gc->data.size > 1 || gc->data.width > 1)
 		return (1);
-	if ((gc->fg & COLOUR_FLAG_RGB) || (gc->bg & COLOUR_FLAG_RGB))
+	if ((gc->fg & (COLOUR_FLAG_RGB|COLOUR_FLAG_THEME)) ||
+	    (gc->bg & (COLOUR_FLAG_RGB|COLOUR_FLAG_THEME)))
 		return (1);
 	if (gc->us != 8) /* only supports 256 or RGB */
 		return (1);
@@ -97,18 +99,83 @@ grid_need_extended_cell(const struct grid_cell_entry *gce,
 	return (0);
 }
 
+/* Keep existing extended entries extended. */
+static int
+grid_need_extended_cell(const struct grid_cell_entry *gce,
+    const struct grid_cell *gc)
+{
+	if (gce->flags & GRID_FLAG_EXTENDED)
+		return (1);
+	return (grid_cell_needs_extended(gc));
+}
+
+/* Reserve extended cells and return the first offset. */
+static u_int
+grid_reserve_extended_cells(struct grid_line *gl, u_int nx)
+{
+	u_int	at = gl->extdsize, size, n;
+
+	if (nx > UINT_MAX - at)
+		fatalx("too many extended cells");
+	size = at + nx;
+	if (size > gl->extdalloc) {
+		n = gl->extdalloc;
+		if (n == 0)
+			n = 8;
+		while (n < size) {
+			if (n > UINT_MAX / 2)
+				fatalx("too many extended cells");
+			n *= 2;
+		}
+		gl->extddata = xreallocarray(gl->extddata, n,
+		    sizeof *gl->extddata);
+		gl->extdalloc = n;
+	}
+	gl->extdsize = size;
+	return (at);
+}
+
 /* Get an extended cell. */
 static void
 grid_get_extended_cell(struct grid_line *gl, struct grid_cell_entry *gce,
     int flags)
 {
-	u_int at = gl->extdsize + 1;
+	gce->offset = grid_reserve_extended_cells(gl, 1);
+	gce->flags = (flags & 0xff) | GRID_FLAG_EXTENDED;
+}
 
-	gl->extddata = xreallocarray(gl->extddata, at, sizeof *gl->extddata);
-	gl->extdsize = at;
+/* Pack an extended cell with encoded data. */
+static void
+grid_pack_extended_cell(struct grid_extd_entry *gee, const struct grid_cell *gc,
+    utf8_char uc)
+{
+	gee->data = uc;
+	gee->attr = gc->attr;
+	gee->flags = (gc->flags & ~GRID_FLAG_CLEARED);
+	gee->fg = gc->fg;
+	gee->bg = gc->bg;
+	gee->us = gc->us;
+	gee->link = gc->link;
+}
 
-	gce->offset = at - 1;
-	gce->flags = (flags | GRID_FLAG_EXTENDED);
+/* Set cell as extended with encoded data. */
+static struct grid_extd_entry *
+grid_store_extended_cell(struct grid_line *gl, struct grid_cell_entry *gce,
+    const struct grid_cell *gc, utf8_char uc)
+{
+	struct grid_extd_entry	*gee;
+
+	if (~gce->flags & GRID_FLAG_EXTENDED)
+		grid_get_extended_cell(gl, gce, gc->flags & ~GRID_FLAG_CLEARED);
+	else if (gce->offset >= gl->extdsize)
+		fatalx("offset too big");
+	gl->flags |= GRID_LINE_EXTENDED;
+	if (gc->link != 0)
+		gl->flags |= GRID_LINE_HYPERLINK;
+
+	gee = &gl->extddata[gce->offset];
+	grid_pack_extended_cell(gee, gc, uc);
+	return (gee);
 }
 
 /* Set cell as extended. */
@@ -116,39 +183,20 @@ static struct grid_extd_entry *
 grid_extended_cell(struct grid_line *gl, struct grid_cell_entry *gce,
     const struct grid_cell *gc)
 {
-	struct grid_extd_entry	*gee;
-	int			 flags = (gc->flags & ~GRID_FLAG_CLEARED);
-	utf8_char		 uc;
-
-	if (~gce->flags & GRID_FLAG_EXTENDED)
-		grid_get_extended_cell(gl, gce, flags);
-	else if (gce->offset >= gl->extdsize)
-		fatalx("offset too big");
-	gl->flags |= GRID_LINE_EXTENDED;
-	if (gc->link != 0)
-		gl->flags |= GRID_LINE_HYPERLINK;
+	utf8_char	uc;
 
 	if (gc->flags & GRID_FLAG_TAB)
 		uc = gc->data.width;
 	else
 		utf8_from_data(&gc->data, &uc);
-
-	gee = &gl->extddata[gce->offset];
-	gee->data = uc;
-	gee->attr = gc->attr;
-	gee->flags = flags;
-	gee->fg = gc->fg;
-	gee->bg = gc->bg;
-	gee->us = gc->us;
-	gee->link = gc->link;
-	return (gee);
+	return (grid_store_extended_cell(gl, gce, gc, uc));
 }
 
 /* Free up unused extended cells. */
 static void
 grid_compact_line(struct grid_line *gl)
 {
-	int			 new_extdsize = 0;
+	u_int			 new_extdsize = 0;
 	struct grid_extd_entry	*new_extddata;
 	struct grid_cell_entry	*gce;
 	struct grid_extd_entry	*gee;
@@ -157,16 +205,29 @@ grid_compact_line(struct grid_line *gl)
 	if (gl->extdsize == 0)
 		return;
 
-	for (px = 0; px < gl->cellsize; px++) {
-		gce = &gl->celldata[px];
-		if (gce->flags & GRID_FLAG_EXTENDED)
-			new_extdsize++;
-	}
+	if (gl->flags & GRID_LINE_NEEDS_COMPACT) {
+		for (px = 0; px < gl->cellsize; px++) {
+			gce = &gl->celldata[px];
+			if (gce->flags & GRID_FLAG_EXTENDED)
+				new_extdsize++;
+		}
+	} else
+		new_extdsize = gl->extdsize;
+	gl->flags &= ~GRID_LINE_NEEDS_COMPACT;
 
+	if (new_extdsize == gl->extdsize) {
+		if (gl->extdalloc != new_extdsize) {
+			gl->extddata = xreallocarray(gl->extddata, new_extdsize,
+			    sizeof *gl->extddata);
+			gl->extdalloc = new_extdsize;
+		}
+		return;
+	}
 	if (new_extdsize == 0) {
 		free(gl->extddata);
 		gl->extddata = NULL;
 		gl->extdsize = 0;
+		gl->extdalloc = 0;
 		return;
 	}
 	new_extddata = xreallocarray(NULL, new_extdsize, sizeof *gl->extddata);
@@ -184,6 +245,17 @@ grid_compact_line(struct grid_line *gl)
 	free(gl->extddata);
 	gl->extddata = new_extddata;
 	gl->extdsize = new_extdsize;
+	gl->extdalloc = new_extdsize;
+}
+
+/* Free up unused extended cells in a set of lines. */
+void
+grid_compact_lines(struct grid *gd, u_int py, u_int ny)
+{
+	u_int	yy;
+
+	for (yy = py; yy < py + ny; yy++)
+		grid_compact_line(&gd->linedata[yy]);
 }
 
 /* Get line data. */
@@ -193,6 +265,25 @@ grid_get_line(struct grid *gd, u_int line)
 	return (&gd->linedata[line]);
 }
 
+/* Get line time. */
+time_t
+grid_line_time(const struct grid_line *gl)
+{
+	if (gl->time == 0)
+		return (0);
+	return (start_time.tv_sec + gl->time - 1);
+}
+
+/* Set line time. */
+static void
+grid_line_set_time(struct grid_line *gl)
+{
+	if (current_time == 0)
+		gl->time = 0;
+	else
+		gl->time = current_time - start_time.tv_sec + 1;
+}
+
 /* Adjust number of lines. */
 void
 grid_adjust_lines(struct grid *gd, u_int lines)
@@ -200,33 +291,70 @@ grid_adjust_lines(struct grid *gd, u_int lines)
 	gd->linedata = xreallocarray(gd->linedata, lines, sizeof *gd->linedata);
 }
 
-/* Copy default into a cell. */
+/* Clear cells, keeping their extended slots when possible. */
 static void
-grid_clear_cell(struct grid *gd, u_int px, u_int py, u_int bg, int moved)
+grid_clear_cells(struct grid_line *gl, u_int px, u_int nx, u_int bg, int keep)
 {
-	struct grid_line	*gl = &gd->linedata[py];
-	struct grid_cell_entry	*gce = &gl->celldata[px];
-	struct grid_extd_entry	*gee;
-	u_int			 old_offset = gce->offset;
-	int			 had_extd = (gce->flags & GRID_FLAG_EXTENDED);
+	struct grid_cell_entry	 blank, *gce = &gl->celldata[px];
+	struct grid_extd_entry	 gee;
+	u_int			 at, xx;
 
-	memcpy(gce, &grid_cleared_entry, sizeof *gce);
-	if (!moved && had_extd && old_offset < gl->extdsize) {
-		gce->flags |= GRID_FLAG_EXTENDED;
-		gce->offset = old_offset;
-		gee = grid_extended_cell(gl, gce, &grid_cleared_cell);
-		if (bg != 8)
-			gee->bg = bg;
-	} else if (bg != 8) {
-		if (bg & COLOUR_FLAG_RGB) {
-			grid_get_extended_cell(gl, gce, gce->flags);
-			gee = grid_extended_cell(gl, gce, &grid_cleared_cell);
-			gee->bg = bg;
-		} else {
-			if (bg & COLOUR_FLAG_256)
-				gce->flags |= GRID_FLAG_BG256;
-			gce->data.bg = bg;
+	/* Do not keep extended slot unless one was already in use. */
+	if (gl->extdsize == 0)
+		keep = 0;
+
+	/* Fill with blanks if no extended slots are needed. */
+	if ((bg & (COLOUR_FLAG_RGB|COLOUR_FLAG_THEME)) == 0) {
+		blank.data.attr = 0;
+		blank.data.fg = 8;
+		blank.data.bg = bg;
+		blank.data.data = ' ';
+
+		if (bg & COLOUR_FLAG_256)
+			blank.flags = (GRID_FLAG_CLEARED|GRID_FLAG_BG256);
+		else
+			blank.flags = GRID_FLAG_CLEARED;
+
+		if (!keep) {
+			for (xx = 0; xx < nx; xx++) {
+				memcpy(gce, &blank, sizeof blank);
+				gce++;
+			}
+			return;
 		}
+	}
+
+	/* Allocate all the extended slots in one go when filling new cells. */
+	grid_pack_extended_cell(&gee, &grid_default_cell, utf8_build_one(' '));
+	gee.bg = bg;
+	if (!keep) {
+		at = grid_reserve_extended_cells(gl, nx);
+		gl->flags |= GRID_LINE_EXTENDED;
+		for (xx = 0; xx < nx; xx++) {
+			gce->offset = at;
+			gce->flags = GRID_FLAG_CLEARED|GRID_FLAG_EXTENDED;
+			memcpy(&gl->extddata[at], &gee, sizeof gee);
+			at++;
+			gce++;
+		}
+		return;
+	}
+
+	/* Keep existing extended slots when clearing cells in place. */
+	for (xx = 0; xx < nx; xx++) {
+		if ((gce->flags & GRID_FLAG_EXTENDED) &&
+		    gce->offset < gl->extdsize)
+			gce->flags = GRID_FLAG_CLEARED|GRID_FLAG_EXTENDED;
+		else if (bg & (COLOUR_FLAG_RGB|COLOUR_FLAG_THEME))
+			grid_get_extended_cell(gl, gce, GRID_FLAG_CLEARED);
+		else {
+			memcpy(gce, &blank, sizeof *gce);
+			gce++;
+			continue;
+		}
+		gl->flags |= GRID_LINE_EXTENDED;
+		memcpy(&gl->extddata[gce->offset], &gee, sizeof gee);
+		gce++;
 	}
 }
 
@@ -247,7 +375,7 @@ grid_cells_look_equal(const struct grid_cell *gc1, const struct grid_cell *gc2)
 {
 	int flags1 = gc1->flags, flags2 = gc2->flags;
 
-	if (gc1->fg != gc2->fg || gc1->bg != gc2->bg)
+	if (gc1->fg != gc2->fg || gc1->bg != gc2->bg || gc1->us != gc2->us)
 		return (0);
 	if (gc1->attr != gc2->attr)
 		return (0);
@@ -286,9 +414,18 @@ grid_set_tab(struct grid_cell *gc, u_int width)
 static void
 grid_free_line(struct grid *gd, u_int py)
 {
-	free(gd->linedata[py].celldata);
-	free(gd->linedata[py].extddata);
-	memset(&gd->linedata[py], 0, sizeof gd->linedata[py]);
+	struct grid_line	*gl = &gd->linedata[py];
+	u_int			 n;
+
+	if (gl->celldata != NULL &&
+	    grid_line_cache_used < nitems(grid_line_cache)) {
+		n = grid_line_cache_used++;
+		grid_line_cache[n].data = gl->celldata;
+		grid_line_cache[n].size = gl->cellsize;
+	} else
+		free(gl->celldata);
+	free(gl->extddata);
+	memset(gl, 0, sizeof *gl);
 }
 
 /* Free several lines. */
@@ -307,28 +444,16 @@ grid_create(u_int sx, u_int sy, u_int hlimit)
 {
 	struct grid	*gd;
 
-	gd = xmalloc(sizeof *gd);
+	gd = xcalloc(1, sizeof *gd);
 	gd->sx = sx;
 	gd->sy = sy;
 
 	if (hlimit != 0)
 		gd->flags = GRID_HISTORY;
-	else
-		gd->flags = 0;
-
-	gd->hscrolled = 0;
-	gd->hsize = 0;
 	gd->hlimit = hlimit;
-
-	gd->scroll_added = 0;
-	gd->scroll_collected = 0;
-	gd->scroll_generation = 0;
 
 	if (gd->sy != 0)
 		gd->linedata = xcalloc(gd->sy, sizeof *gd->linedata);
-	else
-		gd->linedata = NULL;
-
 	return (gd);
 }
 
@@ -445,7 +570,7 @@ grid_scroll_history(struct grid *gd, u_int bg)
 
 	gd->hscrolled++;
 	grid_compact_line(&gd->linedata[gd->hsize]);
-	gd->linedata[gd->hsize].time = current_time;
+	grid_line_set_time(&gd->linedata[gd->hsize]);
 	gd->hsize++;
 	gd->scroll_added++;
 }
@@ -487,7 +612,8 @@ grid_scroll_history_region(struct grid *gd, u_int upper, u_int lower, u_int bg)
 
 	/* Move the line into the history. */
 	memcpy(gl_history, gl_upper, sizeof *gl_history);
-	gl_history->time = current_time;
+	grid_compact_line(gl_history);
+	grid_line_set_time(gl_history);
 
 	/* Then move the region up and clear the bottom line. */
 	memmove(gl_upper, gl_upper + 1, (lower - upper) * sizeof *gl_upper);
@@ -499,16 +625,12 @@ grid_scroll_history_region(struct grid *gd, u_int upper, u_int lower, u_int bg)
 	gd->scroll_added++;
 }
 
-/* Expand line to fit to cell. */
+/* Allocate cell storage for a line. */
 static void
-grid_expand_line(struct grid *gd, u_int py, u_int sx, u_int bg)
+grid_allocate_cells(struct grid *gd, u_int py, u_int sx)
 {
-	struct grid_line	*gl;
-	u_int			 xx;
-
-	gl = &gd->linedata[py];
-	if (sx <= gl->cellsize)
-		return;
+	struct grid_line	*gl = &gd->linedata[py];
+	u_int			 allocated, n;
 
 	if (sx < gd->sx / 4)
 		sx = gd->sx / 4;
@@ -517,15 +639,31 @@ grid_expand_line(struct grid *gd, u_int py, u_int sx, u_int bg)
 	else if (gd->sx > sx)
 		sx = gd->sx;
 
-	gl->celldata = xreallocarray(gl->celldata, sx,
-	    sizeof *gl->celldata);
-	if (gl->cellsize < sx) {
-		memset(gl->celldata + gl->cellsize, 0,
-		    (sx - gl->cellsize) * sizeof *gl->celldata);
+	allocated = gl->cellsize;
+	if (gl->celldata == NULL && grid_line_cache_used != 0) {
+		n = --grid_line_cache_used;
+		gl->celldata = grid_line_cache[n].data;
+		allocated = grid_line_cache[n].size;
 	}
-	for (xx = gl->cellsize; xx < sx; xx++)
-		grid_clear_cell(gd, xx, py, bg, 0);
+	if (sx > allocated) {
+		gl->celldata = xreallocarray(gl->celldata, sx,
+		    sizeof *gl->celldata);
+	}
 	gl->cellsize = sx;
+}
+
+/* Expand line to fit to cell. */
+static void
+grid_expand_line(struct grid *gd, u_int py, u_int sx, u_int bg)
+{
+	struct grid_line	*gl = &gd->linedata[py];
+	u_int			 oldsize;
+
+	if (sx <= gl->cellsize)
+		return;
+	oldsize = gl->cellsize;
+	grid_allocate_cells(gd, py, sx);
+	grid_clear_cells(gl, oldsize, gl->cellsize - oldsize, bg, 0);
 }
 
 /* Empty a line and set background colour if needed. */
@@ -582,7 +720,10 @@ grid_get_cell1(struct grid_line *gl, u_int px, struct grid_cell *gc)
 	if (gce->flags & GRID_FLAG_BG256)
 		gc->bg |= COLOUR_FLAG_256;
 	gc->us = 8;
-	utf8_set(&gc->data, gce->data.data);
+	if (gc->flags & GRID_FLAG_PADDING)
+		memcpy(&gc->data, &grid_padding_cell.data, sizeof gc->data);
+	else
+		utf8_set(&gc->data, gce->data.data);
 	gc->link = 0;
 }
 
@@ -622,38 +763,125 @@ grid_set_cell(struct grid *gd, u_int px, u_int py, const struct grid_cell *gc)
 
 /* Set padding at position. */
 void
-grid_set_padding(struct grid *gd, u_int px, u_int py)
+grid_set_padding(struct grid *gd, u_int px, u_int py, int bg)
 {
-	grid_set_cell(gd, px, py, &grid_padding_cell);
+	struct grid_cell	gc;
+
+	memcpy(&gc, &grid_padding_cell, sizeof gc);
+	gc.bg = bg;
+	grid_set_cell(gd, px, py, &gc);
 }
 
-/* Set cells at position. */
-void
-grid_set_cells(struct grid *gd, u_int px, u_int py, const struct grid_cell *gc,
-    const char *s, size_t slen)
+/* Check whether the cell has this character and its attributes. */
+static int
+grid_cell_matches(struct grid_line *gl, u_int px, struct grid_cell_entry *gce,
+    struct grid_extd_entry *gee, u_char c)
+{
+	struct grid_cell_entry	*old = &gl->celldata[px];
+	struct grid_extd_entry	*old_gee;
+
+	if (old->flags & GRID_FLAG_EXTENDED) {
+		if (old->offset >= gl->extdsize)
+			return (0);
+		old_gee = &gl->extddata[old->offset];
+		if (old_gee->data != utf8_build_one(c) ||
+		    old_gee->attr != gee->attr ||
+		    old_gee->flags != gee->flags ||
+		    old_gee->fg != gee->fg ||
+		    old_gee->bg != gee->bg ||
+		    old_gee->us != gee->us ||
+		    old_gee->link != gee->link)
+			return (0);
+	} else {
+		if (gce == NULL ||
+		    old->data.data != c ||
+		    old->flags != gce->flags ||
+		    old->data.attr != gce->data.attr ||
+		    old->data.fg != gce->data.fg ||
+		    old->data.bg != gce->data.bg)
+			return (0);
+	}
+	return (1);
+}
+
+/* Set cells at position, returning position and size written. */
+int
+grid_set_cells(struct grid *gd, u_int *px, u_int py, const struct grid_cell *gc,
+    const char *s, u_int *nx, int check)
 {
 	struct grid_line	*gl;
-	struct grid_cell_entry	*gce;
-	struct grid_extd_entry	*gee;
-	u_int			 i;
+	struct grid_cell_entry	*gce = NULL, *dst, entry;
+	struct grid_extd_entry	 gee;
+	u_int			 x = *px, xx, oldsize;
+	size_t			 end = *nx, i = 0;
+	utf8_char		 uc;
 
 	if (grid_check_y(gd, __func__, py) != 0)
-		return;
-
-	grid_expand_line(gd, py, px + slen, 8);
-
+		return (1);
 	gl = &gd->linedata[py];
-	if (px + slen > gl->cellused)
-		gl->cellused = px + slen;
-
-	for (i = 0; i < slen; i++) {
-		gce = &gl->celldata[px + i];
-		if (grid_need_extended_cell(gce, gc)) {
-			gee = grid_extended_cell(gl, gce, gc);
-			gee->data = utf8_build_one(s[i]);
-		} else
-			grid_store_cell(gce, gc, s[i]);
+	if (!grid_cell_needs_extended(gc)) {
+		grid_store_cell(&entry, gc, 0);
+		gce = &entry;
 	}
+
+	if (check &&
+	    x + end <= gl->cellused &&
+	    (~gl->flags & GRID_LINE_WRAPPED) &&
+	    (py <= gd->hsize || (~gl[-1].flags & GRID_LINE_WRAPPED))) {
+		grid_pack_extended_cell(&gee, gc, 0);
+		for (; i < end; i++) {
+			if (!grid_cell_matches(gl, x + i, gce, &gee, s[i]))
+				break;
+		}
+		if (i == end)
+			return (0);
+		while (end > i + 1) {
+			if (!grid_cell_matches(gl, x + end - 1, gce, &gee,
+			    s[end - 1]))
+				break;
+			end--;
+		}
+		*px = x + i;
+		*nx = end - i;
+	}
+
+	if (gce != NULL && (~gl->flags & GRID_LINE_EXTENDED)) {
+		if (x + end > gl->cellsize) {
+			oldsize = gl->cellsize;
+			grid_allocate_cells(gd, py, x + end);
+			for (xx = oldsize; xx < x + i; xx++) {
+				memcpy(&gl->celldata[xx], &grid_cleared_entry,
+				    sizeof *gl->celldata);
+			}
+			for (xx = x + end; xx < gl->cellsize; xx++) {
+				memcpy(&gl->celldata[xx], &grid_cleared_entry,
+				    sizeof *gl->celldata);
+			}
+		}
+		if (x + end > gl->cellused)
+			gl->cellused = x + end;
+		dst = gl->celldata;
+		for (; i < end; i++) {
+			memcpy(&dst[x + i], &entry, sizeof entry);
+			dst[x + i].data.data = s[i];
+		}
+		return (1);
+	}
+	grid_expand_line(gd, py, x + end, 8);
+	if (x + end > gl->cellused)
+		gl->cellused = x + end;
+
+	for (; i < end; i++) {
+		dst = &gl->celldata[x + i];
+		if (gce == NULL || (dst->flags & GRID_FLAG_EXTENDED)) {
+			uc = utf8_build_one(s[i]);
+			grid_store_extended_cell(gl, dst, gc, uc);
+		} else {
+			memcpy(dst, gce, sizeof *dst);
+			dst->data.data = s[i];
+		}
+	}
+	return (1);
 }
 
 /* Clear area. */
@@ -661,7 +889,7 @@ void
 grid_clear(struct grid *gd, u_int px, u_int py, u_int nx, u_int ny, u_int bg)
 {
 	struct grid_line	*gl;
-	u_int			 xx, yy, ox, sx;
+	u_int			 yy, ox, sx;
 
 	if (nx == 0 || ny == 0)
 		return;
@@ -678,21 +906,22 @@ grid_clear(struct grid *gd, u_int px, u_int py, u_int nx, u_int ny, u_int bg)
 
 	for (yy = py; yy < py + ny; yy++) {
 		gl = &gd->linedata[yy];
+		if (px + nx >= gd->sx)
+			gl->flags &= ~GRID_LINE_WRAPPED;
 
 		sx = gd->sx;
 		if (sx > gl->cellsize)
 			sx = gl->cellsize;
 		ox = nx;
 		if (COLOUR_DEFAULT(bg)) {
-			if (px > sx)
+			if (px >= sx)
 				continue;
 			if (px + nx > sx)
 				ox = sx - px;
 		}
 
 		grid_expand_line(gd, yy, px + ox, 8); /* default bg first */
-		for (xx = px; xx < px + ox; xx++)
-			grid_clear_cell(gd, xx, yy, bg, 0);
+		grid_clear_cells(gl, px, ox, bg, 1);
 	}
 }
 
@@ -722,7 +951,7 @@ grid_clear_lines(struct grid *gd, u_int py, u_int ny, u_int bg)
 void
 grid_move_lines(struct grid *gd, u_int dy, u_int py, u_int ny, u_int bg)
 {
-	u_int	yy;
+	u_int	yy, n, fy, ey;
 
 	if (ny == 0 || py == dy)
 		return;
@@ -736,12 +965,23 @@ grid_move_lines(struct grid *gd, u_int dy, u_int py, u_int ny, u_int bg)
 	if (grid_check_y(gd, __func__, dy + ny - 1) != 0)
 		return;
 
-	/* Free any lines which are being replaced. */
-	for (yy = dy; yy < dy + ny; yy++) {
-		if (yy >= py && yy < py + ny)
-			continue;
-		grid_free_line(gd, yy);
+	if (dy < py) {
+		n = py - dy;
+		if (n > ny)
+			n = ny;
+		fy = dy;
+		ey = py + ny - n;
+	} else {
+		n = dy - py;
+		if (n > ny)
+			n = ny;
+		fy = dy + ny - n;
+		ey = py;
 	}
+
+	/* Free any lines which are being replaced. */
+	for (yy = 0; yy < n; yy++)
+		grid_free_line(gd, fy + yy);
 	if (dy != 0)
 		gd->linedata[dy - 1].flags &= ~GRID_LINE_WRAPPED;
 
@@ -752,10 +992,8 @@ grid_move_lines(struct grid *gd, u_int dy, u_int py, u_int ny, u_int bg)
 	 * Wipe any lines that have been moved (without freeing them - they are
 	 * still present).
 	 */
-	for (yy = py; yy < py + ny; yy++) {
-		if (yy < dy || yy >= dy + ny)
-			grid_empty_line(gd, yy, bg);
-	}
+	for (yy = 0; yy < n; yy++)
+		grid_empty_line(gd, ey + yy, bg);
 	if (py != 0 && (py < dy || py >= dy + ny))
 		gd->linedata[py - 1].flags &= ~GRID_LINE_WRAPPED;
 }
@@ -766,7 +1004,7 @@ grid_move_cells(struct grid *gd, u_int dx, u_int px, u_int py, u_int nx,
     u_int bg)
 {
 	struct grid_line	*gl;
-	u_int			 xx;
+	u_int			 end = px + nx;
 
 	if (nx == 0 || px == dx)
 		return;
@@ -777,17 +1015,20 @@ grid_move_cells(struct grid *gd, u_int dx, u_int px, u_int py, u_int nx,
 
 	grid_expand_line(gd, py, px + nx, 8);
 	grid_expand_line(gd, py, dx + nx, 8);
+	if (gl->extdsize != 0)
+		gl->flags |= GRID_LINE_NEEDS_COMPACT;
 	memmove(&gl->celldata[dx], &gl->celldata[px],
 	    nx * sizeof *gl->celldata);
 	if (dx + nx > gl->cellused)
 		gl->cellused = dx + nx;
 
-	/* Wipe any cells that have been moved. */
-	for (xx = px; xx < px + nx; xx++) {
-		if (xx >= dx && xx < dx + nx)
-			continue;
-		grid_clear_cell(gd, xx, py, bg, 1);
-	}
+	/* Clear the source cells outside the destination. */
+	if (dx > px) {
+		if (end > dx)
+			end = dx;
+	} else if (px < dx + nx)
+		px = dx + nx;
+	grid_clear_cells(gl, px, end - px, bg, 0);
 }
 
 /* Get ANSI foreground sequence. */
@@ -796,9 +1037,16 @@ grid_string_cells_fg(const struct grid_cell *gc, int *values)
 {
 	size_t	n;
 	u_char	r, g, b;
+	int	c;
 
 	n = 0;
-	if (gc->fg & COLOUR_FLAG_256) {
+	if (gc->fg & COLOUR_FLAG_THEME) {
+		c = colour_theme_terminal_colour(gc->fg & 0xff);
+		if (c == 8)
+			values[n++] = 39;
+		else
+			values[n++] = c + 30;
+	} else if (gc->fg & COLOUR_FLAG_256) {
 		values[n++] = 38;
 		values[n++] = 5;
 		values[n++] = gc->fg & 0xff;
@@ -845,9 +1093,16 @@ grid_string_cells_bg(const struct grid_cell *gc, int *values)
 {
 	size_t	n;
 	u_char	r, g, b;
+	int	c;
 
 	n = 0;
-	if (gc->bg & COLOUR_FLAG_256) {
+	if (gc->bg & COLOUR_FLAG_THEME) {
+		c = colour_theme_terminal_colour(gc->bg & 0xff);
+		if (c == 8)
+			values[n++] = 49;
+		else
+			values[n++] = c + 40;
+	} else if (gc->bg & COLOUR_FLAG_256) {
 		values[n++] = 48;
 		values[n++] = 5;
 		values[n++] = gc->bg & 0xff;
@@ -894,9 +1149,19 @@ grid_string_cells_us(const struct grid_cell *gc, int *values)
 {
 	size_t	n;
 	u_char	r, g, b;
+	int	c;
 
 	n = 0;
-	if (gc->us & COLOUR_FLAG_256) {
+	if (gc->us & COLOUR_FLAG_THEME) {
+		c = colour_theme_terminal_colour(gc->us & 0xff);
+		if (c == 8)
+			values[n++] = 59;
+		else {
+			values[n++] = 58;
+			values[n++] = 5;
+			values[n++] = c;
+		}
+	} else if (gc->us & COLOUR_FLAG_256) {
 		values[n++] = 58;
 		values[n++] = 5;
 		values[n++] = gc->us & 0xff;
@@ -1164,6 +1429,8 @@ grid_string_cells(struct grid *gd, u_int px, u_int py, u_int nx,
 	if (has_link) {
 		grid_string_cells_add_hyperlink(code, sizeof code, "", "",
 		    flags);
+		if (lastgc != NULL)
+			(*lastgc)->link = 0;
 		codelen = strlen(code);
 		while (len < off + size + codelen + 1) {
 			buf = xreallocarray(buf, 2, len);
@@ -1213,12 +1480,15 @@ grid_duplicate_lines(struct grid *dst, u_int dy, struct grid *src, u_int sy,
 			dstl->celldata = NULL;
 		if (srcl->extdsize != 0) {
 			dstl->extdsize = srcl->extdsize;
+			dstl->extdalloc = srcl->extdsize;
 			dstl->extddata = xreallocarray(NULL, dstl->extdsize,
 			    sizeof *dstl->extddata);
 			memcpy(dstl->extddata, srcl->extddata, dstl->extdsize *
 			    sizeof *dstl->extddata);
-		} else
+		} else {
 			dstl->extddata = NULL;
+			dstl->extdalloc = 0;
+		}
 
 		sy++;
 		dy++;
@@ -1259,12 +1529,63 @@ grid_reflow_move(struct grid *gd, struct grid_line *from)
 	return (to);
 }
 
+/* Move the OSC 133 markers from one line to another. */
+static void
+grid_reflow_move_osc133(struct grid_line *to, struct grid_line *from,
+    u_int to_col, u_int count, int last)
+{
+	struct osc133_data	*src = &from->osc133_data;
+	struct osc133_data	*dst = &to->osc133_data;
+	u_short			*src_col[] = {
+		&src->prompt_col,
+		&src->cmd_col,
+		&src->out_start_col,
+		&src->out_end_col
+	};
+	u_short			*dst_col[] = {
+		&dst->prompt_col,
+		&dst->cmd_col,
+		&dst->out_start_col,
+		&dst->out_end_col
+	};
+	u_int			 flags[] = {
+		GRID_LINE_START_PROMPT|GRID_LINE_SECOND_PROMPT,
+		GRID_LINE_START_COMMAND,
+		GRID_LINE_START_OUTPUT,
+		GRID_LINE_END_OUTPUT
+	};
+	u_int			 i, flag;
+
+	if ((from->flags & GRID_LINE_OSC133_FLAGS) == 0)
+		return;
+	for (i = 0; i < nitems(flags); i++) {
+		flag = from->flags & flags[i];
+		if (flag == 0)
+			continue;
+		if (!last && *src_col[i] >= count) {
+			*src_col[i] -= count;
+			continue;
+		}
+		*dst_col[i] = to_col + *src_col[i];
+		to->flags |= flag;
+		from->flags &= ~flag;
+		*src_col[i] = 0;
+		if (flag == GRID_LINE_END_OUTPUT) {
+			to->flags &= ~GRID_LINE_END_OUTPUT_STATUS;
+			to->flags |= from->flags & GRID_LINE_END_OUTPUT_STATUS;
+			from->flags &= ~GRID_LINE_END_OUTPUT_STATUS;
+			dst->exit_status = src->exit_status;
+			src->exit_status = 0;
+		}
+	}
+}
+
 /* Join line below onto this one. */
 static void
 grid_reflow_join(struct grid *target, struct grid *gd, u_int sx, u_int yy,
     u_int width, int already)
 {
-	struct grid_line	*gl, *from = NULL;
+	struct grid_line	*gl, *from = NULL, *next;
 	struct grid_cell	 gc;
 	u_int			 lines, left, i, to, line, want = 0;
 	u_int			 at;
@@ -1295,13 +1616,20 @@ grid_reflow_join(struct grid *target, struct grid *gd, u_int sx, u_int yy,
 			break;
 		line = yy + 1 + lines;
 
-		/* If the next line is empty, skip it. */
+		/* Consume empty lines, including any markers. */
 		if (~gd->linedata[line].flags & GRID_LINE_WRAPPED)
 			wrapped = 0;
 		if (gd->linedata[line].cellused == 0) {
+			next = &gd->linedata[line];
+			if (!wrapped &&
+			    (next->flags & GRID_LINE_OSC133_FLAGS) == 0)
+				break;
+			from = next;
+			want = 0;
+			grid_reflow_move_osc133(gl, from, at, 0, 1);
+			lines++;
 			if (!wrapped)
 				break;
-			lines++;
 			continue;
 		}
 
@@ -1328,6 +1656,8 @@ grid_reflow_join(struct grid *target, struct grid *gd, u_int sx, u_int yy,
 			grid_set_cell(target, at, to, &gc);
 			at++;
 		}
+		grid_reflow_move_osc133(gl, from, at - want, want,
+		    want == from->cellused);
 		lines++;
 
 		/*
@@ -1350,13 +1680,12 @@ grid_reflow_join(struct grid *target, struct grid *gd, u_int sx, u_int yy,
 		grid_move_cells(gd, 0, want, yy + lines, left, 8);
 		from->cellsize = from->cellused = left;
 		lines--;
-	} else if (!wrapped)
+	} else if (~from->flags & GRID_LINE_WRAPPED)
 		gl->flags &= ~GRID_LINE_WRAPPED;
 
 	/* Remove the lines that were completely consumed. */
 	for (i = yy + 1; i < yy + 1 + lines; i++) {
-		free(gd->linedata[i].celldata);
-		free(gd->linedata[i].extddata);
+		grid_free_line(gd, i);
 		grid_reflow_dead(&gd->linedata[i]);
 	}
 
@@ -1398,6 +1727,16 @@ grid_reflow_split(struct grid *target, struct grid *gd, u_int sx, u_int yy,
 	line = target->sy + 1;
 	first = grid_reflow_add(target, lines);
 
+	/* The first line keeps only the markers within its first at cells. */
+	memcpy(first, gl, sizeof *first);
+	first->cellsize = first->cellused = at;
+	if (first->extdsize != 0)
+		first->flags |= GRID_LINE_NEEDS_COMPACT;
+	first->flags &= ~GRID_LINE_OSC133_FLAGS;
+	first->flags |= GRID_LINE_WRAPPED;
+	memset(&first->osc133_data, 0, sizeof first->osc133_data);
+	grid_reflow_move_osc133(first, gl, 0, at, 0);
+
 	/* Copy sections from the original line. */
 	width = 0;
 	xx = 0;
@@ -1405,6 +1744,8 @@ grid_reflow_split(struct grid *target, struct grid *gd, u_int sx, u_int yy,
 		grid_get_cell1(gl, i, &gc);
 		if (width + gc.data.width > sx) {
 			target->linedata[line].flags |= GRID_LINE_WRAPPED;
+			grid_reflow_move_osc133(&target->linedata[line], gl, 0,
+			    xx, 0);
 
 			line++;
 			width = 0;
@@ -1416,11 +1757,7 @@ grid_reflow_split(struct grid *target, struct grid *gd, u_int sx, u_int yy,
 	}
 	if (flags & GRID_LINE_WRAPPED)
 		target->linedata[line].flags |= GRID_LINE_WRAPPED;
-
-	/* Move the remainder of the original line. */
-	gl->cellsize = gl->cellused = at;
-	gl->flags |= GRID_LINE_WRAPPED;
-	memcpy(first, gl, sizeof *first);
+	grid_reflow_move_osc133(&target->linedata[line], gl, 0, xx, 1);
 	grid_reflow_dead(gl);
 
 	/* Adjust the scroll position. */
@@ -1518,6 +1855,7 @@ grid_reflow(struct grid *gd, u_int sx)
 	free(gd->linedata);
 	gd->linedata = target->linedata;
 	free(target);
+	grid_compact_lines(gd, 0, gd->hsize);
 	gd->scroll_generation++;
 }
 
@@ -1547,7 +1885,7 @@ grid_wrap_position(struct grid *gd, u_int px, u_int py, u_int *wx, u_int *wy)
 void
 grid_unwrap_position(struct grid *gd, u_int *px, u_int *py, u_int wx, u_int wy)
 {
-	u_int	yy, ay = 0;
+	u_int	yy, ay = 0, ey = gd->hsize + gd->sy - 1;
 
 	for (yy = 0; yy < gd->hsize + gd->sy - 1; yy++) {
 		if (ay == wy)
@@ -1561,7 +1899,7 @@ grid_unwrap_position(struct grid *gd, u_int *px, u_int *py, u_int wx, u_int wy)
 	 * until we find the end or the line now containing wx.
 	 */
 	if (wx == UINT_MAX) {
-		while (gd->linedata[yy].flags & GRID_LINE_WRAPPED)
+		while (yy < ey && gd->linedata[yy].flags & GRID_LINE_WRAPPED)
 			yy++;
 		wx = gd->linedata[yy].cellused;
 	} else {
@@ -1597,26 +1935,161 @@ grid_line_length(struct grid *gd, u_int py)
 	return (px);
 }
 
+/* Get last position on line, not including padding. */
+u_int
+grid_line_limit(struct grid *gd, u_int py)
+{
+	struct grid_cell	gc;
+	u_int			px;
+
+	px = grid_line_length(gd, py);
+	if (px == 0)
+		return (0);
+	px--;
+	while (px > 0) {
+		grid_get_cell(gd, px, py, &gc);
+		if (~gc.flags & GRID_FLAG_PADDING)
+			break;
+		px--;
+	}
+	return (px);
+}
+
 /* Check if character is in set. */
 int
 grid_in_set(struct grid *gd, u_int px, u_int py, const char *set)
 {
 	struct grid_cell	gc, tmp_gc;
 	u_int			pxx;
+	int			has_tab, has_space;
+
+	has_tab = (strchr(set, '\t') != NULL);
+	has_space = (strchr(set, ' ') != NULL);
 
 	grid_get_cell(gd, px, py, &gc);
-	if (strchr(set, '\t')) {
-		if (gc.flags & GRID_FLAG_PADDING) {
-			pxx = px;
-			do
-				grid_get_cell(gd, --pxx, py, &tmp_gc);
-			while (pxx > 0 && tmp_gc.flags & GRID_FLAG_PADDING);
-			if (tmp_gc.flags & GRID_FLAG_TAB)
-				return (tmp_gc.data.width - (px - pxx));
-		} else if (gc.flags & GRID_FLAG_TAB)
-			return (gc.data.width);
-	}
-	if (gc.flags & GRID_FLAG_PADDING)
+	if (gc.flags & GRID_FLAG_PADDING) {
+		if (!has_tab && !has_space)
+			return (0);
+		pxx = px;
+		do
+			grid_get_cell(gd, --pxx, py, &tmp_gc);
+		while (pxx > 0 && tmp_gc.flags & GRID_FLAG_PADDING);
+		if (((has_tab || has_space) &&
+		    (tmp_gc.flags & GRID_FLAG_TAB)) ||
+		    (has_space && utf8_has_whitespace(&tmp_gc.data)))
+			return (tmp_gc.data.width - (px - pxx));
 		return (0);
+	}
+	if ((has_tab || has_space) && (gc.flags & GRID_FLAG_TAB))
+		return (gc.data.width);
+	if (has_space && utf8_has_whitespace(&gc.data))
+		return (gc.data.width == 0 ? 1 : gc.data.width);
 	return (utf8_cstrhas(set, &gc.data));
+}
+
+/* Line flags to string. */
+const char *
+grid_line_flags_string(int flags)
+{
+	static char	s[128];
+
+	*s = '\0';
+	if (flags & GRID_LINE_WRAPPED)
+		strlcat(s, "WRAPPED,", sizeof s);
+	if (flags & GRID_LINE_EXTENDED)
+		strlcat(s, "EXTENDED,", sizeof s);
+	if (flags & GRID_LINE_NEEDS_COMPACT)
+		strlcat(s, "NEEDS_COMPACT,", sizeof s);
+	if (flags & GRID_LINE_DEAD)
+		strlcat(s, "DEAD,", sizeof s);
+	if (flags & GRID_LINE_START_PROMPT)
+		strlcat(s, "START_PROMPT,", sizeof s);
+	if (flags & GRID_LINE_SECOND_PROMPT)
+		strlcat(s, "SECOND_PROMPT,", sizeof s);
+	if (flags & GRID_LINE_START_COMMAND)
+		strlcat(s, "START_COMMAND,", sizeof s);
+	if (flags & GRID_LINE_START_OUTPUT)
+		strlcat(s, "START_OUTPUT,", sizeof s);
+	if (flags & GRID_LINE_END_OUTPUT)
+		strlcat(s, "END_OUTPUT,", sizeof s);
+	if (flags & GRID_LINE_END_OUTPUT_STATUS)
+		strlcat(s, "END_OUTPUT_STATUS,", sizeof s);
+	if (flags & GRID_LINE_HYPERLINK)
+		strlcat(s, "HYPERLINK,", sizeof s);
+	if (*s == '\0')
+		return ("NONE");
+	s[strlen(s) - 1] = '\0';
+	return (s);
+}
+
+/* Cell flags to string. */
+const char *
+grid_cell_flags_string(int flags)
+{
+	static char	s[128];
+
+	*s = '\0';
+	if (flags & GRID_FLAG_FG256)
+		strlcat(s, "FG256,", sizeof s);
+	if (flags & GRID_FLAG_BG256)
+		strlcat(s, "BG256,", sizeof s);
+	if (flags & GRID_FLAG_PADDING)
+		strlcat(s, "PADDING,", sizeof s);
+	if (flags & GRID_FLAG_EXTENDED)
+		strlcat(s, "EXTENDED,", sizeof s);
+	if (flags & GRID_FLAG_SELECTED)
+		strlcat(s, "SELECTED,", sizeof s);
+	if (flags & GRID_FLAG_CLEARED)
+		strlcat(s, "CLEARED,", sizeof s);
+	if (flags & GRID_FLAG_TAB)
+		strlcat(s, "TAB,", sizeof s);
+	if (flags & GRID_FLAG_NOPALETTE)
+		strlcat(s, "NOPALETTE,", sizeof s);
+	if (flags & GRID_FLAG_NOERASE)
+		strlcat(s, "NOERASE,", sizeof s);
+	if (*s == '\0')
+		return ("NONE");
+	s[strlen(s) - 1] = '\0';
+	return (s);
+}
+
+/* Cell attributes to string. */
+const char *
+grid_cell_attr_string(int attr)
+{
+	static char	s[256];
+
+	*s = '\0';
+	if (attr & GRID_ATTR_CHARSET)
+		strlcat(s, "CHARSET,", sizeof s);
+	if (attr & GRID_ATTR_BRIGHT)
+		strlcat(s, "BRIGHT,", sizeof s);
+	if (attr & GRID_ATTR_DIM)
+		strlcat(s, "DIM,", sizeof s);
+	if (attr & GRID_ATTR_UNDERSCORE)
+		strlcat(s, "UNDERSCORE,", sizeof s);
+	if (attr & GRID_ATTR_BLINK)
+		strlcat(s, "BLINK,", sizeof s);
+	if (attr & GRID_ATTR_REVERSE)
+		strlcat(s, "REVERSE,", sizeof s);
+	if (attr & GRID_ATTR_HIDDEN)
+		strlcat(s, "HIDDEN,", sizeof s);
+	if (attr & GRID_ATTR_ITALICS)
+		strlcat(s, "ITALICS,", sizeof s);
+	if (attr & GRID_ATTR_STRIKETHROUGH)
+		strlcat(s, "STRIKETHROUGH,", sizeof s);
+	if (attr & GRID_ATTR_UNDERSCORE_2)
+		strlcat(s, "UNDERSCORE_2,", sizeof s);
+	if (attr & GRID_ATTR_UNDERSCORE_3)
+		strlcat(s, "UNDERSCORE_3,", sizeof s);
+	if (attr & GRID_ATTR_UNDERSCORE_4)
+		strlcat(s, "UNDERSCORE_4,", sizeof s);
+	if (attr & GRID_ATTR_UNDERSCORE_5)
+		strlcat(s, "UNDERSCORE_5,", sizeof s);
+	if (attr & GRID_ATTR_OVERLINE)
+		strlcat(s, "OVERLINE,", sizeof s);
+	if (*s == '\0')
+		return ("NONE");
+	s[strlen(s) - 1] = '\0';
+	return (s);
 }

@@ -1,4 +1,4 @@
-/*	$OpenBSD: usb_subr.c,v 1.165 2025/12/28 14:50:57 kettenis Exp $ */
+/*	$OpenBSD: usb_subr.c,v 1.171 2026/11/26 18:28:26 chris Exp $ */
 /*	$NetBSD: usb_subr.c,v 1.103 2003/01/10 11:19:13 augustss Exp $	*/
 /*	$FreeBSD: src/sys/dev/usb/usb_subr.c,v 1.18 1999/11/17 22:33:47 n_hibma Exp $	*/
 
@@ -117,7 +117,7 @@ usbd_get_string_desc(struct usbd_device *dev, int sindex, int langid,
 {
 	usb_device_request_t req;
 	usbd_status err;
-	int actlen;
+	int len, actlen;
 
 	req.bmRequestType = UT_READ_DEVICE;
 	req.bRequest = UR_GET_DESCRIPTOR;
@@ -132,7 +132,8 @@ usbd_get_string_desc(struct usbd_device *dev, int sindex, int langid,
 	if (actlen < 2)
 		return (USBD_SHORT_XFER);
 
-	USETW(req.wLength, sdesc->bLength);	/* the whole string */
+	len = MIN(sdesc->bLength, sizeof(*sdesc));
+	USETW(req.wLength, len);	/* the whole string */
 	err = usbd_do_request_flags(dev, &req, sdesc, USBD_SHORT_XFER_OK,
 	    &actlen, USBD_DEFAULT_TIMEOUT);
 	if (err)
@@ -196,16 +197,18 @@ usbd_get_string(struct usbd_device *dev, int si, char *buf, size_t buflen)
 static void
 usbd_trim_spaces(char *p)
 {
-	char *q, *e;
+	char *q, *e, c;
 
 	if (p == NULL)
 		return;
 	q = e = p;
 	while (*q == ' ')	/* skip leading spaces */
 		q++;
-	while ((*p = *q++))	/* copy string */
-		if (*p++ != ' ') /* remember last non-space */
+	while ((*p = *q++)) {	/* copy string */
+		c = *p++;
+		if (c != ' ' && c != '\n') /* remember last non-space */
 			e = p;
+	}
 	*e = 0;			/* kill trailing spaces */
 }
 
@@ -536,7 +539,7 @@ usbd_parse_idesc(struct usbd_device *dev, struct usbd_interface *ifc)
 			    	return (-1);
 		}
 
-		if (p >= end)
+		if (p >= end || ed->bLength < USB_ENDPOINT_DESCRIPTOR_SIZE)
 			return (-1);
 
 		pp = p + ed->bLength;
@@ -662,6 +665,8 @@ usbd_set_config_index(struct usbd_device *dev, int index, int msg)
 	if (cd.bDescriptorType != UDESC_CONFIG)
 		return (USBD_INVAL);
 	cdplen = UGETW(cd.wTotalLength);
+	if (cdplen < USB_CONFIG_DESCRIPTOR_SIZE)
+		return (USBD_INVAL);
 	cdp = malloc(cdplen, M_USB, M_NOWAIT);
 	if (cdp == NULL)
 		return (USBD_NOMEM);
@@ -678,6 +683,10 @@ usbd_set_config_index(struct usbd_device *dev, int index, int msg)
 	if (cdp->bDescriptorType != UDESC_CONFIG) {
 		DPRINTFN(-1,("%s: bad desc %d\n", __func__,
 		    cdp->bDescriptorType));
+		err = USBD_INVAL;
+		goto bad;
+	}
+	if (UGETW(cdp->wTotalLength) != cdplen) {
 		err = USBD_INVAL;
 		goto bad;
 	}
@@ -808,11 +817,27 @@ usbd_setup_pipe(struct usbd_device *dev, struct usbd_interface *iface,
 	if (err) {
 		DPRINTF(("%s: endpoint=0x%x failed, error=%s\n", __func__,
 			 ep->edesc->bEndpointAddress, usbd_errstr(err)));
+		ep->refcnt--;
 		free(p, M_USB, dev->bus->pipe_size);
 		return (err);
 	}
 	*pipe = p;
 	return (USBD_NORMAL_COMPLETION);
+}
+
+usbd_status
+usbd_reopen_default_pipe(struct usbd_device *dev)
+{
+	usbd_status err;
+
+	err = usbd_close_pipe(dev->default_pipe);
+	if (err)
+		return (err);
+	dev->default_pipe = NULL;
+	if (usbd_is_dying(dev))
+		return (USBD_IOERROR);
+	return (usbd_setup_pipe(dev, NULL, &dev->def_ep, USBD_DEFAULT_INTERVAL,
+	    &dev->default_pipe));
 }
 
 int
@@ -1295,6 +1320,7 @@ usbd_fill_deviceinfo(struct usbd_device *dev, struct usb_device_info *di)
 	struct usbd_port *p;
 	int i;
 
+	memset(di, 0, sizeof(*di));
 	di->udi_bus = dev->bus->usbctl->dv_unit;
 	di->udi_addr = dev->address;
 	strlcpy(di->udi_vendor, dev->vendor, sizeof(di->udi_vendor));
@@ -1313,16 +1339,10 @@ usbd_fill_deviceinfo(struct usbd_device *dev, struct usb_device_info *di)
 	di->udi_port = dev->powersrc ? dev->powersrc->portno : 0;
 
 	if (dev->subdevs != NULL) {
-		for (i = 0; dev->subdevs[i] && i < USB_MAX_DEVNAMES; i++) {
-			strncpy(di->udi_devnames[i],
+		for (i = 0; dev->subdevs[i] && i < USB_MAX_DEVNAMES; i++)
+			strlcpy(di->udi_devnames[i],
 			    dev->subdevs[i]->dv_xname, USB_MAX_DEVNAMELEN);
-			di->udi_devnames[i][USB_MAX_DEVNAMELEN-1] = '\0';
-		}
-	} else
-		i = 0;
-
-	for (/*i is set */; i < USB_MAX_DEVNAMES; i++)
-		di->udi_devnames[i][0] = 0; /* empty */
+	}
 
 	if (dev->hub) {
 		for (i = 0;
@@ -1332,13 +1352,10 @@ usbd_fill_deviceinfo(struct usbd_device *dev, struct usb_device_info *di)
 			    UGETW(p->status.wPortStatus);
 		}
 		di->udi_nports = dev->hub->nports;
-	} else
-		di->udi_nports = 0;
+	}
 
-	bzero(di->udi_serial, sizeof(di->udi_serial));
 	if (dev->serial != NULL)
-		strlcpy(di->udi_serial, dev->serial,
-		    sizeof(di->udi_serial));
+		strlcpy(di->udi_serial, dev->serial, sizeof(di->udi_serial));
 }
 
 int

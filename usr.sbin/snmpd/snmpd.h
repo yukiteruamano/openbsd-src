@@ -1,4 +1,4 @@
-/*	$OpenBSD: snmpd.h,v 1.123 2026/06/18 10:45:33 martijn Exp $	*/
+/*	$OpenBSD: snmpd.h,v 1.130 2026/11/06 10:32:04 martijn Exp $	*/
 
 /*
  * Copyright (c) 2007, 2008, 2012 Reyk Floeter <reyk@openbsd.org>
@@ -47,7 +47,8 @@
  */
 
 #define CONF_FILE		"/etc/snmpd.conf"
-#define SNMPD_BACKEND		"/usr/libexec/snmpd"                                                                                                                                                                                                                                                                        
+#define SNMPD_BACKEND		"/usr/libexec/snmpd"
+#define SNMPD_STORAGE		"/var/db/snmpd"
 #define SNMPD_USER		"_snmpd"
 #define SNMP_PORT		"161"
 #define SNMPTRAP_PORT		"162"
@@ -62,6 +63,7 @@
 #define SNMPD_MAXENGINEIDLEN	32
 #define SNMPD_MAXUSERNAMELEN	32
 #define SNMPD_MAXCONTEXNAMELEN	32
+#define SNMPD_MAXREPETITIONS	50
 
 #define SNMP_USM_MAXDIGESTLEN	48
 #define SNMP_USM_SALTLEN	8
@@ -92,7 +94,9 @@ enum imsg_type {
 	IMSG_CTL_PROCREADY,
 	IMSG_TRAP_EXEC,
 	IMSG_AX_FD,
-	IMSG_SENDFD_DONE
+	IMSG_SENDFD_DONE,
+	IMSG_STORAGE_ENGINE,
+	IMSG_STORAGE_DONE
 };
 
 struct imsgev {
@@ -114,6 +118,7 @@ struct imsgev {
 enum privsep_procid {
 	PROC_PARENT,	/* Parent process and application interface */
 	PROC_SNMPE,	/* SNMP engine */
+	PROC_STORAGE,
 	PROC_MAX
 };
 
@@ -192,6 +197,14 @@ struct engineid {
 	size_t			 length;
 };
 
+struct engine {
+	struct engineid		 id;
+	int32_t			 boots;
+	int32_t			 time;
+	struct timespec		 measure;
+	int			 msg_max_size;
+};
+
 #define MSG_HAS_AUTH(m)		(((m)->sm_flags & SNMP_MSGFLAG_AUTH) != 0)
 #define MSG_HAS_PRIV(m)		(((m)->sm_flags & SNMP_MSGFLAG_PRIV) != 0)
 #define MSG_SECLEVEL(m)		((m)->sm_flags & SNMP_MSGFLAG_SECMASK)
@@ -217,8 +230,6 @@ struct snmp_message {
 
 	u_int8_t		 sm_data[READ_BUF_SIZE];
 	size_t			 sm_datalen;
-
-	uint32_t		 sm_transactionid;
 
 	u_int			 sm_version;
 
@@ -255,11 +266,7 @@ struct snmp_message {
 
 	struct ber_element	*sm_varbind;
 	struct ber_element	*sm_varbindresp;
-
-	RB_ENTRY(snmp_message)	 sm_entry;
 };
-RB_HEAD(snmp_messages, snmp_message);
-extern struct snmp_messages snmp_messages;
 
 /* Defined in SNMPv2-MIB.txt (RFC 3418) */
 struct snmp_stats {
@@ -411,15 +418,15 @@ struct snmpd {
 	enum mib_oidfmt		 sc_oidfmt;
 
 	const char		*sc_confpath;
+	const char		*sc_storagepath;
 	struct addresslist	 sc_addresses;
 	struct axmasterlist	 sc_agentx_masters;
-	u_int32_t		 sc_engine_boots;
 
 	char			 sc_rdcommunity[SNMPD_MAXCOMMUNITYLEN];
 	char			 sc_rwcommunity[SNMPD_MAXCOMMUNITYLEN];
 	char			 sc_trcommunity[SNMPD_MAXCOMMUNITYLEN];
 
-	struct engineid		 sc_engineid;
+	struct engine		 sc_engine;
 
 	struct snmp_stats	 sc_stats;
 	struct snmp_system	 sc_system;
@@ -431,7 +438,6 @@ struct snmpd {
 	int			 sc_rtfilter;
 
 	int			 sc_min_seclevel;
-	int			 sc_traphandler;
 
 	struct privsep		 sc_ps;
 };
@@ -456,6 +462,10 @@ struct snmpd	*parse_config(const char *, u_int);
 int		 cmdline_symset(char *);
 
 /* engine.c */
+int		 engine_islocal(struct engine *);
+int		 engine_in_timewindow(struct engine *, int32_t, int32_t);
+int32_t		 engine_boots(struct engine *);
+int32_t		 engine_time(struct engine *);
 int		 engineid_cmp(struct engineid *, struct engineid *);
 
 /* snmpe.c */
@@ -463,8 +473,6 @@ void		 snmpe(struct privsep *, struct privsep_proc *);
 void		 snmpe_shutdown(void);
 void		 snmpe_dispatchmsg(struct snmp_message *);
 void		 snmpe_response(struct snmp_message *);
-int		 snmp_messagecmp(struct snmp_message *, struct snmp_message *);
-RB_PROTOTYPE(snmp_messages, snmp_message, sm_entry, snmp_messagecmp)
 
 /* trap.c */
 void		 trap_init(void);
@@ -479,7 +487,10 @@ void		 smi_debug_elements(struct ber_element *);
 
 /* snmpd.c */
 int		 snmpd_socket_af(struct sockaddr_storage *, int);
-u_long		 snmpd_engine_time(void);
+
+/* storage.c */
+void		 storage(struct privsep *, struct privsep_proc *);
+void		 storage_shutdown(void);
 
 /* usm.c */
 void		 usm_generate_keys(void);
@@ -498,7 +509,7 @@ const struct usmuser *usm_check_mincred(int, const char **);
 enum privsep_procid
 	    proc_getid(struct privsep_proc *, unsigned int, const char *);
 void	 proc_init(struct privsep *, struct privsep_proc *, unsigned int, int,
-	    int, char **, enum privsep_procid);
+	    char *, int, char **, enum privsep_procid);
 void	 proc_kill(struct privsep *);
 void	 proc_connect(struct privsep *, void (*connected)(struct privsep *));
 void	 proc_dispatch(int, short event, void *);
@@ -519,8 +530,8 @@ int	 proc_composev_imsg(struct privsep *, enum privsep_procid, int,
 	    u_int16_t, u_int32_t, int, const struct iovec *, int);
 int	 proc_composev(struct privsep *, enum privsep_procid,
 	    uint16_t, const struct iovec *, int);
-int	 proc_forward_imsg(struct privsep *, struct imsg *,
-	    enum privsep_procid, int);
+void	 proc_forward_imsg(struct privsep *, struct imsg *,
+	    enum privsep_procid);
 struct imsgbuf *
 	 proc_ibuf(struct privsep *, enum privsep_procid, int);
 struct imsgev *

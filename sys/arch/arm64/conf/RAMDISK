@@ -1,4 +1,4 @@
-# $OpenBSD: RAMDISK,v 1.241 2026/05/14 16:22:31 mglocker Exp $
+# $OpenBSD: RAMDISK,v 1.243 2026/12/02 12:13:28 mglocker Exp $
 
 machine		arm64
 maxusers	4
@@ -123,7 +123,7 @@ apldog*		at fdt? early 1
 apliic*		at fdt?
 iic*		at apliic?
 aplintc*	at fdt? early 1
-aplmbox*	at fdt?
+aplmbox*	at fdt? early 1
 aplns*		at fdt?			# Apple NVME Storage controllers
 nvme*		at aplns?
 aplpcie*	at fdt?
@@ -269,6 +269,7 @@ sdmmc*		at dwmshc?
 # Qualcomm SoCs
 qcaoss*		at fdt?
 qcdwusb*	at fdt?
+qcgeniqup*	at fdt?
 qcgpio*		at acpi?
 qcgpio*		at fdt? early 1
 qciic*		at acpi?

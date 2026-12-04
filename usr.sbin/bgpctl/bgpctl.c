@@ -1,4 +1,4 @@
-/*	$OpenBSD: bgpctl.c,v 1.322 2026/05/21 14:48:58 claudio Exp $ */
+/*	$OpenBSD: bgpctl.c,v 1.327 2026/10/26 14:06:11 claudio Exp $ */
 
 /*
  * Copyright (c) 2003 Henning Brauer <henning@openbsd.org>
@@ -427,8 +427,8 @@ main(int argc, char *argv[])
 
 	while (!done) {
 		while (!done) {
-			if ((n = imsg_get(imsgbuf, &imsg)) == -1)
-				err(1, "imsg_get error");
+			if ((n = imsgbuf_get(imsgbuf, &imsg)) == -1)
+				err(1, "imsgbuf_get error");
 			if (n == 0)
 				break;
 
@@ -462,7 +462,7 @@ main(int argc, char *argv[])
 int
 show(struct imsg *imsg, struct parse_result *res)
 {
-	struct peer		 p;
+	struct ctl_peer		 p;
 	struct ctl_timer	 t;
 	struct ctl_show_interface iface;
 	struct ctl_show_nexthop	 nh;
@@ -480,8 +480,8 @@ show(struct imsg *imsg, struct parse_result *res)
 	case IMSG_CTL_SHOW_NEIGHBOR:
 		if (output->neighbor == NULL)
 			break;
-		if (imsg_get_data(imsg, &p, sizeof(p)) == -1)
-			err(1, "imsg_get_data");
+		if (imsg_recv_ctl_peer(imsg, &p) == -1)
+			err(1, "imsg_recv_ctl_peer");
 		output->neighbor(&p, res);
 		break;
 	case IMSG_CTL_SHOW_TIMER:
@@ -1034,6 +1034,8 @@ fmt_community(uint16_t a, uint16_t v)
 			return "NO_PEER";
 		case COMMUNITY_BLACKHOLE:
 			return "BLACKHOLE";
+		case COMMUNITY_DOWNGRADE:
+			return "DOWNGRADE";
 		default:
 			break;
 		}
@@ -1149,7 +1151,6 @@ void
 network_bulk(struct parse_result *res)
 {
 	struct network_config net;
-	struct filter_set *s = NULL;
 	struct bgpd_addr h;
 	char *line = NULL;
 	size_t linesize = 0;
@@ -1158,7 +1159,7 @@ network_bulk(struct parse_result *res)
 	FILE *f;
 
 	if ((f = fdopen(STDIN_FILENO, "r")) == NULL)
-		err(1, "Failed to open stdin\n");
+		err(1, "Failed to open stdin");
 
 	while ((linelen = getline(&line, &linesize, f)) != -1) {
 		char *b, *buf = line;
@@ -1178,15 +1179,7 @@ network_bulk(struct parse_result *res)
 			if (res->action == NETWORK_BULK_ADD) {
 				imsg_compose(imsgbuf, IMSG_NETWORK_ADD,
 				    0, 0, -1, &net, sizeof(net));
-				/*
-				 * can't use send_filterset since that
-				 * would free the set.
-				 */
-				TAILQ_FOREACH(s, &res->set, entry) {
-					imsg_compose(imsgbuf,
-					    IMSG_FILTER_SET,
-					    0, 0, -1, s, sizeof(*s));
-				}
+				imsg_send_filterset(imsgbuf, &res->set);
 				imsg_compose(imsgbuf, IMSG_NETWORK_DONE,
 				    0, 0, -1, NULL, 0);
 			} else
@@ -1308,6 +1301,7 @@ network_mrt_dump(struct mrt_rib *mr, struct mrt_peer *mp, void *arg)
 {
 	struct ctl_show_rib		 ctl;
 	struct network_config		 net;
+	struct filter_set_head		 set = TAILQ_HEAD_INITIALIZER(set);
 	struct ctl_show_rib_request	*req = arg;
 	struct mrt_rib_entry		*mre;
 	struct ibuf			*msg;
@@ -1367,6 +1361,7 @@ network_mrt_dump(struct mrt_rib *mr, struct mrt_peer *mp, void *arg)
 
 		imsg_compose(imsgbuf, IMSG_NETWORK_ADD, 0, 0, -1,
 		    &net, sizeof(net));
+		imsg_send_filterset(imsgbuf, &set);
 		if ((msg = imsg_create(imsgbuf, IMSG_NETWORK_ASPATH,
 		    0, 0, sizeof(ctl) + mre->aspath_len)) == NULL)
 			errx(1, "imsg_create failure");

@@ -1,4 +1,4 @@
-/*	$OpenBSD: ip6_var.h,v 1.129 2025/12/31 04:10:00 jsg Exp $	*/
+/*	$OpenBSD: ip6_var.h,v 1.133 2026/11/25 21:01:18 bluhm Exp $	*/
 /*	$KAME: ip6_var.h,v 1.33 2000/06/11 14:59:20 jinmei Exp $	*/
 
 /*
@@ -69,9 +69,9 @@ struct	ip6stat {
 	u_int64_t ip6s_tooshort;	/* packet too short */
 	u_int64_t ip6s_toosmall;	/* not enough data */
 	u_int64_t ip6s_fragments;	/* fragments received */
-	u_int64_t ip6s_fragdropped;	/* frags dropped(dups, out of space) */
-	u_int64_t ip6s_fragtimeout;	/* fragments timed out */
-	u_int64_t ip6s_fragoverflow;	/* fragments that exceeded limit */
+	u_int64_t ip6s_fragdropped;	/* frags dropped (ECN) */
+	u_int64_t ip6s_fragtimeout;	/* reassembly of fragments timed out */
+	u_int64_t ip6s_fragoverflow;	/* frags dropped by queue limit */
 	u_int64_t ip6s_forward;		/* packets forwarded */
 	u_int64_t ip6s_cantforward;	/* packets rcvd for unreachable dest */
 	u_int64_t ip6s_redirectsent;	/* packets forwarded on same net */
@@ -124,6 +124,9 @@ struct	ip6stat {
 	u_int64_t ip6s_rtcachemiss;	/* route cache with new destination */
 	u_int64_t ip6s_wrongif;		/* packet received on wrong interface */
 	u_int64_t ip6s_idropped;	/* lost input due to nobufs, etc. */
+	u_int64_t ip6s_fragnomem;	/* frags dropped for lack of memory */
+	u_int64_t ip6s_fragfail;	/* fragmented packets dropped */
+	u_int64_t ip6s_atomicfrags;	/* atomic fragments received */
 };
 
 #ifdef _KERNEL
@@ -138,6 +141,7 @@ struct	ip6q {
 	struct in6_addr	ip6q_src, ip6q_dst;
 	int		ip6q_unfrglen;	/* len of unfragmentable part */
 	int		ip6q_nfrag;	/* # of fragments */
+	u_int		ip6q_rdomain;	/* routing domain for reassembly */
 	u_int32_t	ip6q_ident;	/* fragment identification */
 	u_int8_t	ip6q_nxt;	/* ip6f_nxt in first fragment */
 	u_int8_t	ip6q_ecn;
@@ -164,15 +168,7 @@ struct	ip6_moptions {
  * Control options for outgoing packets
  */
 
-/* Routing header related info */
-struct	ip6po_rhinfo {
-	struct	ip6_rthdr *ip6po_rhi_rthdr; /* Routing header */
-	struct	route ip6po_rhi_route; /* Route to the 1st hop */
-};
-#define ip6po_rthdr	ip6po_rhinfo.ip6po_rhi_rthdr
-#define ip6po_route	ip6po_rhinfo.ip6po_rhi_route
-
-struct	ip6_pktopts {
+struct ip6_pktopts {
 	/* Hoplimit for outgoing packets */
 	int	ip6po_hlim;
 
@@ -184,9 +180,6 @@ struct	ip6_pktopts {
 
 	/* Destination options header (before a routing header) */
 	struct	ip6_dest *ip6po_dest1;
-
-	/* Routing header related info. */
-	struct	ip6po_rhinfo ip6po_rhinfo;
 
 	/* Destination options header (after a routing header) */
 	struct	ip6_dest *ip6po_dest2;
@@ -247,6 +240,9 @@ enum ip6stat_counters {
 	ip6s_rtcachemiss,
 	ip6s_wrongif,
 	ip6s_idropped,
+	ip6s_fragnomem,
+	ip6s_fragfail,
+	ip6s_atomicfrags,
 
 	ip6s_ncounters,
 };
@@ -310,6 +306,7 @@ int	ip6_unknown_opt(struct mbuf **, u_int8_t *, int);
 int	ip6_get_prevhdr(struct mbuf *, int);
 int	ip6_nexthdr(struct mbuf *, int, int, int *);
 int	ip6_lasthdr(struct mbuf *, int, int, int *);
+int	ip6_mrouter_active(u_int);
 int	ip6_mforward(struct ip6_hdr *, struct ifnet *, struct mbuf *, int);
 int	ip6_process_hopopts(struct mbuf **, u_int8_t *, int, u_int32_t *,
 	     u_int32_t *);
@@ -371,7 +368,7 @@ struct tdb;
 int	ip6_output_ipsec_lookup(struct mbuf *, const struct ipsec_level *,
 	    struct tdb **);
 int	ip6_output_ipsec_send(struct tdb *, struct mbuf *, struct route *,
-	    u_int, int, int);
+	    u_int, int);
 #endif /* IPSEC */
 
 #endif /* _KERNEL */

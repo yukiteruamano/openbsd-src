@@ -1,4 +1,4 @@
-/* $OpenBSD: fuse_vfsops.c,v 1.50 2026/06/17 13:29:01 helg Exp $ */
+/* $OpenBSD: fuse_vfsops.c,v 1.53 2026/07/10 14:43:48 helg Exp $ */
 /*
  * Copyright (c) 2012-2013 Sylvestre Gallon <ccna.syl@gmail.com>
  *
@@ -172,7 +172,7 @@ fusefs_unmount(struct mount *mp, int mntflags, struct proc *p)
 		error = fb_queue(fmp->dev, fbuf);
 
 		if (error)
-			printf("fusefs: error %d on destroy\n", error);
+			DPRINTF("error %d on destroy\n", error);
 
 		fb_delete(fbuf);
 	}
@@ -296,7 +296,7 @@ retry:
 	/*
 	 * check if vnode is in hash.
 	 */
-	if ((*vpp = fuse_ihashget(fmp->dev, ino)) != NULL) {
+	if ((*vpp = fuse_ihashget(fmp, ino)) != NULL) {
 		VTOI(*vpp)->nlookup++;
 		return (0);
 	}
@@ -305,7 +305,7 @@ retry:
 	 * if not create it
 	 */
 	if ((error = getnewvnode(VT_FUSEFS, mp, &fusefs_vops, &nvp)) != 0) {
-		printf("fusefs: getnewvnode error\n");
+		DPRINTF("getnewvnode error: %d\n", error);
 		*vpp = NULL;
 		return (error);
 	}
@@ -315,7 +315,7 @@ retry:
 	    RWL_DUPOK | RWL_IS_VNODE);
 	nvp->v_data = ip;
 	ip->i_vnode = nvp;
-	ip->i_dev = fmp->dev;
+	ip->i_fmp = fmp;
 	ip->i_number = ino;
 	ip->nlookup = 1;
 
@@ -331,8 +331,6 @@ retry:
 
 		return (error);
 	}
-
-	ip->i_ump = fmp;
 
 	if (ino == FUSE_ROOT_ID)
 		nvp->v_flag |= VROOT;

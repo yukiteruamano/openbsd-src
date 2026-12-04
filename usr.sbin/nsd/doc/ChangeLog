@@ -1,3 +1,333 @@
+12 October 2026: Willem
+	- Merge #527: Eliminate excess error message in XoT transfer
+	  Thanks Ferran Tufan
+	- Merge #515: The UNECE and ISO RR types
+
+12 October 2026: Wouter
+	- Fix #526 from jpmens: Fix typo in nsd.conf.5.in
+
+9 October 2026: Wouter
+	- Fix #523: systemd support is incomplete. Implements
+	  Type=notify-reload with systemctl reload nsd support.
+
+2 October 2026: Willem
+	- A catalog-group-pattern option to limit the patterns from which
+	  catalog consumer member zones may be configured by using the group
+	  property.
+	  Thanks to Qifan Zhang, Palo Alto Networks, for the suggestion.
+	- Fix to deny CAA RRs from primaries with an empty tag.
+	  Thanks Qifan Zhang, Palo Alto Networks, for the report.
+
+30 September 2026: Willem
+	- Fix to compare the dname variant of an AMTRELAY relay and IPSECKEY
+	  gateway RDATA field case insensitively when they are removed by way
+	  of IXFR.
+	  Thanks to Qifan Zhang, Palo Alto Networks, for the report.
+
+26 September 2026: Willem
+	- Fix to not crash when more than one group property is parsed from a
+	  consumer catalog member zone, with only one of them valid.
+	  Thanks to Yuxiao Wu, Yunyi Zhang, Baojun Liu, and Haixin Duan
+	  from Tsinghua University, for the report and suggested fix.
+	- Fix that when printing rdata, fixed sized writes will not overflow
+	  the buffer.
+	  Thanks to Yuxiao Wu, Yunyi Zhang, Baojun Liu, and Haixin Duan
+	  from Tsinghua University, for the report and suggested fix.
+
+22 September 2026: Willem
+	- Fix to not wrap the rdlength variable for SVCB RRs with an rdlength
+	  larger than 65528 (and a short TargetName rdata field, like .).
+	  Thanks to Zanya <tea915656@gmail.com> for the report.
+
+16 September 2026: Willem
+	- A report-channel config option to return a Report-Channel EDNS option
+	  in responses
+
+10 September 2026: Willem
+	- Merge #511: Fix to retry a catalog consumer zone over AXFR if IXFR
+	  failed to apply
+
+9 September 2026: Wouter
+	- Fix #510: Missing NSEC3 records for next-closer in case of
+	  ENT, NSEC3 and opt-out.
+
+3 September 2026: Willem
+	- Fix handling malformed SOA records with a short rdata content with
+	  incremental transfers. Thanks to Tristan Madani for the report.
+
+3 September 2026: Wouter
+	- Fix makedist.sh to omit .cirrus.yml ci integration.
+
+2 September 2026: Willem
+	- Continue with 4.15.3 for development
+
+28 August 2026: Willem
+	- Fix client certificate checking by linking the tls-auth-name
+	  requirement on an access control list item, to the other requirements
+	  (IP address and/or TSIG key) on the same list item.
+	  Thanks to voguemerry for the report
+
+24 August 2026: Willem
+	- Merge #502: An `udp-padding-port` configuration file option to enable
+	  responding to the padding option on UDP, but on specific ports only.
+	  This is convenient for setups where NSD is behind a frontend handling
+	  the DNS over TLS.
+	- `--enable-multiple-catalog-zones` option to configure to enable
+	  experimental support for multiple catalog consumer zones.
+
+19 August 2026: Willem
+	- Continue with 4.15.2 for development
+
+17 August 2026: Willem
+	- Fix for CVE-2026-18664: IP range access control restrictions are
+	  bypassed for some unintended IP.
+	  Thanks to Qifan Zhang, Palo Alto Networks for the report
+	  https://www.nlnetlabs.nl/downloads/nsd/CVE-2026-18664.txt
+	- Fix for CVE-2026-18916: Any remote client can denial TCP service by
+	  throttling the TCP receive window (down to 1).
+	  Thanks to Qifan Zhang, Palo Alto Networks for the report
+	  https://www.nlnetlabs.nl/downloads/nsd/CVE-2026-18916.txt
+	- Fix for CVE-2026-19401: Any remote client can denial UDP service by
+	  sending a specifically crafted query with multiple DNS Cookie options.
+	  Thanks to Qifan Zhang, Palo Alto Networks for the report
+	  https://www.nlnetlabs.nl/downloads/nsd/CVE-2026-19401.txt
+	- Fix for CVE-2026-19538: Anyone with access to the proxy protocol port
+	  over TCP or TLS can bypass BLOCKED access control items.
+	  Thanks to Qifan Zhang, Palo Alto Networks for the report
+	  https://www.nlnetlabs.nl/downloads/nsd/CVE-2026-19538.txt
+
+14 August 2026: Willem
+	- Fix to ignore NSEC3 records with malformed owner name. In depth fix
+	  to clear key for NSEC3 tree collisions. And a fix to limit the
+	  reenactment of failed reloads, that ordinarily marks transfers as
+	  corrupt, so that for crashes it waits with that zone for retry. This
+	  allows other zones to update in the meantime.
+	  Thanks to Qifan Zhang, Palo Alto Networks, for the report.
+	- Fix nsd-control reconfig so that change of a secondary zone while it
+	  is on the udp or tcp waiting list does not crash after that.
+	  Thanks to Qifan Zhang, Palo Alto Networks, for the report.
+	- Fix to reset the length of the incoming packet buffer after a failed
+	  PROXYv2 header on UDP. It can cause an assertion failure on the next
+	  packet.
+	  Thanks to Qifan Zhang, Palo Alto Networks, for the report.
+	- Fix XoT transfer authentication to not fall back to the common name
+	  if a DNS name is present in the certificate. This fixes the RFC6125
+	  conformance.
+	  Thanks to Qifan Zhang, Palo Alto Networks, for the report.
+	- Fix dnstap over TLS certificate check for reconnection. Also clean up
+	  file descriptor and SSL state on connection failures.
+	  Thanks to Qifan Zhang, Palo Alto Networks, for the report.
+
+3 August 2026: Willem
+	- An `allow-proxy` configuration file option to specify allow access
+	  control list for the PROXYv2 protocol port.
+	  Thanks to Qifan Zhang, Palo Alto Networks, for the suggestion.
+	- Fix to prevent a configured primary from hampering loading its own
+	  zone by providing a transfer with the OPT RR in the answer section
+	  and the UDP Payload size (i.e. class) of the OPT RR set to something
+	  else than 1 (IN).
+	  Thanks to Qifan Zhang, Palo Alto Networks, for the report.
+
+29 July 2026: Wouter
+	- Fix that when DNAME is limited due to the maximum CNAME chain
+	  length, it copies the final DNAME with its CNAME into the
+	  packet. Also fix unit test for limit on CNAME chain length.
+
+16 July 2026: Willem
+	- Merge #500: Support for the "oots" SVCB Service Parameter Key
+
+15 July 2026: Willem
+	- Merge #498: Support for the HHIT and BRID RR types
+	- Merge #499: Support for the "docpath" and "pvd"
+	  SVCB Service Parameter Keys
+
+14 July 2026: Willem
+	- Fix that IXFR queries with overly large SOA records do not cause an
+	  assertion failure in the server child process. The malformed SOA
+	  record is rejected with FORMERR.
+	  Thanks to Qifan Zhang, Palo Alto Networks, for the report.
+	- Fix that notify ahead of the zone serial does not cause perpetual
+	  retransfer. After one round, and after another retry, it gives up,
+	  and forgets the notified serial number. This allows the primary a
+	  moment to retrieve the new zone version.
+	  Thanks to Qifan Zhang, Palo Alto Networks, for the report.
+	- Fix that AXFR out for a zone with an oversize record does not loop.
+	  Thanks to Qifan Zhang, Palo Alto Networks, for the report.
+	- Fix that IXFR out for a zone with an oversize record does not loop.
+	  Thanks to Qifan Zhang, Palo Alto Networks, for the report.
+	- Fix serve childs crashing when queried for a very long CNAME chain
+	  on ASAN builds. The maximum CNAME chain in responses is set to 18.
+	  The value can be configured with the --with-max-cname-chain=number
+	  option to configure.
+	  Thanks to Qifan Zhang, Palo Alto Networks, for the report.
+	- Fix to have failed zone transfers retry after a time, instead of in a
+	  loop, for transfers with failed contents.
+	  Thanks to Qifan Zhang, Palo Alto Networks, for the report.
+	- Fix that an increase verbosity level is needed to warn about unfound
+	  RRs to be deleted (from IXFR). Verbosity 2 for unfound RRsets and
+	  unfound RDATA. Verbosity 3 to log which RR in the existing set does
+	  not match.
+	  Thanks to Qifan Zhang, Palo Alto Networks, for the report.
+	- Fix to ignore NSEC3s with wrong non-base32hex chars in owner label.
+	  Thanks to Qifan Zhang, Palo Alto Networks, for the report.
+	- Fix Y2038 bug, where the server process would fail with undefined
+	  behaviour, if it was built with address sanitizer undefined checks
+	  enabled, for the timestamp in EDNS cookies.
+	  Thanks to Qifan Zhang, Palo Alto Networks, for the report.
+	- Fix to not let `nsd-control zonestatus` crash the xfrd processes
+	  when configured with multiple catalog consumers.
+	  Thanks to Qifan Zhang, Palo Alto Networks, for the report.
+
+13 July 2026: Wouter
+	- Merge #496 from maertsen: Fix allow-query syntax in catalog
+	  documentation.
+
+8 July 2026: Willem
+	- Merge #494: RFC 7830 EDNS0 padding option support with DoT
+	  With padding suggestions from RFC 8467 for responses
+	  Thanks kdrenard for the suggestion
+
+7 July 2026: Willem
+	- Merge the NSD 4.15.0 release into master.
+	- Continue with 4.15.1 for development
+
+7 July 2026: Wouter
+	- (part of 4.15.1):
+	- Merge #495 from ruuda: Include inttypes.h from metrics.c.
+
+29 June 2026: Jannik
+	- Merge #483 from ruuda: Improve Prometheus metrics: Move zonestats from
+	  metric name to label
+
+2g June 2026: Willem
+	- Fix nsd-control assoc_tsig, if that interrupts a zone transfer in
+	  progress, to not crash. It restarts the transfer from the primary.
+	  Thanks to Qifan Zhang, Palo Alto Networks, for the report.
+	- Fix nsd-control del_tsig, if that interrupts a zone transfer in
+	  progress, to not crash. It does not delete the key, if in use.
+	  Thanks to Qifan Zhang, Palo Alto Networks, for the report.
+	- Fix catalog producer zone with long name, so that it does not crash
+	  on that. Thanks to Qifan Zhang, Palo Alto Networks, for the report.
+	- Fix catalog consumer zone with long name for member unique label that
+	  is long, so that it does not crash on that.
+	  Thanks to Qifan Zhang, Palo Alto Networks, for the report.
+	- Fix that non-IN-class records cause a zone transfer to be rejected.
+	  Also such records are not added from a transfer. This stops an
+	  assertion failure.
+	  Thanks to Qifan Zhang, Palo Alto Networks, for the report.
+	- Fix to disallow a SOA record in the middle of an AXFR. This stops an
+	  assertion failure.
+	  Thanks to Qifan Zhang, Palo Alto Networks, for the report.
+	- Fix to set zone is_secure to false when IXFR removes RRSIG DNSKEY.
+	  This stops an assertion failure. Also fix soa and ns rrset change in
+	  IXFR when packed rrsets are disabled.
+	  Thanks to Qifan Zhang, Palo Alto Networks, for the report.
+	- Fix to handle NSEC3 zones without space for hashes. Zones with a apex
+	  domain name length >= 223 bytes, that have a NSEC3PARAM must not be
+	  prehashed, since the hashed owner name would not fit.
+	  Thanks Qifan Zhang, Palo Alto Networks, for the report
+	- Fix to add hardening to zone_ixfr_remove_oldest, for IXFR processing.
+	  Thanks to Qifan Zhang, Palo Alto Networks, for the report.
+	- Fix for xfrd crash with too short response to a UDP SOA query
+	  Only for release builds and only when configured for XFR over UDP
+	  Thanks to Qifan Zhang, Palo Alto Networks, for the report.
+	- Fix that out-of-zone records are skipped from zone transfers.
+	  Otherwise such records could stick around after zone deletion and
+	  cause failures for DS queries.
+	  Thanks to Qifan Zhang, Palo Alto Networks, for the report.
+
+25 June 2026: Willem
+	- Merge the NSD version 4.14.3 security release branch into master.
+	- Continue with 4.14.4 for development
+
+24 June 2026: Willem
+	- Fix for CVE-2026-12244: A specially crafted SVCB RR can cause a heap
+	  overflow of up to 65509 attacker controlled bytes.
+	  Thanks to Qifan Zhang, Palo Alto Networks for the report
+	  https://www.nlnetlabs.nl/downloads/nsd/CVE-2026-12244.txt
+	- Fix for CVE-2026-12245: If NSD is configured with DNS over TLS, a
+	  client that performs a TLS action, closing the connection early,
+	  causes a crash and restart of the server process. An attacker can
+	  keep all children in a crash-restart loop denying DoT service.
+	  Thanks to Qifan Zhang, Palo Alto Networks for the report.
+	  https://www.nlnetlabs.nl/downloads/nsd/CVE-2026-12245.txt
+	- Fix for CVE-2026-12246: The RR type APL rdata address, if too large,
+	  causes out of bounds write on the stack, when the zonefile is written
+	  out. Thanks to Qifan Zhang from Palo Alto Networks, Haruki Oyama from
+	  Waseda University and zhangph for the report.
+	  https://www.nlnetlabs.nl/downloads/nsd/CVE-2026-12246.txt
+	- Fix for CVE-2026-12490: Secondaries authenticated by a client
+	  certificate to transfer a zone over TLS, can bypass verification by
+	  transferring over TCP.
+	  Thanks to Qifan Zhang, Palo Alto Networks for the report.
+	  https://www.nlnetlabs.nl/downloads/nsd/CVE-2026-12490.txt
+
+22 Jun 2026: Willem
+	- More robust removing of RRs from an IXFR processing.
+	  Thanks zhangph for reporting this issue
+
+22 Jun 2026: Wouter
+	- Fix unit test for stopmany for process role logs.
+
+22 Jun 2026: Willem
+	- Fix that wrong buffer position in IXFR for the first SOA causes the
+	  storage to retrieve wrong information. Later data would overwrite it
+	  so it did not cause observable trouble. Thanks to Tristan Madani
+	  (@TristanInSec) from Talence Security for the report.
+
+22 Jun 2026: Willem
+	- Fix notify and zone transfer processing for malformed SOA records,
+	  with a short rdata content. It stops an assertion failure. Thanks to
+	  Tristan Madani (@TristanInSec) from Talence Security for the report.
+
+19 Jun 2026: Wouter
+	- Fix to update github ci actions/checkout to v7.
+
+18 Jun 2026: Willem
+	- Fix overflow for NSEC3 zones with 255-octet name
+	  Thanks to Haruki Oyama (Waseda University) for the report, and
+	  Qifan Zhang, Palo Alto Networks, for also reporting this issue.
+
+15 Jun 2026: Willem
+	- Fix print of NXT RR without bitmap
+	  Thanks to Qifan Zhang, Palo Alto Networks, for the report.
+
+15 Jun 2026: Willem
+	- Fix to not fail on NSEC3 records with a bad owner name.
+	  Thanks to Qifan Zhang, Palo Alto Networks, for the report.
+
+15 Jun 2026: Willem
+	- Fix print of malformed HIP records.
+	  Thanks to Qifan Zhang, Palo Alto Networks, for the report, and
+	  Haruki Oyama (Waseda University) for also reporting this issue.
+
+15 Jun 2026: Willem
+	- Fix notify relay ipc to check for large size.
+	  This stops desync of the internal notify pipe.
+	  Thanks to Qifan Zhang, Palo Alto Networks for the report.
+
+15 Jun 2026: Willem
+	- Fix PROXYv2 header read and consume, it checks the header size.
+	  Thanks to Qifan Zhang, Palo Alto Networks for the report.
+
+12 May 2026: Jannik
+	- Merge #484 from orlitzky: OpenRC: fix network deps and support both
+	  supervisors
+
+24 April 2026: Jannik
+	- Merge #481 from jaredmauch: Fix pedantic/CodeQL warning in sources
+
+14 April 2026: Jannik
+	- Fix XDP cleanup code being executed even if xdp is not configured
+
+25 March 2026: Wouter
+	- Fix #478: Feature request: reduce syslog noise from frequent
+	  read-only control commands (e.g. stats_noreset). It logs the
+	  verbosity command always, and others at 2 and higher.
+
+19 March 2026: Jannik
+	- Continue with 4.14.3 for development
+
 11 March 2026: Wouter
 	- Fix in IXFR processing, to commit the collected RRs before
 	  deletions.

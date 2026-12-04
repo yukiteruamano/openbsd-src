@@ -1,4 +1,4 @@
-/*	$OpenBSD: uvm_km.h,v 1.15 2017/05/11 00:42:05 dlg Exp $	*/
+/*	$OpenBSD: uvm_km.h,v 1.17 2026/12/02 12:54:32 kettenis Exp $	*/
 /*	$NetBSD: uvm_km.h,v 1.9 1999/06/21 17:25:11 thorpej Exp $	*/
 
 /*

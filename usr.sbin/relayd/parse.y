@@ -1,4 +1,4 @@
-/*	$OpenBSD: parse.y,v 1.265 2026/05/31 12:44:06 rsadowski Exp $	*/
+/*	$OpenBSD: parse.y,v 1.275 2026/11/22 19:10:10 rsadowski Exp $	*/
 
 /*
  * Copyright (c) 2007 - 2014 Reyk Floeter <reyk@openbsd.org>
@@ -143,6 +143,15 @@ struct relay	*relay_inherit(struct relay *, struct relay *);
 int		 getservice(char *);
 int		 is_if_in_group(const char *, const char *);
 static struct keyname *proto_keyname(char *);
+static int	 rule_kv_uniq_check(struct relay_rule *, enum key_type,
+		    const char *);
+static int	 rule_kv_sanity_check(enum key_type, enum key_option,
+		    u_int16_t, u_int16_t);
+static void 	 rule_kv_setvalue(struct kv *, enum key_type, const char *,
+		    u_int16_t);
+static u_int16_t rule_kv_key_flag(enum key_type, const char *, u_int16_t);
+static u_int16_t rule_kv_val_flag(enum key_type, u_int16_t);
+static int	 rule_kv_keyword_check(struct relay_rule *);
 
 typedef struct {
 	union {
@@ -166,32 +175,49 @@ typedef struct {
 			enum digest_type type;
 			char		*digest;
 		}			 digest;
+		struct {
+			char		*string;
+			u_int16_t	 matching;
+		}			 matchval;
 	} v;
 	int lineno;
 } YYSTYPE;
 
 %}
 
-%token	AGENTX APPEND BACKLOG BACKUP BINARY BUFFER CA CACHE SET CHECK CIPHERS
-%token	CODE COOKIE DEMOTE DIGEST DISABLE ERROR EXPECT PASS BLOCK EXTERNAL
-%token	FILENAME FORWARD FROM HASH HEADER HEADERLEN HOST HTTP ICMP INCLUDE INET
-%token	INET6 INTERFACE INTERVAL IP KEYPAIR LABEL LISTEN VALUE LOADBALANCE LOG
-%token	LOOKUP METHOD MODE NAT NO DESTINATION NODELAY NOTHING OCSP ON PARENT
-%token	PATH PFTAG PORT PREFORK PRIORITY PROTO QUERYSTR REAL REDIRECT RELAY
-%token	REMOVE REQUEST RESPONSE RETRY QUICK RETURN ROUNDROBIN ROUTE SACK SCRIPT
-%token	SEND SESSION SOCKET SPLICE STICKYADDR STRIP STYLE TABLE TAG TAGGED TCP
-%token	TIMEOUT TLS TO ROUTER RTLABEL TRANSPARENT URL WITH TTL RTABLE
-%token	MATCH PARAMS RANDOM LEASTSTATES SRCHASH KEY CERTIFICATE PASSWORD ECDHE
-%token	EDH TICKETS CONNECTION CONNECTIONS CONTEXT ERRORS STATE CHANGES CHECKS
-%token	WEBSOCKETS PFLOG CLIENT PROXYPROTO V1 V2
+%token	AGENTX APPEND
+%token	BACKLOG BINARY BLOCK BUFFER BRIEF
+%token	CA CACHE CERTIFICATE CHANGES CHECK CHECKS CIPHERS CLIENT CODE
+%token	CONNECTION CONNECTIONS CONTEXT COOKIE
+%token	DEMOTE DESTINATION DIGEST DISABLE
+%token	ECDHE EDH ERROR ERRORS EXPECT EXTERNAL
+%token	FILENAME FORWARD FROM
+%token	GLOB
+%token	HASH HEADER HEADERLEN HOST HTTP
+%token	ICMP IGNORECASE INCLUDE INET INET6 INTERFACE INTERVAL IP
+%token	KEY KEYPAIR
+%token	LABEL LEASTSTATES LISTEN LOADBALANCE LOG LOOKUP
+%token	MATCH METHOD MODE NAT NO NODELAY NOTHING
+%token	OCSP ON
+%token	PARAMS PARENT PASS PASSWORD PATH PATTERN PFLOG PFTAG PORT PREFORK
+%token	PRIORITY PROTO PROXYPROTO
+%token	QUERYSTR QUICK
+%token	RANDOM REAL REDIRECT RELAY REMOVE REQUEST RESPONSE RETRY RETURN
+%token	ROUNDROBIN ROUTE ROUTER RTABLE RTLABEL
+%token	SACK SCRIPT SEND SESSION SET SOCKET SPLICE SRCHASH STATE STICKYADDR
+%token	STRIP STYLE
+%token	TABLE TAG TAGGED TCP TICKETS TIMEOUT TLS TO TRANSPARENT TTL
+%token	URL
+%token	V1 V2 VALUE VERBOSE LEVEL
+%token	WEBSOCKETS WITH
 %token	<v.string>	STRING
 %token  <v.number>	NUMBER
-%type	<v.string>	context hostname interface table value path
-%type	<v.number>	http_type loglevel quick
+%type	<v.string>	context hostname interface table path
+%type	<v.number>	http_type logopt loglevel quick
 %type	<v.number>	dstmode flag forwardmode retry
 %type	<v.number>	opttls opttlsclient optproxyproto
 %type	<v.number>	redirect_proto relay_proto match pflog
-%type	<v.number>	action ruleaf key_option
+%type	<v.number>	action actionlog ruleaf key_option optpattern
 %type	<v.port>	port
 %type	<v.host>	host
 %type	<v.addr>	address rulesrc ruledst addrprefix
@@ -200,6 +226,7 @@ typedef struct {
 %type	<v.table>	tablespec
 %type	<v.dir>		dir
 %type	<v.key>		hashkey
+%type	<v.matchval>	value
 
 %%
 
@@ -404,13 +431,16 @@ sendbinbuf	: NOTHING		{
 		;
 
 main		: INTERVAL NUMBER	{
-			if ((conf->sc_conf.interval.tv_sec = $2) < 0) {
+			if ((conf->sc_conf.interval.tv_sec = $2) <= 0) {
 				yyerror("invalid interval: %lld", $2);
 				YYERROR;
 			}
 		}
-		| LOG loglevel		{
+		| LOG logopt		{
 			conf->sc_conf.opts |= $2;
+		}
+		| LOG loglevel		{
+			conf->sc_conf.loglevel = $2;
 		}
 		| TIMEOUT timeout	{
 			bcopy(&$2, &conf->sc_conf.timeout,
@@ -463,11 +493,41 @@ path		: /* nothing */		{ $$ = NULL; }
 context		: /* nothing */		{ $$ = NULL; }
 		| CONTEXT STRING	{ $$ = $2; }
 
-loglevel	: STATE CHANGES		{ $$ = RELAYD_OPT_LOGUPDATE; }
-		| HOST CHECKS		{ $$ = RELAYD_OPT_LOGHOSTCHECK; }
-		| CONNECTION		{ $$ = (RELAYD_OPT_LOGCON |
-						RELAYD_OPT_LOGCONERR); }
-		| CONNECTION ERRORS	{ $$ = RELAYD_OPT_LOGCONERR; }
+logopt		: STATE CHANGES		{ $$ = RELAYD_OPT_LOG_STATE_CHANGE; }
+		| HOST CHECKS		{ $$ = RELAYD_OPT_LOG_HOST_CHECKS; }
+		| CONNECTION		{ $$ = (RELAYD_OPT_LOG_CONN |
+						RELAYD_OPT_LOG_CONN_ERR); }
+		| CONNECTION ERRORS	{ $$ = RELAYD_OPT_LOG_CONN_ERR; }
+		;
+
+loglevel	: LEVEL STRING		{
+			if (strcmp($2, "warn") == 0)
+				$$ = LOGLVL_WARN;
+			else if (strcmp($2, "info") == 0)
+				$$ = LOGLVL_INFO;
+			else if (strcmp($2, "debug") == 0)
+				$$ = LOGLVL_DEBUG;
+			else {
+				yyerror("unknown log level: %s", $2);
+				free($2);
+				YYERROR;
+			}
+			free($2);
+		}
+		| LEVEL VERBOSE		{
+			if (loadcfg)
+				log_warnx("%s:%d: \"log level verbose\" is "
+				    "deprecated, using \"log level debug\"",
+				    file->name, file->lineno);
+			$$ = LOGLVL_DEBUG;
+		}
+		| LEVEL BRIEF		{
+			if (loadcfg)
+				log_warnx("%s:%d: \"log level brief\" is "
+				    "deprecated, using \"log level info\"",
+				    file->name, file->lineno);
+			$$ = LOGLVL_INFO;
+		}
 		;
 
 rdr		: REDIRECT STRING	{
@@ -1179,7 +1239,7 @@ httpflags_l	: httpflags comma httpflags_l
 		;
 
 httpflags	: HEADERLEN NUMBER	{
-			if ($2 < 0 || $2 > RELAY_MAXHEADERLENGTH) {
+			if ($2 <= 0 || $2 > RELAY_MAXHEADERLENGTH) {
 				yyerror("invalid headerlen: %lld", $2);
 				YYERROR;
 			}
@@ -1208,13 +1268,13 @@ tcpflags	: SACK			{ proto->tcpflags |= TCPFLAG_SACK; }
 		}
 		| SOCKET BUFFER NUMBER	{
 			proto->tcpflags |= TCPFLAG_BUFSIZ;
-			if ((proto->tcpbufsiz = $3) < 0) {
+			if ((proto->tcpbufsiz = $3) <= 0) {
 				yyerror("invalid socket buffer size: %lld", $3);
 				YYERROR;
 			}
 		}
 		| IP STRING NUMBER	{
-			if ($3 < 0) {
+			if ($3 < 0 || $3 > 255) {
 				yyerror("invalid ttl: %lld", $3);
 				free($2);
 				YYERROR;
@@ -1473,19 +1533,24 @@ flag		: STRING			{
 		}
 		;
 
-filterrule	: action dir quick ruleaf rulesrc ruledst {
+filterrule	: action actionlog dir quick ruleaf rulesrc ruledst {
+			if ($2 && $1 == RULE_ACTION_MATCH) {
+				yyerror("log is only supported for pass "
+					"and block");
+				YYERROR;
+			}
 			if ((rule = calloc(1, sizeof(*rule))) == NULL)
 				fatal("out of memory");
 
 			rule->rule_action = $1;
 			rule->rule_proto = proto->type;
-			rule->rule_dir = $2;
-			rule->rule_flags |= $3;
-			rule->rule_af = $4;
-			rule->rule_src.addr = $5.ss;
-			rule->rule_src.addr_mask = $5.prefixlen;
-			rule->rule_dst.addr = $6.ss;
-			rule->rule_dst.addr_mask = $6.prefixlen;
+			rule->rule_dir = $3;
+			rule->rule_flags |= $2 | $4;
+			rule->rule_af = $5;
+			rule->rule_src.addr = $6.ss;
+			rule->rule_src.addr_mask = $6.prefixlen;
+			rule->rule_dst.addr = $7.ss;
+			rule->rule_dst.addr_mask = $7.prefixlen;
 
 			if (RELAY_AF_NEQ(rule->rule_af,
 			    rule->rule_src.addr.ss_family) ||
@@ -1498,7 +1563,16 @@ filterrule	: action dir quick ruleaf rulesrc ruledst {
 			}
 
 			rulefile = NULL;
+			keytype = KEY_TYPE_NONE;
 		} ruleopts_l {
+			/* keys from a file are set later in rule_add() */
+			if (rulefile == NULL &&
+			    rule_kv_keyword_check(rule) == -1) {
+				rule_free(rule);
+				free(rule);
+				rule = NULL;
+				YYERROR;
+			}
 			if (rule_add(proto, rule, rulefile) == -1) {
 				if (rulefile == NULL) {
 					yyerror("failed to load rule");
@@ -1538,6 +1612,11 @@ dir		: /* empty */			{
 quick		: /* empty */			{ $$ = 0; }
 		| QUICK				{ $$ = RULE_FLAG_QUICK; }
 		;
+
+actionlog	: /* empty */			{ $$ = 0; }
+		| LOG				{ $$ = RULE_FLAG_LOG; }
+		;
+
 
 ruleaf		: /* empty */			{ $$ = AF_UNSPEC; }
 		| INET6				{ $$ = AF_INET6; }
@@ -1580,67 +1659,128 @@ ruleopts	: METHOD STRING					{
 			rule->rule_method = id;
 			free($2);
 		}
-		| COOKIE key_option STRING value		{
+		| COOKIE key_option optpattern STRING value	{
+			if (rule_kv_sanity_check(KEY_TYPE_COOKIE, $2, $3,
+			    $5.matching) == -1 ||
+			    (rule_kv_uniq_check(rule, KEY_TYPE_COOKIE,
+			    "cookie") != 0)) {
+				free($4);
+				free($5.string);
+				YYERROR;
+			}
 			keytype = KEY_TYPE_COOKIE;
-			rule->rule_kv[keytype].kv_key = strdup($3);
+			rule->rule_kv[keytype].kv_key = strdup($4);
 			rule->rule_kv[keytype].kv_option = $2;
-			rule->rule_kv[keytype].kv_value = (($4 != NULL) ?
-			    strdup($4) : strdup("*"));
+
+			rule->rule_kv[keytype].kv_flags |=
+			    rule_kv_key_flag(keytype, $4, $3);
+
+			rule_kv_setvalue(&rule->rule_kv[keytype], keytype,
+			    $5.string, $5.matching);
+
 			if (rule->rule_kv[keytype].kv_key == NULL ||
 			    rule->rule_kv[keytype].kv_value == NULL)
 				fatal("out of memory");
-			free($3);
-			if ($4)
-				free($4);
+			free($4);
+			if ($5.string)
+				free($5.string);
 			rule->rule_kv[keytype].kv_type = keytype;
 		}
-		| COOKIE key_option				{
+		| COOKIE key_option optpattern			{
+			if (rule_kv_sanity_check(KEY_TYPE_COOKIE, $2, $3,
+			    0) == -1 ||
+			    rule_kv_uniq_check(rule, KEY_TYPE_COOKIE,
+			    "cookie") != 0)
+				YYERROR;
 			keytype = KEY_TYPE_COOKIE;
 			rule->rule_kv[keytype].kv_option = $2;
 			rule->rule_kv[keytype].kv_type = keytype;
+			rule->rule_kv[keytype].kv_flags |=
+			    rule_kv_key_flag(keytype, NULL, $3);
 		}
-		| HEADER key_option STRING value		{
+		| HEADER key_option optpattern STRING value		{
+			if (rule_kv_sanity_check(KEY_TYPE_HEADER, $2, $3,
+			    $5.matching) == -1 ||
+			    (rule_kv_uniq_check(rule, KEY_TYPE_HEADER,
+			    "header") != 0)) {
+				free($4);
+				free($5.string);
+				YYERROR;
+			}
 			keytype = KEY_TYPE_HEADER;
-			memset(&rule->rule_kv[keytype], 0,
-			    sizeof(rule->rule_kv[keytype]));
 			rule->rule_kv[keytype].kv_option = $2;
-			rule->rule_kv[keytype].kv_key = strdup($3);
-			rule->rule_kv[keytype].kv_value = (($4 != NULL) ?
-			    strdup($4) : strdup("*"));
+			rule->rule_kv[keytype].kv_key = strdup($4);
+			rule->rule_kv[keytype].kv_flags |=
+			    rule_kv_key_flag(keytype, $4, $3);
+
+			rule_kv_setvalue(&rule->rule_kv[keytype], keytype,
+			    $5.string, $5.matching);
+
 			if (rule->rule_kv[keytype].kv_key == NULL ||
 			    rule->rule_kv[keytype].kv_value == NULL)
 				fatal("out of memory");
-			free($3);
-			if ($4)
-				free($4);
+
+			free($4);
+			if ($5.string)
+				free($5.string);
 			rule->rule_kv[keytype].kv_type = keytype;
 		}
-		| HEADER key_option				{
+		| HEADER key_option optpattern			{
+			if (rule_kv_sanity_check(KEY_TYPE_HEADER, $2, $3,
+			    0) == -1 ||
+			    rule_kv_uniq_check(rule, KEY_TYPE_HEADER,
+			    "header") != 0)
+				YYERROR;
 			keytype = KEY_TYPE_HEADER;
 			rule->rule_kv[keytype].kv_option = $2;
 			rule->rule_kv[keytype].kv_type = keytype;
+			rule->rule_kv[keytype].kv_flags |=
+			    rule_kv_key_flag(keytype, NULL, $3);
 		}
-		| PATH key_option STRING value			{
+		| PATH key_option optpattern STRING value	{
+			if (rule_kv_sanity_check(KEY_TYPE_PATH, $2, $3,
+			    $5.matching) == -1 ||
+			    (rule_kv_uniq_check(rule, KEY_TYPE_PATH,
+			    "path") != 0)) {
+				free($4);
+				free($5.string);
+				YYERROR;
+			}
 			keytype = KEY_TYPE_PATH;
 			rule->rule_kv[keytype].kv_option = $2;
-			rule->rule_kv[keytype].kv_key = strdup($3);
-			rule->rule_kv[keytype].kv_value = (($4 != NULL) ?
-			    strdup($4) : strdup("*"));
+			rule->rule_kv[keytype].kv_flags |=
+			    rule_kv_key_flag(keytype, $4, $3);
+			rule->rule_kv[keytype].kv_key = strdup($4);
+
+			rule_kv_setvalue(&rule->rule_kv[keytype], keytype,
+			    $5.string, $5.matching);
+
 			if (rule->rule_kv[keytype].kv_key == NULL ||
 			    rule->rule_kv[keytype].kv_value == NULL)
 				fatal("out of memory");
-			free($3);
-			if ($4)
-				free($4);
+			free($4);
+			if ($5.string)
+				free($5.string);
 			rule->rule_kv[keytype].kv_type = keytype;
 		}
-		| PATH key_option				{
+		| PATH key_option optpattern			{
+			if (rule_kv_sanity_check(KEY_TYPE_PATH, $2, $3,
+			    0) == -1 ||
+			    rule_kv_uniq_check(rule, KEY_TYPE_PATH,
+			    "path") != 0)
+				YYERROR;
 			keytype = KEY_TYPE_PATH;
 			rule->rule_kv[keytype].kv_option = $2;
 			rule->rule_kv[keytype].kv_type = keytype;
+			rule->rule_kv[keytype].kv_flags |=
+			    rule_kv_key_flag(keytype, NULL, $3);
 		}
 		| PATH STRIP NUMBER				{
 			char	*strip = NULL;
+
+			if (rule_kv_uniq_check(rule, KEY_TYPE_PATH,
+			    "path") != 0)
+				YYERROR;
 
 			if ($3 < 0 || $3 > INT_MAX) {
 				yyerror("invalid strip number");
@@ -1653,33 +1793,50 @@ ruleopts	: METHOD STRING					{
 			rule->rule_kv[keytype].kv_value = strip;
 			rule->rule_kv[keytype].kv_type = keytype;
 		}
-		| QUERYSTR key_option STRING value		{
+		| QUERYSTR key_option optpattern STRING value	{
+			if (rule_kv_sanity_check(KEY_TYPE_QUERY, $2, $3,
+			    $5.matching) == -1 ||
+			    (rule_kv_uniq_check(rule, KEY_TYPE_QUERY,
+			    "query") != 0)) {
+				free($4);
+				free($5.string);
+				YYERROR;
+			}
 			switch ($2) {
 			case KEY_OPTION_APPEND:
 			case KEY_OPTION_SET:
 			case KEY_OPTION_REMOVE:
 				yyerror("combining query type and the given "
 				    "option is not supported");
-				free($3);
-				if ($4)
-					free($4);
+				free($4);
+				if ($5.string)
+					free($5.string);
 				YYERROR;
 				break;
 			}
 			keytype = KEY_TYPE_QUERY;
 			rule->rule_kv[keytype].kv_option = $2;
-			rule->rule_kv[keytype].kv_key = strdup($3);
-			rule->rule_kv[keytype].kv_value = (($4 != NULL) ?
-			    strdup($4) : strdup("*"));
+			rule->rule_kv[keytype].kv_flags |=
+			    rule_kv_key_flag(keytype, $4, $3);
+			rule->rule_kv[keytype].kv_key = strdup($4);
+
+			rule_kv_setvalue(&rule->rule_kv[keytype], keytype,
+			    $5.string, $5.matching);
+
 			if (rule->rule_kv[keytype].kv_key == NULL ||
 			    rule->rule_kv[keytype].kv_value == NULL)
 				fatal("out of memory");
-			free($3);
-			if ($4)
-				free($4);
+			free($4);
+			if ($5.string)
+				free($5.string);
 			rule->rule_kv[keytype].kv_type = keytype;
 		}
-		| QUERYSTR key_option				{
+		| QUERYSTR key_option optpattern		{
+			if (rule_kv_sanity_check(KEY_TYPE_QUERY, $2, $3,
+			    0) == -1 ||
+			    rule_kv_uniq_check(rule, KEY_TYPE_QUERY,
+			    "query") != 0)
+				YYERROR;
 			switch ($2) {
 			case KEY_OPTION_APPEND:
 			case KEY_OPTION_SET:
@@ -1692,34 +1849,52 @@ ruleopts	: METHOD STRING					{
 			keytype = KEY_TYPE_QUERY;
 			rule->rule_kv[keytype].kv_option = $2;
 			rule->rule_kv[keytype].kv_type = keytype;
+			rule->rule_kv[keytype].kv_flags |=
+			    rule_kv_key_flag(keytype, NULL, $3);
 		}
-		| URL key_option optdigest value			{
+		| URL key_option optpattern optdigest value	{
+			if (rule_kv_sanity_check(KEY_TYPE_URL, $2, $3,
+			    $5.matching) == -1 ||
+			    (rule_kv_uniq_check(rule, KEY_TYPE_URL,
+			    "url") != 0)) {
+				free($4.digest);
+				free($5.string);
+				YYERROR;
+			}
 			switch ($2) {
 			case KEY_OPTION_APPEND:
 			case KEY_OPTION_SET:
 			case KEY_OPTION_REMOVE:
 				yyerror("combining url type and the given "
 				"option is not supported");
-				free($3.digest);
-				free($4);
+				free($4.digest);
+				free($5.string);
 				YYERROR;
 				break;
 			}
 			keytype = KEY_TYPE_URL;
 			rule->rule_kv[keytype].kv_option = $2;
-			rule->rule_kv[keytype].kv_key = strdup($3.digest);
-			rule->rule_kv[keytype].kv_digest = $3.type;
-			rule->rule_kv[keytype].kv_value = (($4 != NULL) ?
-			    strdup($4) : strdup("*"));
+			rule->rule_kv[keytype].kv_flags |=
+			    rule_kv_key_flag(keytype, $4.digest, $3);
+			rule->rule_kv[keytype].kv_key = strdup($4.digest);
+			rule->rule_kv[keytype].kv_digest = $4.type;
+
+			rule_kv_setvalue(&rule->rule_kv[keytype], keytype,
+			    $5.string, $5.matching);
+
 			if (rule->rule_kv[keytype].kv_key == NULL ||
 			    rule->rule_kv[keytype].kv_value == NULL)
 				fatal("out of memory");
-			free($3.digest);
-			if ($4)
-				free($4);
+			free($4.digest);
+			if ($5.string)
+				free($5.string);
 			rule->rule_kv[keytype].kv_type = keytype;
 		}
-		| URL key_option					{
+		| URL key_option optpattern			{
+			if (rule_kv_sanity_check(KEY_TYPE_URL, $2, $3,
+			    0) == -1 ||
+			    rule_kv_uniq_check(rule, KEY_TYPE_URL, "url") != 0)
+				YYERROR;
 			switch ($2) {
 			case KEY_OPTION_APPEND:
 			case KEY_OPTION_SET:
@@ -1732,6 +1907,8 @@ ruleopts	: METHOD STRING					{
 			keytype = KEY_TYPE_URL;
 			rule->rule_kv[keytype].kv_option = $2;
 			rule->rule_kv[keytype].kv_type = keytype;
+			rule->rule_kv[keytype].kv_flags |=
+			    rule_kv_key_flag(keytype, NULL, $3);
 		}
 		| FORWARD TO table				{
 			if (table_findbyname(conf, $3) == NULL) {
@@ -1854,24 +2031,76 @@ ruleopts	: METHOD STRING					{
 			if (rulefile != NULL) {
 				yyerror("only one file per rule supported");
 				free($2);
-				free($3);
+				free($3.string);
 				rule_free(rule);
 				free(rule);
 				YYERROR;
 			}
-			if ($3) {
+			if (keytype == KEY_TYPE_NONE) {
+				yyerror("file needs a preceding cookie, "
+				    "header, path, query or url");
+				free($2);
+				free($3.string);
+				rule_free(rule);
+				free(rule);
+				YYERROR;
+			}
+			if ($3.string) {
+				if (rule_kv_sanity_check(keytype,
+				    rule->rule_kv[keytype].kv_option, 0,
+				    $3.matching) == -1) {
+					free($2);
+					free($3.string);
+					rule_free(rule);
+					free(rule);
+					YYERROR;
+				}
 				if ((rule->rule_kv[keytype].kv_value =
-				    strdup($3)) == NULL)
+				    strdup($3.string)) == NULL)
 					fatal("out of memory");
-				free($3);
+				rule->rule_kv[keytype].kv_flags |=
+				    rule_kv_val_flag(keytype, $3.matching);
+				free($3.string);
 			} else
 				rule->rule_kv[keytype].kv_value = NULL;
 			rulefile = $2;
 		}
 		;
 
-value		: /* empty */		{ $$ = NULL; }
-		| VALUE STRING		{ $$ = $2; }
+optpattern	: /* empty */		{
+					  $$ = 0;
+					}
+		| PATTERN		{
+					  $$ = KV_FLAG_KEY_PATTERN;
+					}
+		| GLOB			{
+					  $$ = KV_FLAG_KEY_GLOBBING;
+					}
+		| GLOB IGNORECASE	{
+					  $$ = KV_FLAG_KEY_GLOBBING_ICASE;
+					}
+		;
+
+value		: /* empty */			{
+			$$.string = NULL;
+			$$.matching = 0;
+		}
+		| VALUE STRING			{
+			$$.string = $2;
+			$$.matching = 0;
+		}
+		| VALUE PATTERN STRING		{
+			$$.string = $3;
+			$$.matching = KV_FLAG_VAL_PATTERN;
+		}
+		| VALUE GLOB STRING		{
+			$$.string = $3;
+			$$.matching = KV_FLAG_VAL_GLOBBING;
+		}
+		| VALUE GLOB IGNORECASE STRING	{
+			$$.string = $4;
+			$$.matching = KV_FLAG_VAL_GLOBBING_ICASE;
+		}
 		;
 
 key_option	: /* empty */		{ $$ = KEY_OPTION_NONE; }
@@ -2098,7 +2327,6 @@ relayoptsl	: LISTEN ON STRING port opttls {
 			rlay->rl_proto = p;
 			free($2);
 		}
-		| DISABLE		{ rlay->rl_conf.flags |= F_DISABLE; }
 		| include
 		;
 
@@ -2154,8 +2382,6 @@ forwardspec	: STRING port retry	{
 			rlt->rlt_table->conf.flags |= F_USED;
 			rlt->rlt_mode = dstmode;
 			rlt->rlt_flags = F_USED;
-			if (!TAILQ_EMPTY(&rlay->rl_tables))
-				rlt->rlt_flags |= F_BACKUP;
 
 			if (hashkey != NULL &&
 			    (rlay->rl_conf.flags & F_HASHKEY) == 0) {
@@ -2521,9 +2747,9 @@ lookup(char *s)
 		{ "agentx",		AGENTX },
 		{ "append",		APPEND },
 		{ "backlog",		BACKLOG },
-		{ "backup",		BACKUP },
 		{ "binary",		BINARY },
 		{ "block",		BLOCK },
+		{ "brief",		BRIEF },
 		{ "buffer",		BUFFER },
 		{ "ca",			CA },
 		{ "cache",		CACHE },
@@ -2550,12 +2776,14 @@ lookup(char *s)
 		{ "file",		FILENAME },
 		{ "forward",		FORWARD },
 		{ "from",		FROM },
+		{ "glob",		GLOB },
 		{ "hash",		HASH },
 		{ "header",		HEADER },
 		{ "headerlen",		HEADERLEN },
 		{ "host",		HOST },
 		{ "http",		HTTP },
 		{ "icmp",		ICMP },
+		{ "ignorecase",		IGNORECASE },
 		{ "include",		INCLUDE },
 		{ "inet",		INET },
 		{ "inet6",		INET6 },
@@ -2566,6 +2794,7 @@ lookup(char *s)
 		{ "keypair",		KEYPAIR },
 		{ "label",		LABEL },
 		{ "least-states",	LEASTSTATES },
+		{ "level",		LEVEL },
 		{ "listen",		LISTEN },
 		{ "loadbalance",	LOADBALANCE },
 		{ "log",		LOG },
@@ -2583,6 +2812,7 @@ lookup(char *s)
 		{ "pass",		PASS },
 		{ "password",		PASSWORD },
 		{ "path",		PATH },
+		{ "pattern",		PATTERN},
 		{ "pflog",		PFLOG },
 		{ "pftag",		PFTAG },
 		{ "port",		PORT },
@@ -2632,6 +2862,7 @@ lookup(char *s)
 		{ "v1",			V1 },
 		{ "v2",			V2 },
 		{ "value",		VALUE },
+		{ "verbose",		VERBOSE },
 		{ "websockets",		WEBSOCKETS },
 		{ "with",		WITH }
 	};
@@ -3033,6 +3264,7 @@ load_config(const char *filename, struct relayd *x_conf)
 
 	conf = x_conf;
 	conf->sc_conf.flags = 0;
+	conf->sc_conf.loglevel = LOGLVL_DEFAULT;
 
 	loadcfg = 1;
 	errors = 0;
@@ -3062,9 +3294,8 @@ load_config(const char *filename, struct relayd *x_conf)
 	/* Free macros and check which have not been used. */
 	for (sym = TAILQ_FIRST(&symhead); sym != NULL; sym = next) {
 		next = TAILQ_NEXT(sym, entry);
-		if ((conf->sc_conf.opts & RELAYD_OPT_VERBOSE) && !sym->used)
-			fprintf(stderr, "warning: macro '%s' not "
-			    "used\n", sym->nam);
+		if (!sym->used)
+			log_debug("warning: macro '%s' not used", sym->nam);
 		if (!sym->persist) {
 			free(sym->nam);
 			free(sym->val);
@@ -3737,4 +3968,143 @@ proto_keyname(char *name)
 	}
 	TAILQ_INSERT_TAIL(&proto->tlscerts, kname, entry);
 	return kname;
+}
+
+static int
+rule_kv_sanity_check(enum key_type type, enum key_option opt,
+    u_int16_t kflag, u_int16_t vflag)
+{
+	/* Only the glob keywords are restricted, "pattern" is allowed. */
+	kflag &= ~KV_FLAG_KEY_PATTERN;
+	vflag &= ~KV_FLAG_VAL_PATTERN;
+
+	/* url lookups never match the value. */
+	if (type == KEY_TYPE_URL && vflag != 0) {
+		yyerror("glob not allowed on a url value, "
+		    "it is never matched");
+		return (-1);
+	}
+
+	if (opt != KEY_OPTION_SET && opt != KEY_OPTION_APPEND)
+		return (0);
+
+	/* path set and append match the key against the request path. */
+	if (type == KEY_TYPE_PATH)
+		kflag = 0;
+
+	if (kflag != 0 || vflag != 0) {
+		yyerror("glob not allowed with %s",
+		    opt == KEY_OPTION_SET ? "set" : "append");
+		return (-1);
+	}
+	return (0);
+}
+
+static int
+rule_kv_uniq_check(struct relay_rule *r, enum key_type type, const char *name)
+{
+	if (r == NULL)
+		return (0);
+	if (r->rule_kv[type].kv_type == KEY_TYPE_NONE)
+		return (0);
+	yyerror("duplicate %s type in rule, "
+	    "use tag and tagged to combine conditions", name);
+	return (-1);
+}
+
+/*
+ * Set the value of a rule kv. An omitted value matches anything,
+ * otherwise use the matching keyword or the per-type default.
+ */
+static void
+rule_kv_setvalue(struct kv *kv, enum key_type type, const char *val,
+    u_int16_t vflag)
+{
+	kv->kv_value = strdup(val != NULL ? val : "*");
+	if (kv->kv_value == NULL)
+		fatal("out of memory");
+	kv->kv_flags |= rule_kv_val_flag(type, vflag);
+}
+
+/*
+ * Value flag from the matching keyword, or the per-type default.
+ */
+static u_int16_t
+rule_kv_val_flag(enum key_type type, u_int16_t vflag)
+{
+	if (vflag != 0)
+		return (vflag);
+	switch (type) {
+	case KEY_TYPE_HEADER:
+	case KEY_TYPE_QUERY:
+		/* default: case-sensitive glob(7) */
+		return (KV_FLAG_VAL_GLOBBING);
+	default:
+		/* default: case-insensitive glob(7) */
+		return (KV_FLAG_VAL_GLOBBING_ICASE);
+	}
+}
+
+/*
+ * Key flag from the matching keyword.
+ * The key is NULL for keys read from a file.
+ */
+static u_int16_t
+rule_kv_key_flag(enum key_type type, const char *key, u_int16_t kflag)
+{
+	switch (type) {
+	case KEY_TYPE_HEADER:
+		if (kflag == KV_FLAG_KEY_GLOBBING) {
+			log_warnx("header %s: names are "
+			    "case-insensitive (RFC 9110), using glob "
+			    "ignorecase", key != NULL ? key : "file");
+			return (KV_FLAG_KEY_GLOBBING_ICASE);
+		}
+		/*
+		 * No keyword: leave the key flag unset, rule_add()
+		 * makes keys containing "*?[" glob ignorecase.
+		 * Header keys from a file are literal.
+		 */
+		return (kflag);
+	case KEY_TYPE_PATH:
+	case KEY_TYPE_QUERY:
+		/* rule_add() handles path and query default. */
+		/* FALLTHROUGH */
+	default:
+		/* default: literal, case-insensitive */
+		return (kflag);
+	}
+}
+
+/*
+ * A matching keyword for the key needs a key or log, which matches "*".
+ * "*" is not a patterns(7) wildcard, so log without a key only takes glob.
+ */
+static int
+rule_kv_keyword_check(struct relay_rule *r)
+{
+	struct kv	*kv;
+	u_int16_t	 kflag;
+	u_int		 i;
+
+	for (i = 0; i < KEY_TYPE_MAX; i++) {
+		kv = &r->rule_kv[i];
+		if (kv->kv_type != i || kv->kv_key != NULL)
+			continue;
+		kflag = kv->kv_flags & (KV_FLAG_KEY_PATTERN |
+		    KV_FLAG_KEY_GLOBBING | KV_FLAG_KEY_GLOBBING_ICASE);
+		if (kv->kv_option == KEY_OPTION_LOG) {
+			if (kflag & KV_FLAG_KEY_PATTERN) {
+				yyerror("log without a key matches \"*\", "
+				    "use glob instead of pattern");
+				return (-1);
+			}
+			continue;
+		}
+		if (kflag != 0) {
+			yyerror("matching keyword needs a key or a file");
+			return (-1);
+		}
+	}
+	return (0);
 }

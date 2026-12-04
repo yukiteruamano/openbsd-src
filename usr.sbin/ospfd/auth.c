@@ -1,4 +1,4 @@
-/*	$OpenBSD: auth.c,v 1.23 2023/11/07 11:29:05 claudio Exp $ */
+/*	$OpenBSD: auth.c,v 1.25 2026/11/30 09:43:32 claudio Exp $ */
 
 /*
  * Copyright (c) 2004, 2005 Esben Norby <norby@openbsd.org>
@@ -269,14 +269,15 @@ md_list_find(struct auth_md_head *head, u_int8_t keyid)
 }
 
 int
-md_list_send(struct auth_md_head *head, struct imsgev *to)
+md_list_send(struct auth_md_head *head, struct imsgbuf *to)
 {
 	struct auth_md	*m;
 
-	TAILQ_FOREACH(m, head, entry)
-		if (imsg_compose_event(to, IMSG_RECONF_AUTHMD, 0, 0, -1, m,
-		    sizeof(*m)) == -1)
+	TAILQ_FOREACH(m, head, entry) {
+		if (imsg_compose(to, IMSG_RECONF_AUTHMD,
+		    m->keyid, 0, -1, m->key, sizeof(m->key)) == -1)
 			return (-1);
+	}
 
 	return (0);
 }

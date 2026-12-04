@@ -1,4 +1,4 @@
-#	$OpenBSD: krl.sh,v 1.13 2025/05/06 06:05:48 djm Exp $
+#	$OpenBSD: krl.sh,v 1.16 2026/11/29 05:33:50 djm Exp $
 #	Placed in the Public Domain.
 
 tid="key revocation lists"
@@ -214,3 +214,50 @@ for f in $OBJ/krl-keys $OBJ/krl-cert $OBJ/krl-all \
 done
 
 test_all
+
+# This should fail; a certificate cannot be a CA key.
+verbose "$tid: CA specified as certificate"
+$SSHKEYGEN -s $OBJ/revoked-ca2 -I "revoked CA" $OBJ/revoked-ca.pub \
+	>/dev/null 2>&1 || fatal "$SSHKEYGEN sign CA failed"
+$SSHKEYGEN -kf $OBJ/krl-serial-cacert -s $OBJ/revoked-ca-cert.pub \
+	$OBJ/revoked-serials >/dev/null 2>&1 && \
+	fatal "$SSHKEYGEN KRL succeeded unexpectedly"
+
+# Check that a '#' inside a key ID is not mistaken for the start of a comment.
+verbose "$tid: key ID containing comment character"
+for n in 1 2 3 ; do
+	$SSHKEYGEN -t $ktype1 -f $OBJ/revoked-id$n -C "" -N "" > /dev/null \
+		|| fatal "$SSHKEYGEN failed"
+done
+$SSHKEYGEN -s $OBJ/revoked-ca -I "revoked#1" $OBJ/revoked-id1 \
+	>/dev/null 2>&1 || fatal "$SSHKEYGEN sign failed"
+$SSHKEYGEN -s $OBJ/revoked-ca -I "revoked" $OBJ/revoked-id2 \
+	>/dev/null 2>&1 || fatal "$SSHKEYGEN sign failed"
+$SSHKEYGEN -s $OBJ/revoked-ca -I "commented" $OBJ/revoked-id3 \
+	>/dev/null 2>&1 || fatal "$SSHKEYGEN sign failed"
+cat << EOF > $OBJ/revoked-keyid-comment
+# comment
+id: revoked#1
+id: commented # comment
+EOF
+$SSHKEYGEN -kf $OBJ/krl-keyid-comment -s $OBJ/revoked-ca.pub \
+	$OBJ/revoked-keyid-comment >/dev/null || fatal "$SSHKEYGEN KRL failed"
+check_krl $OBJ/revoked-id1-cert.pub $OBJ/krl-keyid-comment y "ID with #"
+check_krl $OBJ/revoked-id2-cert.pub $OBJ/krl-keyid-comment n "ID prefix"
+check_krl $OBJ/revoked-id3-cert.pub $OBJ/krl-keyid-comment y "ID with comment"
+
+verbose "$tid: multi-key and .pub fallback checking"
+$SSHKEYGEN -kf $OBJ/krl-multi $OBJ/revoked-id2.pub >/dev/null \
+	|| fatal "$SSHKEYGEN KRL failed"
+cp $OBJ/revoked-id1.pub $OBJ/krl-midbegin
+echo "-----BEGIN OPENSSH PRIVATE KEY-----" >> $OBJ/krl-midbegin
+cat $OBJ/revoked-id2.pub >> $OBJ/krl-midbegin
+$SSHKEYGEN -Qf $OBJ/krl-multi $OBJ/krl-midbegin >/dev/null 2>&1
+if test $? -eq 0 ; then
+	fatal "mid-file -----BEGIN unexpectedly accepted by KRL check"
+fi
+cp $OBJ/revoked-id1 $OBJ/krl-multipub
+cat $OBJ/revoked-id1.pub $OBJ/revoked-id2.pub > $OBJ/krl-multipub.pub
+check_krl $OBJ/krl-multipub $OBJ/krl-multi y "multi-key .pub fallback"
+cat $OBJ/revoked-id1.pub $OBJ/revoked-id3.pub > $OBJ/krl-multipub.pub
+check_krl $OBJ/krl-multipub $OBJ/krl-multi n "multi-key .pub unrevoked"

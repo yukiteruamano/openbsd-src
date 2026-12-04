@@ -1,4 +1,4 @@
-/*	$OpenBSD: kern_sig.c,v 1.365 2025/05/31 06:58:27 claudio Exp $	*/
+/*	$OpenBSD: kern_sig.c,v 1.367 2026/12/02 10:44:04 claudio Exp $	*/
 /*	$NetBSD: kern_sig.c,v 1.54 1996/04/22 01:38:32 christos Exp $	*/
 
 /*
@@ -438,6 +438,7 @@ execsigs(struct proc *p)
 	 * Clear set of signals caught on the signal stack.
 	 */
 	sigstkinit(&p->p_sigstk);
+	ps->ps_sigonstack = 0;
 	atomic_clearbits_int(&ps->ps_sigflags, SAS_NOCLDWAIT);
 	if (ps->ps_sigact[SIGCHLD] == SIG_IGN)
 		ps->ps_sigact[SIGCHLD] = SIG_DFL;
@@ -1438,6 +1439,7 @@ cursig(struct proc *p, struct sigctx *sctx, int deep)
 			 */
 			if (sctx->sig_stop) {
 				mtx_enter(&pr->ps_mtx);
+				proc_suspend_check_locked(p, 0);
 				pr->ps_xsig = signum;
 				atomic_setbits_int(&pr->ps_flags, PS_STOPPING);
 				SCHED_LOCK();

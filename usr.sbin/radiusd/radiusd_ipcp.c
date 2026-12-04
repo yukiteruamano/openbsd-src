@@ -1,4 +1,4 @@
-/*	$OpenBSD: radiusd_ipcp.c,v 1.27 2025/06/25 11:38:21 yasuoka Exp $	*/
+/*	$OpenBSD: radiusd_ipcp.c,v 1.31 2026/11/30 11:58:05 yasuoka Exp $	*/
 
 /*
  * Copyright (c) 2024 Internet Initiative Japan Inc.
@@ -349,8 +349,7 @@ ipcp_stop(void *ctx)
 		if (evtimer_pending(&dae->ev_reqs, NULL))
 			event_del(&dae->ev_reqs);
 	}
-	if (evtimer_pending(&self->ev_timer, NULL))
-		evtimer_del(&self->ev_timer);
+	evtimer_del(&self->ev_timer);
 }
 
 void
@@ -379,8 +378,7 @@ ipcp_fini(struct module_ipcp *self)
 	}
 	TAILQ_FOREACH_SAFE(addr, &self->addrs, next, addrt)
 		free(addr);
-	if (evtimer_pending(&self->ev_timer, NULL))
-		evtimer_del(&self->ev_timer);
+	evtimer_del(&self->ev_timer);
 	module_destroy(self->base);
 }
 
@@ -771,7 +769,7 @@ ipcp_resdeco(void *ctx, u_int q_id, const u_char *req, size_t reqlen,
 	    radius_get_string_attr(radreq, RADIUS_TYPE_USER_NAME, username,
 	    sizeof(username)) != 0) {
 		log_warnx("q=%u unexpected request: no user-name", q_id);
-		goto fatal;
+		goto reject;
 	}
 
 	if ((addr = TAILQ_FIRST(&self->addrs)) != NULL) {
@@ -1032,7 +1030,8 @@ void
 ipcp_reject(struct module_ipcp *self, RADIUS_PACKET *reqp, unsigned int q_id,
     RADIUS_PACKET *orig_resp, int mserr)
 {
-	bool			 is_eap, is_mschap, is_mschap2;
+	bool			 is_eap = false, is_mschap = false;
+	bool			 is_mschap2 = false;
 	uint8_t			 attr[256];
 	size_t			 attrlen;
 	RADIUS_PACKET		*resp;
@@ -1050,12 +1049,16 @@ ipcp_reject(struct module_ipcp *self, RADIUS_PACKET *reqp, unsigned int q_id,
 	}
 
 	is_eap = radius_has_attr(reqp, RADIUS_TYPE_EAP_MESSAGE);
+	attrlen = sizeof(attr);
 	if (radius_get_vs_raw_attr(reqp, RADIUS_VENDOR_MICROSOFT,
 	    RADIUS_VTYPE_MS_CHAP_RESPONSE, attr, &attrlen) == 0)
 		is_mschap = true;
-	else if (radius_get_vs_raw_attr(reqp, RADIUS_VENDOR_MICROSOFT,
-	    RADIUS_VTYPE_MS_CHAP2_RESPONSE, attr, &attrlen) == 0)
-		is_mschap2 = true;
+	else {
+		attrlen = sizeof(attr);
+		if (radius_get_vs_raw_attr(reqp, RADIUS_VENDOR_MICROSOFT,
+		    RADIUS_VTYPE_MS_CHAP2_RESPONSE, attr, &attrlen) == 0)
+			is_mschap2 = true;
+	}
 
 	if (is_eap) {
 		memset(&eap, 0, sizeof(eap));	/* just in case */
@@ -1155,7 +1158,7 @@ ipcp_accounting_request(void *ctx, u_int q_id, const u_char *pkt,
 			    (type == RADIUS_ACCT_STATUS_TYPE_ACCT_ON)
 			    ? "Receive Acct-On" : "Receive Acct-Off");
 		}
-		return;
+		goto out;
 	}
 
 	if (radius_get_ipv4_attr(radpkt, RADIUS_TYPE_FRAMED_IP_ADDRESS, &addr4)
@@ -1274,9 +1277,12 @@ ipcp_accounting_request(void *ctx, u_int q_id, const u_char *pkt,
 		    &stat.opackets);
 
 		if (radius_get_uint32_attr(radpkt,
-		    RADIUS_TYPE_ACCT_TERMINATE_CAUSE, &uval) == 0)
-			strlcpy(stat.cause, radius_terminate_cause_string(uval),
-			    sizeof(stat.cause));
+		    RADIUS_TYPE_ACCT_TERMINATE_CAUSE, &uval) == 0) {
+			const char *cause = radius_terminate_cause_string(uval);
+
+			if (cause != NULL)
+				strlcpy(stat.cause, cause, sizeof(stat.cause));
+		}
 
 		log_info("q=%u Stop seq=%u user=%s duration=%lldsec "
 		    "session=%s tunnel=%s from=%s auth=%s ip=%s "
@@ -1640,8 +1646,7 @@ ipcp_schedule_timer(struct module_ipcp *self)
 		    timespeccmp(&min_assign->timeout, &assign->timeout, >))
 			min_assign = assign;
 	}
-	if (evtimer_pending(&self->ev_timer, NULL))
-		evtimer_del(&self->ev_timer);
+	evtimer_del(&self->ev_timer);
 
 	if (min_assign != NULL) {
 		timespecsub(&min_assign->timeout, &self->uptime, &tsd);
@@ -1846,8 +1851,7 @@ ipcp_dae_reset_request(struct assigned_ipv4 *assign)
 	if (assign->dae_reqpkt != NULL)
 		radius_delete_packet(assign->dae_reqpkt);
 	assign->dae_reqpkt = NULL;
-	if (evtimer_pending(&assign->dae_evtimer, NULL))
-		evtimer_del(&assign->dae_evtimer);
+	evtimer_del(&assign->dae_evtimer);
 	TAILQ_FOREACH_SAFE(client, &assign->dae_clients, entry, clientt) {
 		TAILQ_REMOVE(&assign->dae_clients, client, entry);
 		free(client);

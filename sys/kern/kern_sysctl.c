@@ -1,4 +1,4 @@
-/*	$OpenBSD: kern_sysctl.c,v 1.494 2026/06/10 00:04:38 beck Exp $	*/
+/*	$OpenBSD: kern_sysctl.c,v 1.506 2026/11/30 20:02:07 mvs Exp $	*/
 /*	$NetBSD: kern_sysctl.c,v 1.17 1996/05/20 17:49:05 mrg Exp $	*/
 
 /*-
@@ -127,6 +127,8 @@
 /*
  * Locks used to protect data:
  *	a	atomic
+ *	H	hostname_mtx
+ *	K	kernel lock
  */
 
 extern struct forkstat forkstat;
@@ -318,13 +320,15 @@ sys_sysctl(struct proc *p, void *v, register_t *retval)
 	return (error);
 }
 
+struct mutex hostname_mtx = MUTEX_INITIALIZER(IPL_MPFLOOR);
+
 /*
  * Attributes stored in the kernel.
  */
-char hostname[MAXHOSTNAMELEN];
-int hostnamelen;
-char domainname[MAXHOSTNAMELEN];
-int domainnamelen;
+char hostname[MAXHOSTNAMELEN];		/* [H,K] */
+int hostnamelen;			/* [H,K] */
+char domainname[MAXHOSTNAMELEN];	/* [H,K] */
+int domainnamelen;			/* [H,K] */
 int hostid;
 char *disknames = NULL;
 size_t disknameslen;
@@ -413,6 +417,8 @@ kern_sysctl_dirs(int top_name, int *name, u_int namelen,
 #ifndef SMALL_KERNEL
 	case KERN_FILE:
 		return (sysctl_file(name, namelen, oldp, oldlenp, p));
+	case KERN_PROC_VMMAP:
+		return (sysctl_proc_vmmap(name, namelen, oldp, oldlenp, p));
 	case KERN_MALLOCSTATS:
 		return (sysctl_malloc(name, namelen, oldp, oldlenp,
 		    newp, newlen, p));
@@ -424,6 +430,20 @@ kern_sysctl_dirs(int top_name, int *name, u_int namelen,
 	case KERN_CPUSTATS:
 		return (sysctl_cpustats(name, namelen, oldp, oldlenp,
 		    newp, newlen));
+#if defined(SYSVMSG) || defined(SYSVSEM) || defined(SYSVSHM)
+	case KERN_SYSVIPC_INFO:
+		return (sysctl_sysvipc(name, namelen, oldp, oldlenp));
+#endif
+#ifdef SYSVSEM
+	case KERN_SEMINFO:
+		return (sysctl_sysvsem(name, namelen, oldp, oldlenp,
+		    newp, newlen));
+#endif
+#ifdef SYSVSHM
+	case KERN_SHMINFO:
+		return (sysctl_sysvshm(name, namelen, oldp, oldlenp,
+		    newp, newlen));
+#endif
 #endif /* SMALL_KERNEL */
 #if NAUDIO > 0
 	case KERN_AUDIO:
@@ -464,8 +484,6 @@ kern_sysctl_dirs_locked(int top_name, int *name, u_int namelen,
 	case KERN_PROC_NOBROADCASTKILL:
 		return (sysctl_proc_nobroadcastkill(name, namelen,
 		     newp, newlen, oldp, oldlenp, p));
-	case KERN_PROC_VMMAP:
-		return (sysctl_proc_vmmap(name, namelen, oldp, oldlenp, p));
 	case KERN_INTRCNT:
 		return (sysctl_intrcnt(name, namelen, oldp, oldlenp));
 	case KERN_WATCHDOG:
@@ -483,20 +501,6 @@ kern_sysctl_dirs_locked(int top_name, int *name, u_int namelen,
 #if defined(GPROF) || defined(DDBPROF)
 	case KERN_PROF:
 		return (sysctl_doprof(name, namelen, oldp, oldlenp,
-		    newp, newlen));
-#endif
-#if defined(SYSVMSG) || defined(SYSVSEM) || defined(SYSVSHM)
-	case KERN_SYSVIPC_INFO:
-		return (sysctl_sysvipc(name, namelen, oldp, oldlenp));
-#endif
-#ifdef SYSVSEM
-	case KERN_SEMINFO:
-		return (sysctl_sysvsem(name, namelen, oldp, oldlenp,
-		    newp, newlen));
-#endif
-#ifdef SYSVSHM
-	case KERN_SHMINFO:
-		return (sysctl_sysvshm(name, namelen, oldp, oldlenp,
 		    newp, newlen));
 #endif
 	case KERN_TIMECOUNTER:
@@ -538,6 +542,61 @@ kern_sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp, void *newp,
 		return (sysctl_rdstring(oldp, oldlenp, newp, osversion));
 	case KERN_VERSION:
 		return (sysctl_rdstring(oldp, oldlenp, newp, version));
+	case KERN_SECURELVL:
+		return (sysctl_securelevel(oldp, oldlenp, newp, newlen, p));
+	case KERN_HOSTNAME: {
+		char buf[MAXHOSTNAMELEN];
+
+		mtx_enter(&hostname_mtx);
+		strlcpy(buf, hostname, sizeof(buf));
+		mtx_leave(&hostname_mtx);
+
+		error = sysctl_tstring(oldp, oldlenp, newp, newlen,
+		    buf, sizeof(buf));
+
+		if (newp && !error) {
+			KERNEL_LOCK();
+			mtx_enter(&hostname_mtx);
+			strlcpy(hostname, buf, sizeof(hostname));
+			hostnamelen = newlen;
+			mtx_leave(&hostname_mtx);
+			KERNEL_UNLOCK();
+		}
+
+		return (error);
+	}
+	case KERN_DOMAINNAME: {
+		char buf[MAXHOSTNAMELEN];
+
+		mtx_enter(&hostname_mtx);
+		strlcpy(buf, domainname, sizeof(buf));
+		mtx_leave(&hostname_mtx);
+
+		error = sysctl_tstring(oldp, oldlenp, newp, newlen,
+		    buf, sizeof(buf));
+
+		if (newp && !error) {
+			int securelevel_local = atomic_load_int(&securelevel);
+
+			/* try to avoid locking */
+			if (securelevel_local >= 1 &&
+			    atomic_load_int(&domainnamelen))
+				return (EPERM);
+
+			KERNEL_LOCK();
+			mtx_enter(&hostname_mtx);
+			if (securelevel_local >= 1 && domainnamelen)
+				error = EPERM;
+			else {
+				strlcpy(domainname, buf, sizeof(domainname));
+				atomic_store_int(&domainnamelen, newlen);
+			}
+			mtx_leave(&hostname_mtx);
+			KERNEL_UNLOCK();
+		}
+
+		return (error);
+	}
 	case KERN_CONSBUF:
 		if ((error = suser(p)))
 			return (error);
@@ -690,8 +749,32 @@ kern_sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp, void *newp,
 
 		return (error);
 	}
+	case KERN_NCHSTATS: {
+		struct nchstats buf;
+
+		KERNEL_LOCK();
+		memcpy(&buf, &nchstats, sizeof(buf));
+		KERNEL_UNLOCK();
+
+		return (sysctl_rdstruct(oldp, oldlenp, newp,
+		    &buf, sizeof(buf)));
+	}
+	case KERN_FORKSTAT: {
+		struct forkstat buf;
+
+		KERNEL_LOCK();
+		memcpy(&buf, &forkstat, sizeof(buf));
+		KERNEL_UNLOCK();
+
+		return (sysctl_rdstruct(oldp, oldlenp, newp,
+		    &buf, sizeof(buf)));
+	}
 	case KERN_TIMEOUT_STATS:
 		return (timeout_sysctl(oldp, oldlenp, newp, newlen));
+#if NPF > 0
+	case KERN_PFSTATUS:
+		return (pf_sysctl(oldp, oldlenp, newp, newlen));
+#endif
 	case KERN_MAXPROC:
 	case KERN_MAXFILES:
 	case KERN_NFILES:
@@ -739,36 +822,12 @@ int
 kern_sysctl_locked(int *name, u_int namelen, void *oldp, size_t *oldlenp,
     void *newp, size_t newlen, struct proc *p)
 {
-	int error;
 	dev_t dev;
 
 	switch (name[0]) {
-	case KERN_SECURELVL:
-		return (sysctl_securelevel(oldp, oldlenp, newp, newlen, p));
-	case KERN_HOSTNAME:
-		error = sysctl_tstring(oldp, oldlenp, newp, newlen,
-		    hostname, sizeof(hostname));
-		if (newp && !error)
-			hostnamelen = newlen;
-		return (error);
-	case KERN_DOMAINNAME:
-		if (securelevel >= 1 && domainnamelen && newp)
-			error = EPERM;
-		else
-			error = sysctl_tstring(oldp, oldlenp, newp, newlen,
-			    domainname, sizeof(domainname));
-		if (newp && !error)
-			domainnamelen = newlen;
-		return (error);
 #ifndef SMALL_KERNEL
-	case KERN_NCHSTATS:
-		return (sysctl_rdstruct(oldp, oldlenp, newp, &nchstats,
-		    sizeof(struct nchstats)));
-	case KERN_FORKSTAT:
-		return (sysctl_rdstruct(oldp, oldlenp, newp, &forkstat,
-		    sizeof(struct forkstat)));
 	case KERN_STACKGAPRANDOM: {
-		int stackgap = stackgap_random;
+		int error, stackgap = stackgap_random;
 
 		error = sysctl_int(oldp, oldlenp, newp, newlen, &stackgap);
 		if (error)
@@ -784,7 +843,7 @@ kern_sysctl_locked(int *name, u_int namelen, void *oldp, size_t *oldlenp,
 	    }
 	case KERN_CACHEPCT: {
 		u_int64_t pages;
-		int opct, pgs;
+		int error, opct, pgs;
 		opct = bufcachepercent;
 		error = sysctl_int(oldp, oldlenp, newp, newlen,
 		    &bufcachepercent);
@@ -803,10 +862,6 @@ kern_sysctl_locked(int *name, u_int namelen, void *oldp, size_t *oldlenp,
 		return(0);
 	}
 #endif /* SMALL_KERNEL */
-#if NPF > 0
-	case KERN_PFSTATUS:
-		return (pf_sysctl(oldp, oldlenp, newp, newlen));
-#endif
 	case KERN_CONSDEV:
 		if (cn_tab != NULL)
 			dev = cn_tab->cn_dev;
@@ -1213,15 +1268,21 @@ sysctl_securelevel(void *oldp, size_t *oldlenp, void *newp, size_t newlen,
 	*oldlenp = sizeof(int);
 
 	if (newp) {
+		int curval;
+
 		if ((error = copyin(newp, &newval, sizeof(int))))
 			return (error);
-		do {
-			oldval = atomic_load_int(&securelevel);
-			if ((oldval > 0 || newval < -1) && newval < oldval &&
-			    p->p_p->ps_pid != 1)
-				return (EPERM);
-		} while (atomic_cas_uint(&securelevel, oldval, newval) !=
-		    oldval);
+again:
+		oldval = atomic_load_int(&securelevel);
+		if ((oldval > 0 || newval < -1) && newval < oldval &&
+		    p->p_p->ps_pid != 1)
+			return (EPERM);
+		KERNEL_LOCK();
+		/* Not all the `securelevel' read paths are mp-safe */
+		curval = atomic_cas_uint(&securelevel, oldval, newval);
+		KERNEL_UNLOCK();
+		if (curval != oldval)
+			goto again;
 
 		if (oldp) {
 			/* new value has been set although user gets error */
@@ -2241,6 +2302,22 @@ sysctl_proc_args(int *name, u_int namelen, void *oldp, size_t *oldlenp,
 		vargv = pss.ps_envstr;
 	}
 
+	/*
+	 * Clamp to avoid overflow, using ARG_MAX is only an approximation.
+	 * It is not possible to execve() with this many elements, so this only
+	 * happens if a process has changed its strings.
+	 */
+	if (cnt > ARG_MAX) {
+		/* Hard cap, so don't return ENOMEM, caller can't retry */
+		error = EINVAL;
+		goto out;
+	}
+
+	if (*oldlenp == 0) {
+		error = EINVAL;
+		goto out;
+	}
+
 	/* -1 to have space for a terminating NUL */
 	limit = *oldlenp - 1;
 	*oldlenp = 0;
@@ -2488,35 +2565,6 @@ sysctl_proc_vmmap(int *name, u_int namelen, void *oldp, size_t *oldlenp,
 		}
 	}
 
-	pid = name[0];
-	if (pid == cp->p_p->ps_pid) {
-		/* Self process mapping. */
-		findpr = cp->p_p;
-	} else if (pid > 0) {
-		if ((findpr = prfind(pid)) == NULL)
-			return (ESRCH);
-
-		/* Either system process or exiting/zombie */
-		if (findpr->ps_flags & (PS_SYSTEM | PS_EXITING))
-			return (EINVAL);
-
-#if 1
-		/* XXX Allow only root for now */
-		if ((error = suser(cp)) != 0)
-			return (error);
-#else
-		/* Only owner or root can get vmmap */
-		if (findpr->ps_ucred->cr_uid != cp->p_ucred->cr_uid &&
-		    (error = suser(cp)) != 0)
-			return (error);
-#endif
-	} else {
-		/* Only root can get kernel_map */
-		if ((error = suser(cp)) != 0)
-			return (error);
-		findpr = NULL;
-	}
-
 	/* Check the given size. */
 	oldlen = *oldlenp;
 	if (oldlen == 0 || oldlen % sizeof(*kve) != 0)
@@ -2538,11 +2586,50 @@ sysctl_proc_vmmap(int *name, u_int namelen, void *oldp, size_t *oldlenp,
 
 	/* Allocate wired memory to not block. */
 	kve = malloc(oldlen, M_TEMP, M_WAITOK | M_ZERO);
-
-	/* Set the base address and read entries. */
+	/* Set the base address. */
 	kve[0].kve_start = start;
+
+	pid = name[0];
+	KERNEL_LOCK();
+	if (pid == cp->p_p->ps_pid) {
+		/* Self process mapping. */
+		findpr = cp->p_p;
+	} else if (pid > 0) {
+		if ((findpr = prfind(pid)) == NULL) {
+			error = ESRCH;
+			goto free;
+		}
+
+		/* Either system process or exiting/zombie */
+		if (findpr->ps_flags & (PS_SYSTEM | PS_EXITING)) {
+			error = EINVAL;
+			goto free;
+		}
+
+#if 1
+		/* XXX Allow only root for now */
+		if ((error = suser(cp)) != 0)
+			goto free;
+#else
+		/* Only owner or root can get vmmap */
+		if (findpr->ps_ucred->cr_uid != cp->p_ucred->cr_uid &&
+		    (error = suser(cp)) != 0)
+			goto free;
+#endif
+	} else {
+		/* Only root can get kernel_map */
+		if ((error = suser(cp)) != 0)
+			goto free;
+		findpr = NULL;
+	}
+
+	/* Read entries. */
 	len = oldlen;
+	if (findpr)
+		refcnt_take(&findpr->ps_refcnt);
 	error = fill_vmmap(findpr, kve, &len);
+	if (findpr)
+		refcnt_rele_wake(&findpr->ps_refcnt);
 	if (error != 0 && error != ENOMEM)
 		goto done;
 	if (len == 0)
@@ -2555,7 +2642,8 @@ sysctl_proc_vmmap(int *name, u_int namelen, void *oldp, size_t *oldlenp,
 
 done:
 	*oldlenp = len;
-
+free:
+	KERNEL_UNLOCK();
 	free(kve, M_TEMP, oldlen);
 
 	return (error);
@@ -2672,124 +2760,156 @@ sysctl_diskinit(int update, struct proc *p)
 int
 sysctl_sysvipc(int *name, u_int namelen, void *where, size_t *sizep)
 {
-#ifdef SYSVSEM
-	struct sem_sysctl_info *semsi;
-#endif
-#ifdef SYSVSHM
-	struct shm_sysctl_info *shmsi;
-#endif
-	size_t infosize, dssize, tsize, buflen, bufsiz;
-	int i, nds, error, ret;
-	void *buf;
-
 	if (namelen != 1)
 		return (EINVAL);
 
-	buflen = *sizep;
-
 	switch (*name) {
-	case KERN_SYSVIPC_MSG_INFO:
 #ifdef SYSVMSG
+	case KERN_SYSVIPC_MSG_INFO:
 		return (sysctl_sysvmsg(name, namelen, where, sizep));
-#else
-		return (EOPNOTSUPP);
 #endif
-	case KERN_SYSVIPC_SEM_INFO:
 #ifdef SYSVSEM
-		infosize = sizeof(semsi->seminfo);
-		nds = seminfo.semmni;
-		dssize = sizeof(semsi->semids[0]);
-		break;
-#else
-		return (EOPNOTSUPP);
-#endif
-	case KERN_SYSVIPC_SHM_INFO:
-#ifdef SYSVSHM
-		infosize = sizeof(shmsi->shminfo);
-		nds = shminfo.shmmni;
-		dssize = sizeof(shmsi->shmids[0]);
-		break;
-#else
-		return (EOPNOTSUPP);
-#endif
-	default:
-		return (EINVAL);
-	}
-	tsize = infosize + (nds * dssize);
+	case KERN_SYSVIPC_SEM_INFO: {
+		struct seminfo seminfo_tmp;
+		struct sem_sysctl_info *info;
+		size_t infolen, avail, i;
+		int error, error1 = 0;
 
-	/* Return just the total size required. */
-	if (where == NULL) {
-		*sizep = tsize;
-		return (0);
-	}
+		rw_enter_read(&sysvsem_lock);
+		memcpy(&seminfo_tmp, &seminfo, sizeof(seminfo_tmp));
+		rw_exit_read(&sysvsem_lock);
 
-	/* Not enough room for even the info struct. */
-	if (buflen < infosize) {
-		*sizep = 0;
-		return (ENOMEM);
-	}
-	bufsiz = min(tsize, buflen);
-	buf = malloc(bufsiz, M_TEMP, M_WAITOK|M_ZERO);
+		infolen = sizeof(seminfo_tmp) +
+		    seminfo_tmp.semmni * sizeof(info->semids[0]);
 
-	switch (*name) {
-#ifdef SYSVSEM
-	case KERN_SYSVIPC_SEM_INFO:
-		semsi = (struct sem_sysctl_info *)buf;
-		semsi->seminfo = seminfo;
-		break;
-#endif
-#ifdef SYSVSHM
-	case KERN_SYSVIPC_SHM_INFO:
-		shmsi = (struct shm_sysctl_info *)buf;
-		shmsi->shminfo = shminfo;
-		break;
-#endif
-	}
-	buflen -= infosize;
+		if (where == NULL) {
+			*sizep = infolen;
+			return (0);
+		}
+		if (*sizep < sizeof(info->seminfo)) {
+			*sizep = 0;
+			return (ENOMEM);
+		}
 
-	ret = 0;
-	if (buflen > 0) {
-		/* Fill in the IPC data structures.  */
-		for (i = 0; i < nds; i++) {
-			if (buflen < dssize) {
-				ret = ENOMEM;
-				break;
-			}
-			switch (*name) {
-#ifdef SYSVSEM
-			case KERN_SYSVIPC_SEM_INFO:
+		avail = infolen = ulmin(*sizep, infolen);
+		info = malloc(infolen, M_TEMP, M_WAITOK | M_ZERO);
+
+		memcpy(&info->seminfo, &seminfo_tmp, sizeof(info->seminfo));
+		avail -= sizeof(info->seminfo);
+
+		if (avail > 0) {
+			KERNEL_LOCK();
+			for (i = 0; i < seminfo_tmp.semmni; i++) {
+				if (avail < sizeof(info->semids[0])) {
+					error1 = ENOMEM;
+					break;
+				}
 				if (sema[i] != NULL) {
-					semsi->semids[i].sem_perm =
+					info->semids[i].sem_perm =
 					    sema[i]->sem_perm;
-					semsi->semids[i].sem_nsems =
+					info->semids[i].sem_nsems =
 					    sema[i]->sem_nsems;
-					semsi->semids[i].sem_otime =
+					info->semids[i].sem_otime =
 					    sema[i]->sem_otime;
-					semsi->semids[i].sem_ctime =
+					info->semids[i].sem_ctime =
 					    sema[i]->sem_ctime;
 				}
+				avail -= sizeof(info->semids[0]);
+			}
+			KERNEL_UNLOCK();
+		}
 
-				break;
+		*sizep = infolen - avail;
+		error = copyout(info, where, *sizep);
+		free(info, M_TEMP, infolen);
+
+		/* If copyout succeeded, use return code set earlier. */
+		return (error ? error : error1);
+	}
 #endif
 #ifdef SYSVSHM
-			case KERN_SYSVIPC_SHM_INFO:
-				if (shmsegs[i] != NULL) {
-					memcpy(&shmsi->shmids[i], shmsegs[i],
-					    dssize);
-					shmsi->shmids[i].shm_internal = NULL;
-				}
+	case KERN_SYSVIPC_SHM_INFO: {
+		struct shminfo shminfo_tmp;
+		struct shm_sysctl_info *info;
+		size_t infolen, avail, i;
+		int error, error1 = 0;
 
-				break;
-#endif
-			}
-			buflen -= dssize;
+		rw_enter_read(&sysvshm_lock);
+		memcpy(&shminfo_tmp, &shminfo, sizeof(shminfo_tmp));
+		rw_exit_read(&sysvshm_lock);
+
+		infolen = sizeof(shminfo_tmp) +
+		    shminfo_tmp.shmmni * sizeof(info->shmids[0]);
+
+		if (where == NULL) {
+			*sizep = infolen;
+			return (0);
 		}
+		if (*sizep < sizeof(info->shminfo)) {
+			*sizep = 0;
+			return (ENOMEM);
+		}
+
+		avail = infolen = ulmin(*sizep, infolen); 
+		info = malloc(infolen, M_TEMP, M_WAITOK | M_ZERO);
+
+		memcpy(&info->shminfo, &shminfo_tmp, sizeof(info->shminfo));
+		avail -= sizeof(info->shminfo);
+
+		if (avail) {
+			KERNEL_LOCK();
+			for (i = 0; i < shminfo_tmp.shmmni; i++) {
+				if (avail < sizeof(info->shmids[0])) {
+					error1 = ENOMEM;
+					break;
+				}
+				if (shmsegs[i]) {
+					info->shmids[i].shm_perm = 
+					    shmsegs[i]->shm_perm;
+					info->shmids[i].shm_lpid =
+					    shmsegs[i]->shm_lpid;
+					info->shmids[i].shm_segsz =
+					    shmsegs[i]->shm_segsz;
+					info->shmids[i].shm_lpid =
+					    shmsegs[i]->shm_lpid;
+					info->shmids[i].shm_cpid =
+					    shmsegs[i]->shm_cpid;
+					if (shmsegs[i]->shm_nattch > SHRT_MAX)
+						info->shmids[i].shm_nattch =
+						    SHRT_MAX;
+					else
+						info->shmids[i].shm_nattch =
+						    shmsegs[i]->shm_nattch;
+					info->shmids[i].shm_atime =
+					    shmsegs[i]->shm_atime;
+					info->shmids[i].__shm_atimensec =
+					    shmsegs[i]->__shm_atimensec;
+					info->shmids[i].shm_dtime =
+					    shmsegs[i]->shm_dtime;
+					info->shmids[i].__shm_dtimensec =
+					    shmsegs[i]->__shm_dtimensec;
+					info->shmids[i].shm_ctime =
+					    shmsegs[i]->shm_ctime;
+					info->shmids[i].__shm_ctimensec =
+					    shmsegs[i]->__shm_ctimensec;
+				}
+				avail -= sizeof(info->shmids[0]);
+			}
+			KERNEL_UNLOCK();
+		}
+
+		*sizep = infolen - avail;
+		error = copyout(info, where, *sizep);
+		free(info, M_TEMP, infolen);
+
+		/* If copyout succeeded, use return code set earlier. */
+		return (error ? error : error1);
 	}
-	*sizep -= buflen;
-	error = copyout(buf, where, *sizep);
-	free(buf, M_TEMP, bufsiz);
-	/* If copyout succeeded, use return code set earlier. */
-	return (error ? error : ret);
+#endif
+	default:
+		return (EOPNOTSUPP);
+
+	}
 }
 #endif /* SYSVMSG || SYSVSEM || SYSVSHM */
 

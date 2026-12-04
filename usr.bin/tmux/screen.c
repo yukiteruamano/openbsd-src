@@ -1,4 +1,4 @@
-/* $OpenBSD: screen.c,v 1.103 2026/06/15 21:41:39 nicm Exp $ */
+/* $OpenBSD: screen.c,v 1.115 2026/12/02 12:09:48 nicm Exp $ */
 
 /*
  * Copyright (c) 2007 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -21,7 +21,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include <vis.h>
 
 #include "tmux.h"
 
@@ -38,6 +37,7 @@ struct screen_sel {
 	u_int		 ey;
 
 	u_int		 clipx;
+	u_int		 offx;
 
 	struct grid_cell cell;
 };
@@ -70,6 +70,7 @@ screen_free_titles(struct screen *s)
 
 	free(s->titles);
 	s->titles = NULL;
+	s->ntitles = 0;
 }
 
 /* Create a new screen. */
@@ -81,6 +82,7 @@ screen_init(struct screen *s, u_int sx, u_int sy, u_int hlimit)
 
 	s->title = xstrdup("");
 	s->titles = NULL;
+	s->ntitles = 0;
 	s->path = NULL;
 
 	s->cstyle = SCREEN_CURSOR_DEFAULT;
@@ -92,7 +94,9 @@ screen_init(struct screen *s, u_int sx, u_int sy, u_int hlimit)
 	s->tabs = NULL;
 	s->sel = NULL;
 
+	s->write_lines = NULL;
 	s->write_list = NULL;
+	s->write_start = s->write_end = s->scroll_lines = 0;
 	s->hyperlinks = NULL;
 
 	screen_reinit(s);
@@ -119,7 +123,7 @@ screen_reinit(struct screen *s)
 	s->saved_cy = UINT_MAX;
 
 	screen_reset_tabs(s);
-
+	grid_free_lines(s->grid, s->grid->hsize, s->grid->sy);
 	grid_clear_lines(s->grid, s->grid->hsize, s->grid->sy, 8);
 
 	screen_clear_selection(s);
@@ -157,6 +161,7 @@ screen_free(struct screen *s)
 	if (s->hyperlinks != NULL)
 		hyperlinks_free(s->hyperlinks);
 	screen_free_titles(s);
+
 }
 
 /* Reset tabs to default, eight spaces apart. */
@@ -177,14 +182,39 @@ screen_reset_tabs(struct screen *s)
 void
 screen_set_default_cursor(struct screen *s, struct options *oo)
 {
-	int	c;
+	struct grid_cell	gc;
+	int			c;
 
-	c = options_get_number(oo, "cursor-colour");
-	s->default_ccolour = c;
+	style_apply(&gc, oo, "cursor-colour", NULL);
+	s->default_ccolour = gc.fg;
 
 	c = options_get_number(oo, "cursor-style");
 	s->default_mode = 0;
 	screen_set_cursor_style(c, &s->default_cstyle, &s->default_mode);
+}
+
+/* Set copy mode cursor style and colour from options. */
+void
+screen_set_copy_cursor(struct screen *s, struct options *oo)
+{
+	struct grid_cell	gc;
+	const char	*colour;
+	int		 c;
+
+	screen_set_default_cursor(s, global_w_options);
+
+	colour = options_get_string(oo, "copy-mode-cursor-colour");
+	if (*colour != '\0') {
+		style_apply(&gc, oo, "copy-mode-cursor-colour", NULL);
+		s->default_ccolour = gc.fg;
+	}
+
+	c = options_get_number(oo, "copy-mode-cursor-style");
+	if (c == 0)
+		return;
+
+	s->default_mode = 0;
+	screen_set_cursor_style(c - 1, &s->default_cstyle, &s->default_mode);
 }
 
 /* Set screen cursor style and mode. */
@@ -236,10 +266,7 @@ screen_set_title(struct screen *s, const char *title, int untrusted)
 {
 	char	*new_title;
 
-	if (untrusted)
-		new_title = clean_name(title, "#");
-	else
-		new_title = clean_name(title, "");
+	new_title = clean_name(title, untrusted);
 	if (new_title == NULL)
 		return (0);
 	free(s->title);
@@ -253,10 +280,7 @@ screen_set_path(struct screen *s, const char *path, int untrusted)
 {
 	char	*new_path;
 
-	if (untrusted)
-		new_path = clean_name(path, "#");
-	else
-		new_path = clean_name(path, "");
+	new_path = clean_name(path, untrusted);
 	if (new_path == NULL)
 		return (0);
 	free(s->path);
@@ -345,6 +369,8 @@ screen_resize_cursor(struct screen *s, u_int sx, u_int sy, int reflow,
 	if (sy < 1)
 		sy = 1;
 
+	if (sx != screen_size_x(s) || sy != screen_size_y(s))
+		s->grid->resize_generation++;
 	if (sx != screen_size_x(s)) {
 		s->grid->sx = sx;
 		screen_reset_tabs(s);
@@ -423,6 +449,7 @@ screen_resize_y(struct screen *s, u_int sy, int eat_empty, u_int *cy)
 		 */
 		available = s->cy;
 		if (gd->flags & GRID_HISTORY) {
+			grid_compact_lines(gd, gd->hsize, needed);
 			gd->hscrolled += needed;
 			gd->hsize += needed;
 		} else if (needed > 0 && available > 0) {
@@ -467,9 +494,8 @@ screen_resize_y(struct screen *s, u_int sy, int eat_empty, u_int *cy)
 
 /* Set selection. */
 void
-screen_set_selection(struct screen *s, u_int sx, u_int sy,
-    u_int ex, u_int ey, u_int rectangle, u_int clipx, int modekeys,
-    struct grid_cell *gc)
+screen_set_selection(struct screen *s, u_int sx, u_int sy, u_int ex, u_int ey,
+    u_int rectangle, int modekeys, struct grid_cell *gc)
 {
 	if (s->sel == NULL)
 		s->sel = xcalloc(1, sizeof *s->sel);
@@ -483,7 +509,16 @@ screen_set_selection(struct screen *s, u_int sx, u_int sy,
 	s->sel->sy = sy;
 	s->sel->ex = ex;
 	s->sel->ey = ey;
-	s->sel->clipx = clipx;
+}
+
+/* Translate visible columns to selection coordinates. */
+void
+screen_set_selection_offset(struct screen *s, u_int clipx, u_int offx)
+{
+	if (s->sel != NULL) {
+		s->sel->clipx = clipx;
+		s->sel->offx = offx;
+	}
 }
 
 /* Clear selection. */
@@ -513,6 +548,7 @@ screen_check_selection(struct screen *s, u_int px, u_int py)
 		return (0);
 	if (px < sel->clipx)
 		return (0);
+	px = px - sel->clipx + sel->offx;
 
 	if (sel->rectangle) {
 		if (sel->sy < sel->ey) {
@@ -664,8 +700,7 @@ screen_reflow(struct screen *s, u_int new_x, u_int *cx, u_int *cy, int cursor)
 int
 screen_alternate_on(struct screen *s, struct grid_cell *gc, int cursor)
 {
-	u_int	sx, sy;
-
+	u_int		 sx, sy;
 	if (SCREEN_IS_ALTERNATE(s))
 		return 0;
 	sx = screen_size_x(s);
@@ -679,6 +714,7 @@ screen_alternate_on(struct screen *s, struct grid_cell *gc, int cursor)
 	}
 	memcpy(&s->saved_cell, gc, sizeof s->saved_cell);
 
+	grid_free_lines(s->grid, screen_hsize(s), sy);
 	grid_view_clear(s->grid, 0, 0, sx, sy, 8);
 
 	s->saved_flags = s->grid->flags;
@@ -691,8 +727,7 @@ screen_alternate_on(struct screen *s, struct grid_cell *gc, int cursor)
 int
 screen_alternate_off(struct screen *s, struct grid_cell *gc, int cursor)
 {
-	u_int	sx = screen_size_x(s), sy = screen_size_y(s);
-
+	u_int		 sx = screen_size_x(s), sy = screen_size_y(s);
 	/*
 	 * If the current size is different, temporarily resize to the old size
 	 * before copying back.
@@ -719,6 +754,10 @@ screen_alternate_off(struct screen *s, struct grid_cell *gc, int cursor)
 			s->cy = screen_size_y(s) - 1;
 		return 0;
 	}
+
+	/* Clamp cursor to the current screen size. */
+	if (s->cy > screen_size_y(s) - 1)
+		s->cy = screen_size_y(s) - 1;
 
 	/* Restore the saved grid. */
 	grid_duplicate_lines(s->grid, screen_hsize(s), s->saved_grid, 0,

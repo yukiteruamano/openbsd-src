@@ -1,4 +1,4 @@
-/*	$OpenBSD: dev.c,v 1.136 2026/06/11 06:56:44 ratchov Exp $	*/
+/*	$OpenBSD: dev.c,v 1.148 2026/11/20 09:18:15 ratchov Exp $	*/
 /*
  * Copyright (c) 2008-2012 Alexandre Ratchov <alex@caoua.org>
  *
@@ -40,7 +40,6 @@ void dev_mix_adjvol(struct dev *);
 void dev_sub_bcopy(struct dev *, struct slot *);
 
 void dev_onmove(struct dev *, int);
-void dev_master(struct dev *, unsigned int);
 void dev_cycle(struct dev *);
 int dev_allocbufs(struct dev *);
 void dev_freebufs(struct dev *);
@@ -48,9 +47,7 @@ int dev_ref(struct dev *);
 void dev_unref(struct dev *);
 int dev_init(struct dev *);
 void dev_done(struct dev *);
-struct dev *dev_bynum(int);
 void dev_del(struct dev *);
-unsigned int dev_roundof(struct dev *, unsigned int);
 void dev_wakeup(struct dev *);
 
 void slot_del(struct slot *);
@@ -141,22 +138,21 @@ size_t
 chans_fmt(char *buf, size_t size, int mode, int pmin, int pmax, int rmin, int rmax)
 {
 	const char *sep = "";
-	char *end = buf + size;
-	char *p = buf;
+	size_t n = 0;
 
 	if (mode & MODE_PLAY) {
-		p += snprintf(p, p < end ? end - p : 0, "play %d:%d", pmin, pmax);
+		n += xsnprintf(buf + n, n < size ? size - n : 0, "play %d:%d", pmin, pmax);
 		sep = ", ";
 	}
 	if (mode & MODE_REC) {
-		p += snprintf(p, p < end ? end - p : 0, "%srec %d:%d", sep, rmin, rmax);
+		n += xsnprintf(buf + n, n < size ? size - n : 0, "%srec %d:%d", sep, rmin, rmax);
 		sep = ", ";
 	}
 	if (mode & MODE_MON) {
-		p += snprintf(p, p < end ? end - p : 0, "%smon", sep);
+		n += xsnprintf(buf + n, n < size ? size - n : 0, "%smon", sep);
 	}
 
-	return p - buf;
+	return n;
 }
 
 /*
@@ -170,7 +166,7 @@ dev_midi_send(struct dev *d, void *msg, int msglen)
 	for (o = opt_list; o != NULL; o = o->next) {
 		if (o->dev != d)
 			continue;
-		midi_send(o->midi, msg, msglen);
+		midi_in(o->midi, msg, msglen);
 	}
 }
 
@@ -529,7 +525,7 @@ dev_sub_bcopy(struct dev *d, struct slot *s)
 void
 dev_cycle(struct dev *d)
 {
-	struct slot *s, **ps;
+	struct slot *s, *snext;
 	unsigned char *base;
 	int nsamp;
 
@@ -573,8 +569,9 @@ dev_cycle(struct dev *d)
 	}
 	if ((d->mode & MODE_REC) && d->decbuf)
 		dec_do(&d->dec, d->decbuf, (unsigned char *)d->rbuf, d->round);
-	ps = &d->slot_list;
-	while ((s = *ps) != NULL) {
+
+	for (s = d->slot_list; s != NULL; s = snext) {
+		snext = s->next;
 #ifdef DEBUG
 		logx(4, "slot%zu: running, skip = %d", s - slot_array, s->skip);
 #endif
@@ -586,7 +583,6 @@ dev_cycle(struct dev *d)
 		slot_skip(s);
 		if (s->skip < 0) {
 			s->skip++;
-			ps = &s->next;
 			continue;
 		}
 
@@ -607,14 +603,14 @@ dev_cycle(struct dev *d)
 			 * layer, so s->mix.buf.used == 0 and we can
 			 * destroy the buffer
 			 */
-			*ps = s->next;
-			s->pstate = SLOT_INIT;
-			s->ops->eof(s->arg);
-			slot_freebufs(s);
-			dev_mix_adjvol(d);
+
 #ifdef DEBUG
 			logx(3, "slot%zu: drained", s - slot_array);
 #endif
+			slot_detach(s);
+			s->pstate = SLOT_INIT;
+			s->ops->eof(s->arg);
+			slot_freebufs(s);
 			continue;
 		}
 
@@ -636,13 +632,10 @@ dev_cycle(struct dev *d)
 			}
 			if (s->xrun == XRUN_IGNORE) {
 				s->delta -= s->round;
-				ps = &s->next;
 			} else if (s->xrun == XRUN_SYNC) {
 				s->skip++;
-				ps = &s->next;
 			} else if (s->xrun == XRUN_ERROR) {
 				s->ops->exit(s->arg);
-				*ps = s->next;
 			} else {
 #ifdef DEBUG
 				logx(0, "slot%zu: bad xrun mode", s - slot_array);
@@ -676,7 +669,6 @@ dev_cycle(struct dev *d)
 			if (s->pstate != SLOT_STOP)
 				s->ops->fill(s->arg);
 		}
-		ps = &s->next;
 	}
 	if ((d->mode & MODE_PLAY) && d->encbuf) {
 		enc_do(&d->enc, (unsigned char *)DEV_PBUF(d),
@@ -772,7 +764,7 @@ dev_new(char *path, struct aparams *par, unsigned int hold, unsigned int autovol
 	d->slot_list = NULL;
 	d->master = MIDI_MAXCTL;
 	d->master_enabled = 0;
-	snprintf(d->name, CTL_NAMEMAX, "%u", d->num);
+	xsnprintf(d->name, CTL_NAMEMAX, "%u", d->num);
 	for (pd = &dev_list; *pd != NULL; pd = &(*pd)->next)
 		;
 	d->next = *pd;
@@ -1618,6 +1610,7 @@ slot_detach(struct slot *s)
 			s->sub.encbuf = NULL;
 		}
 		if (s->sub.resampbuf) {
+			resamp_done(&s->sub.resamp);
 			xfree(s->sub.resampbuf);
 			s->sub.resampbuf = NULL;
 		}
@@ -1629,6 +1622,7 @@ slot_detach(struct slot *s)
 			s->mix.decbuf = NULL;
 		}
 		if (s->mix.resampbuf) {
+			resamp_done(&s->mix.resamp);
 			xfree(s->mix.resampbuf);
 			s->mix.resampbuf = NULL;
 		}
@@ -1726,7 +1720,7 @@ slot_read(struct slot *s)
  * allocate at control slot
  */
 struct ctlslot *
-ctlslot_new(struct opt *o, struct ctlops *ops, void *arg)
+ctlslot_new(struct opt *o, struct midithru *t, struct ctlops *ops, void *arg)
 {
 	struct ctlslot *s;
 	struct ctl *c;
@@ -1742,8 +1736,11 @@ ctlslot_new(struct opt *o, struct ctlops *ops, void *arg)
 		i++;
 	}
 	s->opt = o;
+	s->midithru = t;
 	s->self = 1 << i;
 	if (s->opt != NULL && !opt_ref(s->opt))
+		return NULL;
+	if (s->midithru != NULL && !midithru_ref(s->midithru))
 		return NULL;
 	s->ops = ops;
 	s->arg = arg;
@@ -1775,6 +1772,8 @@ ctlslot_del(struct ctlslot *s)
 	s->ops = NULL;
 	if (s->opt != NULL)
 		opt_unref(s->opt);
+	if (s->midithru)
+		midithru_unref(s->midithru);
 }
 
 int
@@ -1797,6 +1796,9 @@ ctlslot_visible(struct ctlslot *s, struct ctl *c)
 		return (s->opt != NULL && s->opt == c->u.any.arg0);
 	case CTL_APP_LEVEL:
 		return (s->opt != NULL && s->opt == c->u.app_level.opt);
+	case CTL_MIDI_PORT:
+	case CTL_MIDI_THRU:
+		return (s->midithru == c->u.midi.midithru);
 	default:
 		return 0;
 	}
@@ -1847,15 +1849,14 @@ ctlslot_update(struct ctlslot *s)
 size_t
 ctl_node_fmt(char *buf, size_t size, struct ctl_node *c)
 {
-	char *end = buf + size;
-	char *p = buf;
+	size_t n;
 
-	p += snprintf(buf, size, "%s", c->name);
+	n = xsnprintf(buf, size, "%s", c->name);
 
 	if (c->unit >= 0)
-		p += snprintf(p, p < end ? end - p : 0, "%d", c->unit);
+		n += xsnprintf(buf + n, n < size ? size - n : 0, "%d", c->unit);
 
-	return p - buf;
+	return n;
 }
 
 size_t
@@ -1863,48 +1864,53 @@ ctl_scope_fmt(char *buf, size_t size, struct ctl *c)
 {
 	switch (c->scope) {
 	case CTL_HW:
-		return snprintf(buf, size, "hw:%s/%u",
+		return xsnprintf(buf, size, "hw:%s/%u",
 		    c->u.hw.dev->name, c->u.hw.addr);
 	case CTL_DEV_MASTER:
-		return snprintf(buf, size, "dev_master:%s",
+		return xsnprintf(buf, size, "dev_master:%s",
 		    c->u.dev_master.dev->name);
 	case CTL_APP_LEVEL:
-		return snprintf(buf, size, "app_level:%s/%s",
+		return xsnprintf(buf, size, "app_level:%s/%s",
 		    c->u.app_level.opt->name, c->u.app_level.app->name);
 	case CTL_OPT_DEV:
-		return snprintf(buf, size, "opt_dev:%s/%s",
+		return xsnprintf(buf, size, "opt_dev:%s/%s",
 		    c->u.opt_dev.opt->name, c->u.opt_dev.dev->name);
 	case CTL_OPT_MODE:
-		return snprintf(buf, size, "opt_mode:%s/%s",
+		return xsnprintf(buf, size, "opt_mode:%s/%s",
 		    c->u.opt_mode.opt->name, opt_modes[c->u.opt_mode.idx].name);
+	case CTL_MIDI_PORT:
+		return xsnprintf(buf, size, "midi_port:%s/%u",
+		    c->u.midi.midithru->name, c->u.midi.port->num);
+	case CTL_MIDI_THRU:
+		return xsnprintf(buf, size, "midi_thru:%s",
+		    c->u.midi.midithru->name);
 	default:
-		return snprintf(buf, size, "unknown");
+		return xsnprintf(buf, size, "unknown");
 	}
 }
 
 size_t
 ctl_fmt(char *buf, size_t size, struct ctl *c)
 {
-	char *end = buf + size;
-	char *p = buf;
+	size_t n;
 
-	p += snprintf(p, size, "%s/", c->group);
-	p += ctl_node_fmt(p, p < end ? end - p : 0, &c->node0);
-	p += snprintf(p, p < end ? end - p : 0, ".%s", c->func);
+	n = xsnprintf(buf, size, "%s/", c->group);
+	n += ctl_node_fmt(buf + n, n < size ? size - n : 0, &c->node0);
+	n += xsnprintf(buf + n, n < size ? size - n : 0, ".%s", c->func);
 
 	switch (c->type) {
 	case CTL_VEC:
 	case CTL_LIST:
 	case CTL_SEL:
-		p += snprintf(p, p < end ? end - p : 0, "[");
-		p += ctl_node_fmt(p, p < end ? end - p : 0, &c->node1);
-		p += snprintf(p, p < end ? end - p : 0, "]");
+		n += xsnprintf(buf + n, n < size ? size - n : 0, "[");
+		n += ctl_node_fmt(buf + n, n < size ? size - n : 0, &c->node1);
+		n += xsnprintf(buf + n, n < size ? size - n : 0, "]");
 	}
 
 	if (c->display[0] != 0)
-		p += snprintf(p, size, " (%s)", c->display);
+		n += xsnprintf(buf + n, n < size ? size - n : 0, " (%s)", c->display);
 
-	return p - buf;
+	return n;
 }
 
 int
@@ -1949,6 +1955,18 @@ ctl_setval(struct ctl *c, int val)
 		opt_setmode(c->u.opt_mode.opt, c->u.opt_mode.idx, val);
 		c->val_mask = ~0U;
 		c->curval = val;
+		return 1;
+	case CTL_MIDI_PORT:
+		if (midithru_setport(c->u.midi.midithru, c->u.midi.port, val)) {
+			c->val_mask = ~0U;
+			c->curval = val;
+		}
+		return 1;
+	case CTL_MIDI_THRU:
+		if (midithru_setthru(c->u.midi.midithru, val)) {
+			c->val_mask = ~0U;
+			c->curval = val;
+		}
 		return 1;
 	default:
 		logx(2, "ctl%u: not writable", c->addr);
@@ -2004,6 +2022,7 @@ ctl_new(int scope, void *arg0, void *arg1,
 		break;
 	case CTL_OPT_DEV:
 	case CTL_APP_LEVEL:
+	case CTL_MIDI_PORT:
 		c->u.any.arg1 = arg1;
 		break;
 	case CTL_OPT_MODE:
@@ -2073,6 +2092,7 @@ ctl_match(struct ctl *c, int scope, void *arg0, void *arg1)
 		break;
 	case CTL_OPT_DEV:
 	case CTL_APP_LEVEL:
+	case CTL_MIDI_PORT:
 		if (arg1 != NULL && c->u.any.arg1 != arg1)
 			return 0;
 		break;

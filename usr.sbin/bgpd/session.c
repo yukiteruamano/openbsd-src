@@ -1,4 +1,4 @@
-/*	$OpenBSD: session.c,v 1.537 2026/05/14 12:26:44 claudio Exp $ */
+/*	$OpenBSD: session.c,v 1.542 2026/09/25 20:45:41 claudio Exp $ */
 
 /*
  * Copyright (c) 2003, 2004, 2005 Henning Brauer <henning@openbsd.org>
@@ -362,9 +362,7 @@ session_main(int debug, int verbose)
 					bgp_fsm(p, EVNT_START, NULL);
 					break;
 				case Timer_IdleHoldReset:
-					p->IdleHoldTime =
-					    INTERVAL_IDLE_HOLD_INITIAL;
-					p->errcnt = 0;
+					p->IdleHoldTime = 0;
 					timer_stop(&p->timers,
 					    Timer_IdleHoldReset);
 					break;
@@ -416,7 +414,9 @@ session_main(int debug, int verbose)
 			}
 
 			/* are we waiting for a write? */
-			events = POLLIN;
+			events = 0;
+			if (msgbuf_readlen(p->wbuf) < MSG_PROCESS_LIMIT)
+				events |= POLLIN;
 			if (msgbuf_queuelen(p->wbuf) > 0 ||
 			    p->state == STATE_CONNECT)
 				events |= POLLOUT;
@@ -595,10 +595,8 @@ init_peer(struct peer *p, struct bgpd_config *c)
 	peer_cnt++;
 
 	change_state(p, STATE_IDLE, EVNT_NONE);
-	if (p->conf.down)
-		timer_stop(&p->timers, Timer_IdleHold); /* no autostart */
-	else
-		timer_set(&p->timers, Timer_IdleHold, SESSION_CLEAR_DELAY);
+	if (!p->conf.down)
+		bgp_fsm(p, EVNT_START, NULL);
 
 	p->stats.last_updown = getmonotime();
 
@@ -714,15 +712,6 @@ session_accept(int listenfd)
 	}
 
 	p = getpeerbyip(conf, (struct sockaddr *)&cliaddr);
-
-	if (p != NULL && p->state == STATE_IDLE && p->errcnt < 2) {
-		if (timer_running(&p->timers, Timer_IdleHold, NULL)) {
-			/* fast reconnect after clear */
-			p->passive = 1;
-			bgp_fsm(p, EVNT_START, NULL);
-		}
-	}
-
 	if (p != NULL &&
 	    (p->state == STATE_CONNECT || p->state == STATE_ACTIVE)) {
 		if (p->fd != -1) {
@@ -1069,6 +1058,7 @@ session_graceful_restart(struct peer *p)
 	timer_set(&p->timers, Timer_SessionDown,
 	    staletime + INTERVAL_STALE);
 
+	/* remember which AFI/SAFI do a restart */
 	for (i = AID_MIN; i < AID_MAX; i++) {
 		if (p->capa.neg.grestart.flags[i] & CAPA_GR_PRESENT) {
 			imsg_rde(IMSG_SESSION_STALE, p->conf.id,
@@ -1076,13 +1066,14 @@ session_graceful_restart(struct peer *p)
 			log_peer_warnx(&p->conf,
 			    "graceful restart of %s, keeping routes",
 			    aid2str(i));
-			p->capa.neg.grestart.flags[i] |= CAPA_GR_RESTARTING;
+			p->capa.neg.grestart.flags[i] = CAPA_GR_RESTARTING;
 		} else if (p->capa.neg.mp[i]) {
 			imsg_rde(IMSG_SESSION_NOGRACE, p->conf.id,
 			    &i, sizeof(i));
 			log_peer_warnx(&p->conf,
 			    "graceful restart of %s, flushing routes",
 			    aid2str(i));
+			p->capa.neg.grestart.flags[i] = 0;
 		}
 	}
 }
@@ -1098,9 +1089,10 @@ session_graceful_stop(struct peer *p)
 		 * In all other cases the session was already flushed when the
 		 * session went down or when the new open message was parsed.
 		 */
-		if (p->capa.neg.grestart.flags[i] & CAPA_GR_RESTARTING)
+		if ((p->capa.neg.grestart.flags[i] & (CAPA_GR_RESTARTING |
+		    CAPA_GR_FINISHED)) == CAPA_GR_RESTARTING)
 			session_graceful_flush(p, i, "time-out");
-		p->capa.neg.grestart.flags[i] &= ~CAPA_GR_RESTARTING;
+		p->capa.neg.grestart.flags[i] |= CAPA_GR_FINISHED;
 	}
 }
 
@@ -1206,9 +1198,8 @@ session_dispatch_imsg(struct imsgbuf *imsgbuf, int idx, u_int *listener_cnt)
 	uint8_t			 errcode, subcode;
 
 	while (imsgbuf) {
-		if ((n = imsg_get(imsgbuf, &imsg)) == -1)
-			fatal("session_dispatch_imsg: imsg_get error");
-
+		if ((n = imsgbuf_get(imsgbuf, &imsg)) == -1)
+			fatal("session_dispatch_imsg: imsgbuf_get error");
 		if (n == 0)
 			break;
 
@@ -1564,18 +1555,18 @@ session_dispatch_imsg(struct imsgbuf *imsgbuf, int idx, u_int *listener_cnt)
 			}
 			if (aid < AID_MIN || aid >= AID_MAX)
 				fatalx("IMSG_SESSION_RESTARTED: bad AID");
-			if (p->capa.neg.grestart.flags[aid] &
+			if ((p->capa.neg.grestart.flags[aid] &
+			    (CAPA_GR_RESTARTING | CAPA_GR_FINISHED)) ==
 			    CAPA_GR_RESTARTING) {
 				log_peer_warnx(&p->conf,
 				    "graceful restart of %s finished",
 				    aid2str(aid));
-				p->capa.neg.grestart.flags[aid] &=
-				    ~CAPA_GR_RESTARTING;
-				timer_stop(&p->timers, Timer_RestartTimeout);
-
 				/* signal back to RDE to cleanup stale routes */
 				imsg_rde(IMSG_SESSION_RESTARTED,
 				    peerid, &aid, sizeof(aid));
+
+				p->capa.neg.grestart.flags[aid] |=
+				    CAPA_GR_FINISHED;
 			}
 			break;
 		default:

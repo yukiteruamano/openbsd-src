@@ -1,4 +1,4 @@
-/* $OpenBSD: kex-names.c,v 1.7 2026/02/14 00:18:34 jsg Exp $ */
+/* $OpenBSD: kex-names.c,v 1.11 2026/10/30 08:11:21 djm Exp $ */
 /*
  * Copyright (c) 2000, 2001 Markus Friedl.  All rights reserved.
  *
@@ -64,6 +64,8 @@ static const struct kexalg kexalgs[] = {
 	    SSH_DIGEST_SHA384, KEX_NOT_PQ },
 	{ KEX_ECDH_SHA2_NISTP521, KEX_ECDH_SHA2, NID_secp521r1,
 	    SSH_DIGEST_SHA512, KEX_NOT_PQ },
+	{ KEX_MLKEM768NISTP256_SHA256, KEX_KEM_MLKEM768ECDH_SHA256,
+	    NID_X9_62_prime256v1, SSH_DIGEST_SHA256, KEX_IS_PQ },
 #endif
 	{ KEX_CURVE25519_SHA256, KEX_C25519_SHA256, 0,
 	    SSH_DIGEST_SHA256, KEX_NOT_PQ },
@@ -256,13 +258,12 @@ kex_assemble_names(char **listp, const char *def, const char *all)
 		list = tmp;
 	} else if (*list == '-') {
 		/* Remove names from default list */
-		if ((*listp = match_filter_denylist(def, list + 1)) == NULL) {
+		if ((ret = match_filter_denylist(def, list + 1)) == NULL) {
 			r = SSH_ERR_ALLOC_FAIL;
 			goto fail;
 		}
-		free(list);
 		/* filtering has already been done */
-		return 0;
+		goto done;
 	} else if (*list == '^') {
 		/* Place names at head of default list */
 		if ((tmp = kex_names_cat(list + 1, def)) == NULL) {
@@ -304,6 +305,7 @@ kex_assemble_names(char **listp, const char *def, const char *all)
 		free(ret);
 		ret = tmp;
 	}
+ done:
 	if (ret == NULL || *ret == '\0') {
 		/* An empty name-list is an error */
 		/* XXX better error code? */

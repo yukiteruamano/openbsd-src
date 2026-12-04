@@ -1,4 +1,4 @@
-/*	$OpenBSD: frag6.c,v 1.96 2026/05/15 09:42:46 sashan Exp $	*/
+/*	$OpenBSD: frag6.c,v 1.100 2026/11/25 21:01:18 bluhm Exp $	*/
 /*	$KAME: frag6.c,v 1.40 2002/05/27 21:40:31 itojun Exp $	*/
 
 /*
@@ -56,7 +56,8 @@ struct mutex frag6_mutex = MUTEX_INITIALIZER(IPL_SOFTNET);
 
 u_int frag6_nfragpackets;			/* [Q] */
 u_int frag6_nfrags;				/* [Q] */
-TAILQ_HEAD(ip6q_head, ip6q) frag6_queue;	/* [Q] ip6 reassemble queue */
+TAILQ_HEAD(ip6q_head, ip6q) frag6_queue =	/* [Q] ip6 reassemble queue */
+    TAILQ_HEAD_INITIALIZER(frag6_queue);
 
 void frag6_freef(struct ip6q *);
 void frag6_unlink(struct ip6q *, struct ip6q_head *);
@@ -74,8 +75,6 @@ frag6_init(void)
 	    0, IPL_SOFTNET, 0, "ip6af", NULL);
 	pool_init(&ip6q_pool, sizeof(struct ip6q),
 	    0, IPL_SOFTNET, 0, "ip6q", NULL);
-
-	TAILQ_INIT(&frag6_queue);
 }
 
 /*
@@ -122,6 +121,7 @@ frag6_input(struct mbuf **mp, int *offp, int proto, int af,
 	int offset = *offp, nxt, i, next;
 	int first_frag = 0;
 	int fragoff, frgpartlen;	/* must be larger than u_int16_t */
+	u_int rdomain;
 	u_int8_t ecn, ecn0;
 
 	ip6 = mtod(*mp, struct ip6_hdr *);
@@ -162,7 +162,7 @@ frag6_input(struct mbuf **mp, int *offp, int proto, int af,
 	 */
 	fragoff = ntohs(ip6f->ip6f_offlg & IP6F_OFF_MASK);
 	if (fragoff == 0 && !(ip6f->ip6f_offlg & IP6F_MORE_FRAG)) {
-		ip6stat_inc(ip6s_reassembled);
+		ip6stat_inc(ip6s_atomicfrags);
 		*offp = offset;
 		return ip6f->ip6f_nxt;
 	}
@@ -181,14 +181,18 @@ frag6_input(struct mbuf **mp, int *offp, int proto, int af,
 	 */
 	if (frag6_nfrags >= atomic_load_int(&ip6_maxfrags)) {
 		mtx_leave(&frag6_mutex);
-		goto dropfrag;
+		ip6stat_inc(ip6s_fragoverflow);
+		goto freefrag;
 	}
 
-	TAILQ_FOREACH(q6, &frag6_queue, ip6q_queue)
+	rdomain = rtable_l2((*mp)->m_pkthdr.ph_rtableid);
+	TAILQ_FOREACH(q6, &frag6_queue, ip6q_queue) {
 		if (ip6f->ip6f_ident == q6->ip6q_ident &&
 		    IN6_ARE_ADDR_EQUAL(&ip6->ip6_src, &q6->ip6q_src) &&
-		    IN6_ARE_ADDR_EQUAL(&ip6->ip6_dst, &q6->ip6q_dst))
+		    IN6_ARE_ADDR_EQUAL(&ip6->ip6_dst, &q6->ip6q_dst) &&
+		    rdomain == q6->ip6q_rdomain)
 			break;
+	}
 
 	if (q6 == NULL) {
 		/*
@@ -204,24 +208,27 @@ frag6_input(struct mbuf **mp, int *offp, int proto, int af,
 		if (frag6_nfragpackets >=
 		    atomic_load_int(&ip6_maxfragpackets)) {
 			mtx_leave(&frag6_mutex);
-			goto dropfrag;
+			ip6stat_inc(ip6s_fragoverflow);
+			goto freefrag;
 		}
-		frag6_nfragpackets++;
 		q6 = pool_get(&ip6q_pool, PR_NOWAIT | PR_ZERO);
 		if (q6 == NULL) {
 			mtx_leave(&frag6_mutex);
-			goto dropfrag;
+			ip6stat_inc(ip6s_fragnomem);
+			goto freefrag;
 		}
 
+		frag6_nfragpackets++;
 		TAILQ_INSERT_HEAD(&frag6_queue, q6, ip6q_queue);
 
 		/* ip6q_nxt will be filled afterwards, from 1st fragment */
 		LIST_INIT(&q6->ip6q_asfrag);
-		q6->ip6q_ident	= ip6f->ip6f_ident;
-		q6->ip6q_ttl	= IPV6_FRAGTTL;
-		q6->ip6q_src	= ip6->ip6_src;
-		q6->ip6q_dst	= ip6->ip6_dst;
-		q6->ip6q_ecn	= (ntohl(ip6->ip6_flow) >> 20) & IPTOS_ECN_MASK;
+		q6->ip6q_rdomain = rdomain;
+		q6->ip6q_ident = ip6f->ip6f_ident;
+		q6->ip6q_ttl = IPV6_FRAGTTL;
+		q6->ip6q_src = ip6->ip6_src;
+		q6->ip6q_dst = ip6->ip6_dst;
+		q6->ip6q_ecn = (ntohl(ip6->ip6_flow) >> 20) & IPTOS_ECN_MASK;
 		q6->ip6q_unfrglen = -1;	/* The 1st fragment has not arrived. */
 		q6->ip6q_nfrag = 0;
 	}
@@ -298,7 +305,8 @@ frag6_input(struct mbuf **mp, int *offp, int proto, int af,
 	ip6af = pool_get(&ip6af_pool, PR_NOWAIT | PR_ZERO);
 	if (ip6af == NULL) {
 		mtx_leave(&frag6_mutex);
-		goto dropfrag;
+		ip6stat_inc(ip6s_fragnomem);
+		goto freefrag;
 	}
 	ip6af->ip6af_mff = ip6f->ip6f_offlg & IP6F_MORE_FRAG;
 	ip6af->ip6af_off = fragoff;
@@ -413,7 +421,7 @@ frag6_input(struct mbuf **mp, int *offp, int proto, int af,
 		frag6_nfragpackets--;
 		mtx_leave(&frag6_mutex);
 		pool_put(&ip6q_pool, q6);
-		goto dropfrag;
+		goto failfrag;
 	}
 	ip6 = mtod(*mp, struct ip6_hdr *);
 	ip6->ip6_plen = htons(next);
@@ -430,7 +438,7 @@ frag6_input(struct mbuf **mp, int *offp, int proto, int af,
 		frag6_nfragpackets--;
 		mtx_leave(&frag6_mutex);
 		pool_put(&ip6q_pool, q6);
-		goto dropfrag;
+		goto failfrag;
 	}
 
 	TAILQ_REMOVE(&frag6_queue, q6, ip6q_queue);
@@ -452,7 +460,7 @@ frag6_input(struct mbuf **mp, int *offp, int proto, int af,
 
 		prvnxtp = ip6_exthdr_get(mp, prvnxt, sizeof(*prvnxtp));
 		if (prvnxtp == NULL)
-			goto dropfrag;
+			goto failfrag;
 		*prvnxtp = nxt;
 	}
 
@@ -478,13 +486,19 @@ frag6_input(struct mbuf **mp, int *offp, int proto, int af,
 		m_freem(af6->ip6af_m);
 		pool_put(&ip6af_pool, af6);
 	}
-	ip6stat_add(ip6s_fragdropped, q6->ip6q_nfrag + 1);
+	ip6stat_inc(ip6s_fragfail);
 	pool_put(&ip6q_pool, q6);
+	m_freemp(mp);
+	return IPPROTO_DONE;
+
+ failfrag:
+	ip6stat_inc(ip6s_fragfail);
 	m_freemp(mp);
 	return IPPROTO_DONE;
 
  dropfrag:
 	ip6stat_inc(ip6s_fragdropped);
+ freefrag:
 	m_freemp(mp);
 	return IPPROTO_DONE;
 }
@@ -598,7 +612,7 @@ frag6_slowtimo(void)
 	 */
 	while (frag6_nfragpackets > ip6_maxfragpackets_local &&
 	    !TAILQ_EMPTY(&frag6_queue)) {
-		ip6stat_inc(ip6s_fragoverflow);
+		ip6stat_inc(ip6s_fragfail);
 		frag6_unlink(TAILQ_LAST(&frag6_queue, ip6q_head), &rmq6);
 	}
 

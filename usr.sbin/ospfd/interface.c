@@ -1,4 +1,4 @@
-/*	$OpenBSD: interface.c,v 1.88 2024/08/21 15:18:00 florian Exp $ */
+/*	$OpenBSD: interface.c,v 1.90 2026/11/30 09:55:23 claudio Exp $ */
 
 /*
  * Copyright (c) 2005 Claudio Jeker <claudio@openbsd.org>
@@ -227,12 +227,9 @@ if_del(struct iface *iface)
 	while ((nbr = LIST_FIRST(&iface->nbr_list)) != NULL)
 		nbr_del(nbr);
 
-	if (evtimer_pending(&iface->hello_timer, NULL))
-		evtimer_del(&iface->hello_timer);
-	if (evtimer_pending(&iface->wait_timer, NULL))
-		evtimer_del(&iface->wait_timer);
-	if (evtimer_pending(&iface->lsack_tx_timer, NULL))
-		evtimer_del(&iface->lsack_tx_timer);
+	evtimer_del(&iface->hello_timer);
+	evtimer_del(&iface->wait_timer);
+	evtimer_del(&iface->lsack_tx_timer);
 
 	ls_ack_list_clr(iface);
 	md_list_clr(&iface->auth_md_list);
@@ -704,7 +701,7 @@ struct if_group_count {
 	int				count;
 };
 
-LIST_HEAD(,if_group_count) ifglist = LIST_HEAD_INITIALIZER(ifglist);
+LIST_HEAD(, if_group_count) ifglist = LIST_HEAD_INITIALIZER(ifglist);
 
 int
 if_join_group(struct iface *iface, struct in_addr *addr)

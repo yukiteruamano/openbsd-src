@@ -1,4 +1,4 @@
-#	$OpenBSD: RAMDISK_CD,v 1.215 2026/05/14 16:22:31 mglocker Exp $
+#	$OpenBSD: RAMDISK_CD,v 1.219 2026/10/08 18:54:03 claudio Exp $
 
 machine		amd64
 maxusers	4
@@ -19,6 +19,7 @@ option		UDF
 option		MSDOSFS
 option		INET6
 option		CRYPTO
+option		AMDSEV
 
 option		FONT_SPLEEN8x16
 option		FONT_SPLEEN12x24
@@ -145,6 +146,8 @@ uath*		at uhub?		# Atheros AR5005UG/AR5005UX
 otus*		at uhub?		# Atheros AR9001U
 athn*		at uhub?		# Atheros AR9002U
 bwfm*		at uhub?		# Broadcom FullMAC
+urndis*		at uhub?		# Remote NDIS Ethernet
+uncm*		at uhub?		# Network Control Model
 
 pckbc0		at isa?			# PC keyboard controller
 pckbd*		at pckbc?		# PC keyboard
@@ -304,6 +307,7 @@ pgt*		at cardbus?		# Prism54 Full-MAC
 malo*		at pci?			# Marvell 88W8385
 malo*		at cardbus?		# Marvell Libertas
 malo*		at pcmcia?		# Marvell 88W8385
+mwx*		at pci?			# Mediatek 802.11ax/be
 
 exphy*		at mii?			# 3Com internal PHYs
 inphy*		at mii?			# Intel 82555 PHYs

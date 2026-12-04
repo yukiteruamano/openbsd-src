@@ -1,4 +1,4 @@
-/*	$OpenBSD: malloc.c,v 1.300 2025/10/23 18:49:46 miod Exp $	*/
+/*	$OpenBSD: malloc.c,v 1.303 2026/11/13 07:13:50 otto Exp $	*/
 /*
  * Copyright (c) 2008, 2010, 2011, 2016, 2023 Otto Moerbeek <otto@drijf.net>
  * Copyright (c) 2012 Matthew Dempsky <matthew@openbsd.org>
@@ -569,6 +569,7 @@ omalloc_init(void)
 		do {
 			mopts.chunk_canaries = arc4random();
 		} while ((u_char)mopts.chunk_canaries == 0 ||
+		    (u_char)mopts.chunk_canaries == SOME_JUNK ||
 		    (u_char)mopts.chunk_canaries == SOME_FREEJUNK);
 }
 
@@ -1235,7 +1236,7 @@ validate_canary(struct dir_info *d, u_char *ptr, size_t sz, size_t allocated)
 	q = p + check_sz;
 
 	while (p < q) {
-		if (*p != (u_char)mopts.chunk_canaries && *p != SOME_JUNK) {
+		if (*p != (u_char)mopts.chunk_canaries) {
 			wrterror(d, "canary corrupted %p[%tu]@%zu/%zu%s",
 			    ptr, p - ptr, sz, allocated,
 			    *p == SOME_FREEJUNK ? " (double free?)" : "");
@@ -1247,15 +1248,18 @@ validate_canary(struct dir_info *d, u_char *ptr, size_t sz, size_t allocated)
 static inline uint32_t
 find_chunknum(struct dir_info *d, struct chunk_info *info, void *ptr, int check)
 {
+	uintptr_t offset;
 	uint32_t chunknum;
 
 	if (info->canary != (u_short)d->canary1)
 		wrterror(d, "chunk info corrupted");
 
 	/* Find the chunk number on the page */
-	chunknum = ((uintptr_t)ptr & MALLOC_PAGEMASK) / B2ALLOC(info->bucket);
+	offset = (uintptr_t)ptr & MALLOC_PAGEMASK;
+	chunknum = offset / B2ALLOC(info->bucket);
 
-	if ((uintptr_t)ptr & (MALLOC_MINSIZE - 1))
+	if (chunknum >= info->total ||
+	    offset != chunknum * B2ALLOC(info->bucket))
 		wrterror(d, "modified chunk-pointer %p", ptr);
 	if (CHUNK_FREE(info, chunknum))
 		wrterror(d, "double free %p", ptr);
@@ -1363,7 +1367,8 @@ omalloc(struct dir_info *pool, size_t sz, int zero_fill)
 				else
 					memset(p, SOME_JUNK,
 					    psz - mopts.malloc_guard);
-			} else if (mopts.chunk_canaries)
+			}
+			if (mopts.chunk_canaries)
 				fill_canary(p, sz - mopts.malloc_guard,
 				    psz - mopts.malloc_guard);
 		}
@@ -1633,6 +1638,10 @@ ofree(struct dir_info **argpool, void *p, int clear, int check, size_t argsz)
 			/* shifted towards the end */
 			if (p != MALLOC_MOVE(r->p, sz))
 				wrterror(pool, "bogus moved pointer %p", p);
+			if (clear) {
+				explicit_bzero(p, argsz);
+				clear = 0;
+			}
 			p = r->p;
 		}
 		if (mopts.malloc_guard) {
@@ -2272,7 +2281,8 @@ omemalign(struct dir_info *pool, size_t alignment, size_t sz, int zero_fill)
 			    SOME_JUNK, psz - sz);
 		else
 			memset(p, SOME_JUNK, psz - mopts.malloc_guard);
-	} else if (mopts.chunk_canaries)
+	}
+	if (mopts.chunk_canaries)
 		fill_canary(p, sz - mopts.malloc_guard,
 		    psz - mopts.malloc_guard);
 

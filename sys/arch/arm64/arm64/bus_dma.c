@@ -1,4 +1,4 @@
-/*	$OpenBSD: bus_dma.c,v 1.15 2026/05/19 13:05:47 kettenis Exp $ */
+/*	$OpenBSD: bus_dma.c,v 1.18 2026/08/07 19:07:30 kettenis Exp $ */
 
 /*
  * Copyright (c) 2003-2004 Opsycon AB  (www.opsycon.se / www.opsycon.com)
@@ -137,7 +137,7 @@ _dmamap_create(bus_dma_tag_t t, bus_size_t size, int nsegments,
 {
 	struct uvm_constraint_range *constraint = &no_constraint;
 	int use_bounce_buffer = 0;
-	struct machine_bus_dmamap *map;
+	struct bus_dmamap *map;
 	struct pglist mlist;
 	struct vm_page **pg, *pgnext;
 	size_t mapsize, sz, ssize;
@@ -163,7 +163,7 @@ _dmamap_create(bus_dma_tag_t t, bus_size_t size, int nsegments,
 	 * The bus_dmamap_t includes one bus_dma_segment_t, hence
 	 * the (nsegments - 1).
 	 */
-	mapsize = sizeof(struct machine_bus_dmamap) +
+	mapsize = sizeof(struct bus_dmamap) +
 	    (sizeof(bus_dma_segment_t) * (nsegments - 1));
 
 	if (use_bounce_buffer) {
@@ -179,7 +179,7 @@ _dmamap_create(bus_dma_tag_t t, bus_size_t size, int nsegments,
 	    (M_NOWAIT | M_ZERO) : (M_WAITOK | M_ZERO))) == NULL)
 		return (ENOMEM);
 
-	map = (struct machine_bus_dmamap *)mapstore;
+	map = (struct bus_dmamap *)mapstore;
 	map->_dm_size = size;
 	map->_dm_segcnt = nsegments;
 	map->_dm_maxsegsz = maxsegsz;
@@ -249,7 +249,7 @@ _dmamap_destroy(bus_dma_tag_t t, bus_dmamap_t map)
 		    &kv_any, &kp_none);
 	}
 
-	mapsize = sizeof(struct machine_bus_dmamap) +
+	mapsize = sizeof(struct bus_dmamap) +
 	    (sizeof(bus_dma_segment_t) * (map->_dm_segcnt - 1));
 	mapsize += sizeof(struct vm_page *) * map->_dm_npages;
 
@@ -488,7 +488,7 @@ _dmamap_load_raw(bus_dma_tag_t t, bus_dmamap_t map, bus_dma_segment_t *segs,
 				    (map->_dm_boundary == 0 ||
 				     (map->dm_segs[seg].ds_addr & bmask) ==
 				     (paddr & bmask)) &&
-				    (t->_flags & BUS_DMA_COHERENT || !bounce ||
+				    ((t->_flags & BUS_DMA_COHERENT && !bounce) ||
 				     (map->dm_segs[seg]._ds_vaddr +
 				     map->dm_segs[seg].ds_len == vaddr)))
 					map->dm_segs[seg].ds_len += sgsize;
@@ -880,7 +880,7 @@ _dmamap_load_buffer(bus_dma_tag_t t, bus_dmamap_t map, void *buf,
 			    (map->_dm_boundary == 0 ||
 			     (map->dm_segs[seg].ds_addr & bmask) ==
 			     ((bus_addr_t)curaddr & bmask)) &&
-			    (t->_flags & BUS_DMA_COHERENT || !bounce ||
+			    ((t->_flags & BUS_DMA_COHERENT && !bounce) ||
 			     (map->dm_segs[seg]._ds_vaddr +
 			     map->dm_segs[seg].ds_len == vaddr)))
 				map->dm_segs[seg].ds_len += sgsize;

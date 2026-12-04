@@ -1,4 +1,4 @@
-#	$OpenBSD: Makefile.inc,v 1.106 2026/06/14 03:59:34 djm Exp $
+#	$OpenBSD: Makefile.inc,v 1.108 2026/11/27 18:15:18 djm Exp $
 
 .include <bsd.own.mk>
 
@@ -34,6 +34,7 @@ WARNINGS=yes
 
 OPENSSL?=	yes
 ZLIB?=		yes
+ASR?=		yes
 
 .if (${OPENSSL:L} == "yes")
 CFLAGS+=	-DWITH_OPENSSL
@@ -41,6 +42,10 @@ CFLAGS+=	-DWITH_OPENSSL
 
 .if (${ZLIB:L} == "yes")
 CFLAGS+=	-DWITH_ZLIB
+.endif
+
+.if (${ASR:L} == "yes")
+CFLAGS+=	-DWITH_ASR
 .endif
 
 CFLAGS+=	-DENABLE_PKCS11
@@ -66,6 +71,7 @@ SRCS_KEX+=	kexecdh.c
 SRCS_KEX+=	kexgex.c
 SRCS_KEXC+=	kexgexc.c
 SRCS_KEXS+=	kexgexs.c
+SRCS_KEX+=	kexmlkem768ecdh.c
 .endif
 SRCS_KEX+=	kexc25519.c
 SRCS_KEX+=	smult_curve25519_ref.c

@@ -1,4 +1,4 @@
-/*	$OpenBSD: ip_mroute.c,v 1.150 2025/07/19 16:40:40 mvs Exp $	*/
+/*	$OpenBSD: ip_mroute.c,v 1.156 2026/11/06 19:37:32 claudio Exp $	*/
 /*	$NetBSD: ip_mroute.c,v 1.85 2004/04/26 01:31:57 matt Exp $	*/
 
 /*
@@ -79,6 +79,8 @@
 /*
  * Locks used to protect data:
  *	I	immutable after creation
+ *	R	multicast router lock
+ *	S	socket lock
  */
 
 /* #define MCAST_DEBUG */
@@ -96,18 +98,24 @@ int mcast_debug = 1;
 	do { } while (0)
 #endif
 
+struct rwlock mrt_routerlock = RWLOCK_INITIALIZER("mrouter");
+
 /*
- * Globals.  All but ip_mrouter and ip_mrtproto could be static,
- * except for netstat or debugging purposes.
+ * Kernel multicast routing API capabilities and setup.
+ * If more API capabilities are added to the kernel, they should be
+ * recorded in `mrt_api_support'.
  */
-struct socket	*ip_mrouter[RT_TABLEID_MAX + 1];
-struct rttimer_queue ip_mrouterq;
-uint64_t	 mrt_count[RT_TABLEID_MAX + 1];
-int		ip_mrtproto = IGMP_DVMRP;    /* [I] for netstat only */
+static const u_int32_t mrt_api_support =
+    MRT_MFC_FLAGS_DISABLE_WRONGVIF | MRT_MFC_RP;
+
+struct rttimer_queue mrt_timer;
+struct socket	*mrt_mrouter[RT_TABLEID_MAX + 1];	/* [R] */
+uint32_t	 mrt_api_config[RT_TABLEID_MAX + 1];	/* [R] */
+int		 mrt_api_locked[RT_TABLEID_MAX + 1];	/* [S] */
+int		 ip_mrtproto = IGMP_DVMRP;	/* [I] for netstat only */
 
 struct cpumem *mrtcounters;
 
-struct rtentry	*mfc_find(struct ifnet *, struct in_addr *, unsigned int);
 int get_sg_cnt(unsigned int, struct sioc_sg_req *);
 int get_vif_cnt(unsigned int, struct sioc_vif_req *);
 int mrt_rtwalk_mfcsysctl(struct rtentry *, void *, unsigned int);
@@ -117,30 +125,21 @@ int get_version(struct mbuf *);
 int add_vif(struct socket *, struct mbuf *);
 int del_vif(struct socket *, struct mbuf *);
 void update_mfc_params(struct mfcctl2 *, int, unsigned int);
-void mfc_expire_route(struct rtentry *, u_int);
 int mfc_add(struct mfcctl2 *, struct in_addr *, struct in_addr *,
     int, unsigned int, int);
 int add_mfc(struct socket *, struct mbuf *);
 int del_mfc(struct socket *, struct mbuf *);
 int set_api_config(struct socket *, struct mbuf *); /* chose API capabilities */
 int get_api_support(struct mbuf *);
-int get_api_config(struct mbuf *);
-int socket_send(struct socket *, struct mbuf *,
-			    struct sockaddr_in *);
+int get_api_config(struct socket *, struct mbuf *);
+int socket_send(struct socket *, struct mbuf *, struct sockaddr_in *);
 int ip_mdq(struct mbuf *, struct ifnet *, struct rtentry *, int);
+void mfc_expire_route(struct rtentry *, u_int);
 struct ifnet *if_lookupbyvif(vifi_t, unsigned int);
+struct rtentry *mfc_find(struct ifnet *, struct in_addr *, unsigned int);
 struct rtentry *rt_mcast_add(struct ifnet *, struct sockaddr *,
     struct sockaddr *);
 void mrt_mcast_del(struct rtentry *, unsigned int);
-
-/*
- * Kernel multicast routing API capabilities and setup.
- * If more API capabilities are added to the kernel, they should be
- * recorded in `mrt_api_support'.
- */
-static const u_int32_t mrt_api_support = (MRT_MFC_FLAGS_DISABLE_WRONGVIF |
-					  MRT_MFC_RP);
-static u_int32_t mrt_api_config = 0;
 
 /*
  * Find a route for a given Multicast group address.
@@ -185,39 +184,34 @@ mfc_find(struct ifnet *ifp, struct in_addr *group, unsigned int rtableid)
 int
 ip_mrouter_set(struct socket *so, int optname, struct mbuf *m)
 {
-	struct inpcb *inp = sotoinpcb(so);
 	int error;
 
-	if (optname != MRT_INIT &&
-	    so != ip_mrouter[inp->inp_rtableid])
+	switch (optname) {
+	case MRT_INIT:
+		error = ip_mrouter_init(so, m);
+		break;
+	case MRT_DONE:
+		error = ip_mrouter_done(so);
+		break;
+	case MRT_ADD_VIF:
+		error = add_vif(so, m);
+		break;
+	case MRT_DEL_VIF:
+		error = del_vif(so, m);
+		break;
+	case MRT_ADD_MFC:
+		error = add_mfc(so, m);
+		break;
+	case MRT_DEL_MFC:
+		error = del_mfc(so, m);
+		break;
+	case MRT_API_CONFIG:
+		error = set_api_config(so, m);
+		break;
+	default:
 		error = ENOPROTOOPT;
-	else
-		switch (optname) {
-		case MRT_INIT:
-			error = ip_mrouter_init(so, m);
-			break;
-		case MRT_DONE:
-			error = ip_mrouter_done(so);
-			break;
-		case MRT_ADD_VIF:
-			error = add_vif(so, m);
-			break;
-		case MRT_DEL_VIF:
-			error = del_vif(so, m);
-			break;
-		case MRT_ADD_MFC:
-			error = add_mfc(so, m);
-			break;
-		case MRT_DEL_MFC:
-			error = del_mfc(so, m);
-			break;
-		case MRT_API_CONFIG:
-			error = set_api_config(so, m);
-			break;
-		default:
-			error = ENOPROTOOPT;
-			break;
-		}
+		break;
+	}
 
 	return (error);
 }
@@ -229,28 +223,42 @@ int
 ip_mrouter_get(struct socket *so, int optname, struct mbuf *m)
 {
 	struct inpcb *inp = sotoinpcb(so);
+	unsigned int rtableid = inp->inp_rtableid;
 	int error;
 
-	if (so != ip_mrouter[inp->inp_rtableid])
-		error = ENOPROTOOPT;
-	else {
-		switch (optname) {
-		case MRT_VERSION:
-			error = get_version(m);
-			break;
-		case MRT_API_SUPPORT:
-			error = get_api_support(m);
-			break;
-		case MRT_API_CONFIG:
-			error = get_api_config(m);
-			break;
-		default:
-			error = ENOPROTOOPT;
-			break;
-		}
+	soassertlocked(so);
+
+	rw_enter_read(&mrt_routerlock);
+
+	if (so != mrt_mrouter[rtableid]) {
+		error = EPROTONOSUPPORT;
+		goto out;
 	}
 
+	switch (optname) {
+	case MRT_VERSION:
+		error = get_version(m);
+		break;
+	case MRT_API_SUPPORT:
+		error = get_api_support(m);
+		break;
+	case MRT_API_CONFIG:
+		error = get_api_config(so, m);
+		break;
+	default:
+		error = ENOPROTOOPT;
+		break;
+	}
+ out:
+	rw_exit_read(&mrt_routerlock);
+
 	return (error);
+}
+
+int
+ip_mrouter_active(u_int rtableid)
+{
+	return (READ_ONCE(mrt_mrouter[rtableid]) != NULL);
 }
 
 void
@@ -258,7 +266,7 @@ mrt_init(void)
 {
 	mrtcounters = counters_alloc(mrts_ncounters);
 
-	rt_timer_queue_init(&ip_mrouterq, MCAST_EXPIRE_FREQUENCY,
+	rt_timer_queue_init(&mrt_timer, MCAST_EXPIRE_FREQUENCY,
 	    &mfc_expire_route);
 }
 
@@ -268,36 +276,46 @@ mrt_init(void)
 int
 mrt_ioctl(struct socket *so, u_long cmd, caddr_t data)
 {
-	struct inpcb *inp = sotoinpcb(so);
+	struct inpcb *inp;
+	unsigned int rtableid;
 	int error;
 
-	if (inp == NULL)
-		return (ENOTCONN);
+	solock_shared(so);
 
-	KERNEL_LOCK();
+	inp = sotoinpcb(so);
+	if (inp == NULL) {
+		error = ENOTCONN;
+		goto sounlock;
+	}
+	rtableid = inp->inp_rtableid;
 
-	if (so != ip_mrouter[inp->inp_rtableid])
-		error = EINVAL;
-	else
-		switch (cmd) {
-		case SIOCGETVIFCNT:
-			NET_LOCK_SHARED();
-			error = get_vif_cnt(inp->inp_rtableid,
-			    (struct sioc_vif_req *)data);
-			NET_UNLOCK_SHARED();
-			break;
-		case SIOCGETSGCNT:
-			NET_LOCK_SHARED();
-			error = get_sg_cnt(inp->inp_rtableid,
-			    (struct sioc_sg_req *)data);
-			NET_UNLOCK_SHARED();
-			break;
-		default:
-			error = ENOTTY;
-			break;
-		}
+	rw_enter_read(&mrt_routerlock);
 
-	KERNEL_UNLOCK();
+	if (so != mrt_mrouter[rtableid]) {
+		error =  EPROTONOSUPPORT;
+		goto out;
+	}
+
+	switch (cmd) {
+	case SIOCGETVIFCNT:
+		KERNEL_LOCK();
+		error = get_vif_cnt(rtableid, (struct sioc_vif_req *)data);
+		KERNEL_UNLOCK();
+		break;
+	case SIOCGETSGCNT:
+		KERNEL_LOCK();
+		error = get_sg_cnt(rtableid, (struct sioc_sg_req *)data);
+		KERNEL_UNLOCK();
+		break;
+	default:
+		error = ENOTTY;
+		break;
+	}
+ out:
+	rw_exit_read(&mrt_routerlock);
+ sounlock:
+	sounlock_shared(so);
+
 	return (error);
 }
 
@@ -348,7 +366,7 @@ get_vif_cnt(unsigned int rtableid, struct sioc_vif_req *req)
 	if ((ifp = if_lookupbyvif(vifi, rtableid)) == NULL)
 		return (EINVAL);
 
-	v = (struct vif *)ifp->if_mcast;
+	v = ifp->if_mcast;
 	req->icount = v->v_pkt_in;
 	req->ocount = v->v_pkt_out;
 	req->ibytes = v->v_bytes_in;
@@ -386,7 +404,7 @@ mrt_sysctl_vif(void *oldp, size_t *oldlenp)
 
 	TAILQ_FOREACH (ifp, &if_tmplist, if_tmplist) {
 		NET_LOCK_SHARED();
-		if ((vifp = (struct vif *)ifp->if_mcast) == NULL) {
+		if ((vifp = ifp->if_mcast) == NULL) {
 			NET_UNLOCK_SHARED();
 			continue;
 		}
@@ -465,7 +483,7 @@ mrt_rtwalk_mfcsysctl(struct rtentry *rt, void *arg, unsigned int rtableid)
 	/* Skip route with invalid interfaces. */
 	if ((ifp = if_get(rt->rt_ifidx)) == NULL)
 		return (0);
-	if ((v = (struct vif *)ifp->if_mcast) == NULL) {
+	if ((v = ifp->if_mcast) == NULL) {
 		if_put(ifp);
 		return (0);
 	}
@@ -528,6 +546,8 @@ mrt_sysctl_mrtstat(void *oldp, size_t *oldlenp, void *newp)
 	ASSIGN(mrts_q_overflow);
 	ASSIGN(mrts_pkt2large);
 	ASSIGN(mrts_upq_sockfull);
+	ASSIGN(mrts_time_to_live);
+	ASSIGN(mrts_source_route);
 
 #undef ASSIGN
 
@@ -580,6 +600,8 @@ ip_mrouter_init(struct socket *so, struct mbuf *m)
 	unsigned int rtableid = inp->inp_rtableid;
 	int *v;
 
+	soassertlocked(so);
+
 	if (so->so_type != SOCK_RAW ||
 	    so->so_proto->pr_protocol != IPPROTO_IGMP)
 		return (EOPNOTSUPP);
@@ -591,10 +613,16 @@ ip_mrouter_init(struct socket *so, struct mbuf *m)
 	if (*v != 1)
 		return (EINVAL);
 
-	if (ip_mrouter[rtableid] != NULL)
-		return (EADDRINUSE);
+	rw_enter_write(&mrt_routerlock);
 
-	ip_mrouter[rtableid] = so;
+	if (mrt_mrouter[rtableid] != NULL) {
+		rw_exit_write(&mrt_routerlock);
+		return (EADDRINUSE);
+	}
+	mrt_mrouter[rtableid] = soref(so);
+	mrt_api_config[rtableid] = 0;
+
+	rw_exit_write(&mrt_routerlock);
 
 	return (0);
 }
@@ -621,7 +649,14 @@ ip_mrouter_done(struct socket *so)
 	unsigned int rtableid = inp->inp_rtableid;
 	int error;
 
-	NET_ASSERT_LOCKED();
+	soassertlocked(so);
+
+	rw_enter_write(&mrt_routerlock);
+
+	if (so != mrt_mrouter[rtableid]) {
+		rw_exit_write(&mrt_routerlock);
+		return (EPROTONOSUPPORT);
+	}
 
 	/* Delete all remaining installed multicast routes. */
 	do {
@@ -644,10 +679,12 @@ ip_mrouter_done(struct socket *so)
 		vif_delete(ifp);
 	}
 
-	mrt_api_config = 0;
+	mrt_mrouter[rtableid] = NULL;
+	mrt_api_config[rtableid] = 0;
+	mrt_api_locked[rtableid] = 0;
+	sorele(so);
 
-	ip_mrouter[rtableid] = NULL;
-	mrt_count[rtableid] = 0;
+	rw_exit_write(&mrt_routerlock);
 
 	return (0);
 }
@@ -659,6 +696,7 @@ get_version(struct mbuf *m)
 
 	*v = 0x0305;	/* XXX !!!! */
 	m->m_len = sizeof(int);
+
 	return (0);
 }
 
@@ -669,37 +707,38 @@ int
 set_api_config(struct socket *so, struct mbuf *m)
 {
 	struct inpcb *inp = sotoinpcb(so);
-	struct ifnet *ifp;
-	u_int32_t *apival;
+	uint32_t *apival;
 	unsigned int rtableid = inp->inp_rtableid;
+
+	NET_ASSERT_LOCKED();
 
 	if (m == NULL || m->m_len < sizeof(u_int32_t))
 		return (EINVAL);
 
 	apival = mtod(m, u_int32_t *);
 
+	rw_enter_write(&mrt_routerlock);
+
+	if (so != mrt_mrouter[inp->inp_rtableid]) {
+		rw_exit_write(&mrt_routerlock);
+		return (EPROTONOSUPPORT);
+	}
+
 	/*
 	 * We can set the API capabilities only if it is the first operation
-	 * after MRT_INIT. I.e.:
-	 *  - there are no vifs installed
-	 *  - the MFC table is empty
+	 * after MRT_INIT.
 	 */
-	TAILQ_FOREACH(ifp, &ifnetlist, if_list) {
-		if (ifp->if_rdomain != rtableid)
-			continue;
-		if (ifp->if_mcast == NULL)
-			continue;
-
-		*apival = 0;
-		return (EPERM);
-	}
-	if (mrt_count[rtableid] > 0) {
+	if (mrt_api_locked[rtableid]) {
+		rw_exit_write(&mrt_routerlock);
 		*apival = 0;
 		return (EPERM);
 	}
 
-	mrt_api_config = *apival & mrt_api_support;
-	*apival = mrt_api_config;
+	*apival &= mrt_api_support;
+	mrt_api_config[rtableid] = *apival;
+	mrt_api_locked[rtableid] = 1;
+
+	rw_exit_write(&mrt_routerlock);
 
 	return (0);
 }
@@ -710,13 +749,12 @@ set_api_config(struct socket *so, struct mbuf *m)
 int
 get_api_support(struct mbuf *m)
 {
-	u_int32_t *apival;
+	uint32_t *apival;
 
 	if (m == NULL || m->m_len < sizeof(u_int32_t))
 		return (EINVAL);
 
-	apival = mtod(m, u_int32_t *);
-
+	apival = mtod(m, uint32_t *);
 	*apival = mrt_api_support;
 
 	return (0);
@@ -726,21 +764,22 @@ get_api_support(struct mbuf *m)
  * Get API configured capabilities
  */
 int
-get_api_config(struct mbuf *m)
+get_api_config(struct socket *so, struct mbuf *m)
 {
-	u_int32_t *apival;
+	struct inpcb *inp = sotoinpcb(so);
+	uint32_t *apival;
+	unsigned int rtableid = inp->inp_rtableid;
+
+	rw_assert_rdlock(&mrt_routerlock);
 
 	if (m == NULL || m->m_len < sizeof(u_int32_t))
 		return (EINVAL);
 
-	apival = mtod(m, u_int32_t *);
-
-	*apival = mrt_api_config;
+	apival = mtod(m, uint32_t *);
+	*apival = mrt_api_config[rtableid];
 
 	return (0);
 }
-
-static struct sockaddr_in sin = { sizeof(sin), AF_INET };
 
 int
 add_vif(struct socket *so, struct mbuf *m)
@@ -754,10 +793,17 @@ add_vif(struct socket *so, struct mbuf *m)
 	int error;
 	unsigned int rtableid = inp->inp_rtableid;
 
-	NET_ASSERT_LOCKED();
+	soassertlocked(so);
 
 	if (m == NULL || m->m_len < sizeof(struct vifctl))
 		return (EINVAL);
+
+	rw_enter_read(&mrt_routerlock);
+	if (so != mrt_mrouter[rtableid]) {
+		rw_exit_read(&mrt_routerlock);
+		return (EPROTONOSUPPORT);
+	}
+	rw_exit_read(&mrt_routerlock);
 
 	vifcp = mtod(m, struct vifctl *);
 	if (vifcp->vifc_vifi >= MAXVIFS)
@@ -771,6 +817,8 @@ add_vif(struct socket *so, struct mbuf *m)
 	if (vifcp->vifc_flags & VIFF_TUNNEL)
 		return (EOPNOTSUPP);
 	{
+		struct sockaddr_in sin = { sizeof(sin), AF_INET };
+
 		sin.sin_addr = vifcp->vifc_lcl_addr;
 		ifa = ifa_ifwithaddr(sintosa(&sin), rtableid);
 		if (ifa == NULL)
@@ -800,13 +848,15 @@ add_vif(struct socket *so, struct mbuf *m)
 	}
 
 	vifp = malloc(sizeof(*vifp), M_MRTABLE, M_WAITOK | M_ZERO);
-	ifp->if_mcast = (caddr_t)vifp;
+	ifp->if_mcast = vifp;
 
 	vifp->v_id = vifcp->vifc_vifi;
 	vifp->v_flags = vifcp->vifc_flags;
 	vifp->v_threshold = vifcp->vifc_threshold;
 	vifp->v_lcl_addr = vifcp->vifc_lcl_addr;
 	vifp->v_rmt_addr = vifcp->vifc_rmt_addr;
+
+	mrt_api_locked[rtableid] = 1;
 
 	return (0);
 }
@@ -819,26 +869,34 @@ del_vif(struct socket *so, struct mbuf *m)
 	vifi_t *vifip;
 	unsigned int rtableid = inp->inp_rtableid;
 
-	NET_ASSERT_LOCKED();
+	soassertlocked(so);
 
 	if (m == NULL || m->m_len < sizeof(vifi_t))
 		return (EINVAL);
+
+	rw_enter_read(&mrt_routerlock);
+	if (so != mrt_mrouter[rtableid]) {
+		rw_exit_read(&mrt_routerlock);
+		return (EPROTONOSUPPORT);
+	}
+	rw_exit_read(&mrt_routerlock);
 
 	vifip = mtod(m, vifi_t *);
 	if ((ifp = if_lookupbyvif(*vifip, rtableid)) == NULL)
 		return (EADDRNOTAVAIL);
 
 	vif_delete(ifp);
+
 	return (0);
 }
 
 void
 vif_delete(struct ifnet *ifp)
 {
-	struct vif	*v;
+	struct vif	*v = ifp->if_mcast;
 	struct ifreq	 ifr;
 
-	if ((v = (struct vif *)ifp->if_mcast) == NULL)
+	if (v == NULL)
 		return;
 
 	ifp->if_mcast = NULL;
@@ -871,7 +929,7 @@ mfc_expire_route(struct rtentry *rt, u_int rtableid)
 	/* Not expired, add it back to the queue. */
 	if (mfc->mfc_expire == 0) {
 		mfc->mfc_expire = 1;
-		rt_timer_add(rt, &ip_mrouterq, rtableid);
+		rt_timer_add(rt, &mrt_timer, rtableid);
 		return;
 	}
 
@@ -882,9 +940,10 @@ int
 mfc_add_route(struct ifnet *ifp, struct sockaddr *origin,
     struct sockaddr *group, struct mfcctl2 *mfccp, int wait)
 {
-	struct vif		*v = (struct vif *)ifp->if_mcast;
+	struct vif		*v = ifp->if_mcast;
 	struct rtentry		*rt;
 	struct mfc		*mfc;
+	uint32_t		 api_config;
 	unsigned int		 rtableid = ifp->if_rdomain;
 
 	rt = rt_mcast_add(ifp, origin, group);
@@ -905,19 +964,23 @@ mfc_add_route(struct ifnet *ifp, struct sockaddr *origin,
 
 	rt->rt_llinfo = (caddr_t)mfc;
 
-	rt_timer_add(rt, &ip_mrouterq, rtableid);
+	rt_timer_add(rt, &mrt_timer, rtableid);
+
+	rw_enter_read(&mrt_routerlock);
+	api_config = mrt_api_config[rtableid];
+	rw_exit_read(&mrt_routerlock);
 
 	mfc->mfc_parent = mfccp->mfcc_parent;
 	mfc->mfc_pkt_cnt = 0;
 	mfc->mfc_byte_cnt = 0;
 	mfc->mfc_wrong_if = 0;
 	mfc->mfc_ttl = mfccp->mfcc_ttls[v->v_id];
-	mfc->mfc_flags = mfccp->mfcc_flags[v->v_id] & mrt_api_config &
+	mfc->mfc_flags = mfccp->mfcc_flags[v->v_id] & api_config &
 	    MRT_MFC_FLAGS_ALL;
 	mfc->mfc_expire = 0;
 
 	/* set the RP address */
-	if (mrt_api_config & MRT_MFC_RP)
+	if (api_config & MRT_MFC_RP)
 		mfc->mfc_rp = mfccp->mfcc_rp;
 	else
 		mfc->mfc_rp = zeroin_addr;
@@ -1029,7 +1092,7 @@ mfc_add(struct mfcctl2 *mfcctl2, struct in_addr *origin,
 
 	ifp = if_lookupbyvif(vidx, rtableid);
 	if (ifp == NULL ||
-	    (v = (struct vif *)ifp->if_mcast) == NULL)
+	    (v = ifp->if_mcast) == NULL)
 		return (EHOSTUNREACH);
 
 	memset(&mfcctl, 0, sizeof(mfcctl));
@@ -1051,11 +1114,20 @@ add_mfc(struct socket *so, struct mbuf *m)
 	struct inpcb *inp = sotoinpcb(so);
 	struct mfcctl2 mfcctl2;
 	int mfcctl_size = sizeof(struct mfcctl);
+	uint32_t api_config;
 	unsigned int rtableid = inp->inp_rtableid;
 
-	NET_ASSERT_LOCKED();
+	soassertlocked(so);
 
-	if (mrt_api_config & MRT_API_FLAGS_ALL)
+	rw_enter_read(&mrt_routerlock);
+	if (so != mrt_mrouter[rtableid]) {
+		rw_exit_read(&mrt_routerlock);
+		return (EPROTONOSUPPORT);
+	}
+	api_config = mrt_api_config[rtableid];
+	rw_exit_read(&mrt_routerlock);
+
+	if (api_config & MRT_API_FLAGS_ALL)
 		mfcctl_size = sizeof(struct mfcctl2);
 
 	if (m == NULL || m->m_len < mfcctl_size)
@@ -1064,7 +1136,7 @@ add_mfc(struct socket *so, struct mbuf *m)
 	/*
 	 * select data size depending on API version.
 	 */
-	if (mrt_api_config & MRT_API_FLAGS_ALL) {
+	if (api_config & MRT_API_FLAGS_ALL) {
 		struct mfcctl2 *mp2 = mtod(m, struct mfcctl2 *);
 		memcpy((caddr_t)&mfcctl2, mp2, sizeof(*mp2));
 	} else {
@@ -1074,11 +1146,9 @@ add_mfc(struct socket *so, struct mbuf *m)
 		    sizeof(mfcctl2) - sizeof(struct mfcctl));
 	}
 
-	if (mfc_add(&mfcctl2, &mfcctl2.mfcc_origin, &mfcctl2.mfcc_mcastgrp,
-	    mfcctl2.mfcc_parent, rtableid, M_WAITOK) == -1)
-		return (EINVAL);
-
-	return (0);
+	mrt_api_locked[rtableid] = 1;
+	return (mfc_add(&mfcctl2, &mfcctl2.mfcc_origin, &mfcctl2.mfcc_mcastgrp,
+	    mfcctl2.mfcc_parent, rtableid, M_WAITOK));
 }
 
 int
@@ -1091,7 +1161,7 @@ del_mfc(struct socket *so, struct mbuf *m)
 	struct mfcctl *mp;
 	unsigned int rtableid = inp->inp_rtableid;
 
-	NET_ASSERT_LOCKED();
+	soassertlocked(so);
 
 	/*
 	 * XXX: for deleting MFC entries the information in entries
@@ -1100,6 +1170,13 @@ del_mfc(struct socket *so, struct mbuf *m)
 
 	if (m == NULL || m->m_len < mfcctl_size)
 		return (EINVAL);
+
+	rw_enter_read(&mrt_routerlock);
+	if (so != mrt_mrouter[rtableid]) {
+		rw_exit_read(&mrt_routerlock);
+		return (EPROTONOSUPPORT);
+	}
+	rw_exit_read(&mrt_routerlock);
 
 	mp = mtod(m, struct mfcctl *);
 
@@ -1110,7 +1187,8 @@ del_mfc(struct socket *so, struct mbuf *m)
 	DPRINTF("origin %#08X group %#08X rtableid %d",
 	    mfcctl2.mfcc_origin.s_addr, mfcctl2.mfcc_mcastgrp.s_addr, rtableid);
 
-	while ((rt = mfc_find(NULL, &mfcctl2.mfcc_mcastgrp, rtableid)) != NULL) {
+	while ((rt = mfc_find(NULL, &mfcctl2.mfcc_mcastgrp,
+	    rtableid)) != NULL) {
 		mrt_mcast_del(rt, rtableid);
 		rtfree(rt);
 	}
@@ -1157,9 +1235,10 @@ ip_mforward(struct mbuf *m, struct ifnet *ifp, int flags)
 	struct ip *ip = mtod(m, struct ip *);
 	struct vif *v;
 	struct rtentry *rt;
-	static int srctun = 0;
 	struct mbuf *mm;
 	unsigned int rtableid = ifp->if_rdomain;
+
+	NET_ASSERT_LOCKED();
 
 	if (ip->ip_hl < (IP_HDR_LEN + TUNNEL_LEN) >> 2 ||
 	    ((u_char *)(ip + 1))[1] != IPOPT_LSRR) {
@@ -1172,9 +1251,7 @@ ip_mforward(struct mbuf *m, struct ifnet *ifp, int flags)
 		 * Packet arrived through a source-route tunnel.
 		 * Source-route tunnels are no longer supported.
 		 */
-		if ((srctun++ % 1000) == 0)
-			log(LOG_ERR, "ip_mforward: received source-routed "
-			    "packet from %x\n", ntohl(ip->ip_src.s_addr));
+		mrtstat_inc(mrts_source_route);
 		return (EOPNOTSUPP);
 	}
 
@@ -1182,6 +1259,8 @@ ip_mforward(struct mbuf *m, struct ifnet *ifp, int flags)
 	 * Don't forward a packet with time-to-live of zero or one,
 	 * or a packet destined to a local-only group.
 	 */
+	if (ip->ip_ttl <= 1)
+		mrtstat_inc(mrts_time_to_live);
 	if (ip->ip_ttl <= 1 || IN_LOCAL_GROUP(ip->ip_dst.s_addr))
 		return (0);
 
@@ -1205,6 +1284,7 @@ ip_mforward(struct mbuf *m, struct ifnet *ifp, int flags)
 		mrtstat_inc(mrts_no_route);
 
 		{
+			struct sockaddr_in sin = { sizeof(sin), AF_INET };
 			struct igmpmsg *im;
 
 			/*
@@ -1212,7 +1292,7 @@ ip_mforward(struct mbuf *m, struct ifnet *ifp, int flags)
 			 * this packet.
 			 * If none found, drop packet.
 			 */
-			if ((v = (struct vif *)ifp->if_mcast) == NULL)
+			if ((v = ifp->if_mcast) == NULL)
 				return (EHOSTUNREACH);
 			/*
 			 * Make a copy of the header to send to the user level
@@ -1233,15 +1313,18 @@ ip_mforward(struct mbuf *m, struct ifnet *ifp, int flags)
 			im->im_mbz = 0;
 			im->im_vif = v->v_id;
 
-			mrtstat_inc(mrts_upcalls);
-
 			sin.sin_addr = ip->ip_src;
-			if (socket_send(ip_mrouter[rtableid], mm, &sin) < 0) {
+			rw_enter_read(&mrt_routerlock);
+			if (socket_send(mrt_mrouter[rtableid], mm, &sin) < 0) {
+				rw_exit_read(&mrt_routerlock);
 				log(LOG_WARNING, "ip_mforward: ip_mrouter "
 				    "socket queue full\n");
 				mrtstat_inc(mrts_upq_sockfull);
 				return (ENOBUFS);
 			}
+			rw_exit_read(&mrt_routerlock);
+
+			mrtstat_inc(mrts_upcalls);
 
 			mfc_add(NULL, &ip->ip_src, &ip->ip_dst, v->v_id,
 			    rtableid, M_NOWAIT);
@@ -1258,22 +1341,23 @@ int
 ip_mdq(struct mbuf *m, struct ifnet *ifp0, struct rtentry *rt, int flags)
 {
 	struct ip  *ip = mtod(m, struct ip *);
+	struct vif *v = ifp0->if_mcast;
 	struct mfc *mfc = (struct mfc *)rt->rt_llinfo;
-	struct vif *v = (struct vif *)ifp0->if_mcast;
 	struct ifnet *ifp;
 	struct mbuf *mc;
 	struct ip_moptions imo;
+	int plen = m->m_pkthdr.len;
 
-	/* Sanity check: we have all promised pointers. */
 	if (v == NULL || mfc == NULL) {
 		rtfree(rt);
 		return (EHOSTUNREACH);
 	}
 
 	/*
-	 * Don't forward if it didn't arrive from the parent vif for its origin.
+	 * Don't forward if it didn't arrive from the parent vif
+	 * for its origin.
 	 */
-	if (mfc->mfc_parent != v->v_id) {
+	if (v->v_id != mfc->mfc_parent) {
 		/* came in the wrong interface */
 		mrtstat_inc(mrts_wrong_if);
 		mfc->mfc_wrong_if++;
@@ -1284,10 +1368,10 @@ ip_mdq(struct mbuf *m, struct ifnet *ifp0, struct rtentry *rt, int flags)
 	/* If I sourced this packet, it counts as output, else it was input. */
 	if (in_hosteq(ip->ip_src, v->v_lcl_addr)) {
 		v->v_pkt_out++;
-		v->v_bytes_out += m->m_pkthdr.len;
+		v->v_bytes_out += plen;
 	} else {
 		v->v_pkt_in++;
-		v->v_bytes_in += m->m_pkthdr.len;
+		v->v_bytes_in += plen;
 	}
 
 	/*
@@ -1307,7 +1391,7 @@ ip_mdq(struct mbuf *m, struct ifnet *ifp0, struct rtentry *rt, int flags)
 			continue;
 
 		mfc->mfc_pkt_cnt++;
-		mfc->mfc_byte_cnt += m->m_pkthdr.len;
+		mfc->mfc_byte_cnt += plen;
 
 		/* Don't let this route expire. */
 		mfc->mfc_expire = 0;
@@ -1318,7 +1402,7 @@ ip_mdq(struct mbuf *m, struct ifnet *ifp0, struct rtentry *rt, int flags)
 			continue;
 
 		/* Sanity check: did we configure this? */
-		if ((v = (struct vif *)ifp->if_mcast) == NULL) {
+		if ((v = ifp->if_mcast) == NULL) {
 			if_put(ifp);
 			continue;
 		}
@@ -1330,7 +1414,7 @@ ip_mdq(struct mbuf *m, struct ifnet *ifp0, struct rtentry *rt, int flags)
 		}
 
 		v->v_pkt_out++;
-		v->v_bytes_out += m->m_pkthdr.len;
+		v->v_bytes_out += plen;
 
 		/*
 		 * Make a new reference to the packet; make sure
@@ -1366,10 +1450,12 @@ if_lookupbyvif(vifi_t vifi, unsigned int rtableid)
 	struct vif	*v;
 	struct ifnet	*ifp;
 
+	NET_ASSERT_LOCKED();
+
 	TAILQ_FOREACH(ifp, &ifnetlist, if_list) {
 		if (ifp->if_rdomain != rtableid)
 			continue;
-		if ((v = (struct vif *)ifp->if_mcast) == NULL)
+		if ((v = ifp->if_mcast) == NULL)
 			continue;
 		if (v->v_id != vifi)
 			continue;
@@ -1387,6 +1473,8 @@ rt_mcast_add(struct ifnet *ifp, struct sockaddr *origin, struct sockaddr *group)
 	int			 rv;
 	unsigned int		 rtableid = ifp->if_rdomain;
 
+	NET_ASSERT_LOCKED();
+
 	TAILQ_FOREACH(ifa, &ifp->if_addrlist, ifa_list) {
 		if (ifa->ifa_addr->sa_family == AF_INET)
 			break;
@@ -1402,8 +1490,6 @@ rt_mcast_add(struct ifnet *ifp, struct sockaddr *origin, struct sockaddr *group)
 		DPRINTF("rt_ifa_add failed (%d)", rv);
 		return (NULL);
 	}
-
-	mrt_count[rtableid]++;
 
 	return (mfc_find(ifp, &satosin(group)->sin_addr, rtableid));
 }
@@ -1428,6 +1514,4 @@ mrt_mcast_del(struct rtentry *rt, unsigned int rtableid)
 
 	if (error)
 		DPRINTF("delete route error %d\n", error);
-
-	mrt_count[rtableid]--;
 }

@@ -1,4 +1,4 @@
-/*	$OpenBSD: if_ogx.c,v 1.8 2026/06/13 11:48:05 kirill Exp $	*/
+/*	$OpenBSD: if_ogx.c,v 1.13 2026/11/12 16:34:09 visa Exp $	*/
 
 /*
  * Copyright (c) 2019-2020 Visa Hankala
@@ -62,6 +62,8 @@
 #include <octeon/dev/cn30xxsmivar.h>
 #include <octeon/dev/ogxreg.h>
 #include <octeon/dev/ogxvar.h>
+
+#define OGX_MAX_MTU		12288
 
 struct ogx_link_ops;
 
@@ -477,9 +479,10 @@ ogx_attach(struct device *parent, struct device *self, void *aux)
 	strlcpy(ifp->if_xname, DEVNAME(sc), IFNAMSIZ);
 	ifp->if_softc = sc;
 	ifp->if_flags = IFF_BROADCAST | IFF_MULTICAST;
-	ifp->if_xflags |= IFXF_MPSAFE;
+	ifp->if_xflags = IFXF_MPSAFE | IFXF_MBUF_64BIT;
 	ifp->if_ioctl = ogx_ioctl;
 	ifp->if_qstart = ogx_start;
+	ifp->if_hardmtu = OGX_MAX_MTU;
 	ifp->if_capabilities = IFCAP_CSUM_IPv4 |
 	    IFCAP_CSUM_TCPv4 | IFCAP_CSUM_UDPv4 |
 	    IFCAP_CSUM_TCPv6 | IFCAP_CSUM_UDPv6;
@@ -1403,9 +1406,11 @@ ogx_mii_statchg(struct device *self)
 int
 ogx_sgmii_link_init(struct ogx_softc *sc)
 {
+	struct ifnet *ifp = &sc->sc_ac.ac_if;
 	uint64_t cpu_freq = octeon_boot_info->eclock / 1000000;
 	uint64_t val;
 	int align = 1;
+	unsigned int maxlen;
 
 	val = PORT_RD_8(sc, BGX_GMP_GMI_TX_APPEND);
 	val |= BGX_GMP_GMI_TX_APPEND_FCS;
@@ -1415,6 +1420,11 @@ ogx_sgmii_link_init(struct ogx_softc *sc)
 	PORT_WR_8(sc, BGX_GMP_GMI_TX_APPEND, val);
 	PORT_WR_8(sc, BGX_GMP_GMI_TX_MIN_PKT, 59);
 	PORT_WR_8(sc, BGX_GMP_GMI_TX_THRESH, 0x20);
+
+	maxlen = roundup(ifp->if_hardmtu + ETHER_HDR_LEN + ETHER_CRC_LEN +
+            ETHER_VLAN_ENCAP_LEN, 8);
+	PORT_WR_8(sc, BGX_GMP_GMI_RX_JABBER,
+	    maxlen & BGX_GMP_GMI_RX_JABBER_CNT_M);
 
 	val = PORT_RD_8(sc, BGX_GMP_GMI_TX_SGMII_CTL);
 	if (align)
@@ -2190,11 +2200,11 @@ ogx_fpa3_pool_init(struct ogx_node *node, struct fpa3pool *pool,
 	pool->poolid = poolid;
 
 	if (bus_dmamap_create(node->node_dmat, segsize, 1, segsize, 0,
-	    BUS_DMA_WAITOK | BUS_DMA_ALLOCNOW, &pool->dmap))
+	    BUS_DMA_NOWAIT | BUS_DMA_ALLOCNOW | BUS_DMA_64BIT, &pool->dmap))
 		panic("%s: out of memory", __func__);
 	if (bus_dmamem_alloc(node->node_dmat, segsize, CACHELINESIZE,
 	    0, &pool->dmaseg, 1, &rsegs,
-	    BUS_DMA_NOWAIT | BUS_DMA_ZERO))
+	    BUS_DMA_NOWAIT | BUS_DMA_ZERO | BUS_DMA_64BIT))
 		panic("%s: out of memory", __func__);
 	if (bus_dmamem_map(node->node_dmat, &pool->dmaseg, 1, segsize,
 	    &pool->kva, BUS_DMA_NOWAIT | BUS_DMA_COHERENT))
@@ -2256,10 +2266,11 @@ ogx_fpa3_aura_load(struct ogx_node *node, struct fpa3aura *aura, size_t nelem,
 	totsize = nelem * size;
 
 	if (bus_dmamap_create(node->node_dmat, totsize, 1, totsize, 0,
-	    BUS_DMA_WAITOK | BUS_DMA_ALLOCNOW, &aura->dmap))
+	    BUS_DMA_NOWAIT | BUS_DMA_ALLOCNOW | BUS_DMA_64BIT, &aura->dmap))
 		panic("%s: out of memory", __func__);
 	if (bus_dmamem_alloc(node->node_dmat, totsize, CACHELINESIZE, 0,
-	    &aura->dmaseg, 1, &rsegs, BUS_DMA_NOWAIT | BUS_DMA_ZERO))
+	    &aura->dmaseg, 1, &rsegs,
+	    BUS_DMA_NOWAIT | BUS_DMA_ZERO | BUS_DMA_64BIT))
 		panic("%s: out of memory", __func__);
 	if (bus_dmamem_map(node->node_dmat, &aura->dmaseg, rsegs, totsize,
 	    &kva, BUS_DMA_NOWAIT | BUS_DMA_COHERENT))

@@ -1,4 +1,4 @@
-/*	$OpenBSD: ip_output.c,v 1.417 2026/05/06 11:36:13 jsg Exp $	*/
+/*	$OpenBSD: ip_output.c,v 1.423 2026/12/02 08:32:33 jan Exp $	*/
 /*	$NetBSD: ip_output.c,v 1.28 1996/02/13 23:43:07 christos Exp $	*/
 
 /*
@@ -79,11 +79,10 @@ int ip_pcbopts(struct mbuf **, struct mbuf *);
 int ip_multicast_if(struct ip_mreqn *, u_int, unsigned int *);
 int ip_setmoptions(int, struct ip_moptions **, struct mbuf *, u_int);
 void ip_mloopback(struct ifnet *, struct mbuf *, struct sockaddr_in *);
-static u_int16_t in_cksum_phdr(u_int32_t, u_int32_t, u_int32_t);
 void in_delayed_cksum(struct mbuf *);
 
 int ip_output_ipsec_lookup(struct mbuf *m, int hlen,
-    const struct ipsec_level *seclevel, struct tdb **, int ipsecflowinfo);
+    const struct ipsec_level *seclevel, struct tdb **, uint32_t ipsecflowinfo);
 void ip_output_ipsec_pmtu_update(struct tdb *, struct route *, struct in_addr,
     int);
 int ip_output_ipsec_send(struct tdb *, struct mbuf *, struct route *, u_int,
@@ -98,7 +97,7 @@ int ip_output_ipsec_send(struct tdb *, struct mbuf *, struct route *, u_int,
 int
 ip_output(struct mbuf *m, struct mbuf *opt, struct route *ro, int flags,
     struct ip_moptions *imo, const struct ipsec_level *seclevel,
-    u_int32_t ipsecflowinfo)
+    uint32_t ipsecflowinfo)
 {
 	struct ip *ip;
 	struct ifnet *ifp = NULL;
@@ -325,7 +324,7 @@ reroute:
 			 * if necessary.
 			 */
 			if (atomic_load_int(&ipmforwarding) &&
-			    ip_mrouter[ifp->if_rdomain] &&
+			    ip_mrouter_active(ifp->if_rdomain) &&
 			    (flags & IP_FORWARDING) == 0) {
 				int rv;
 
@@ -407,13 +406,13 @@ reroute:
 		goto done;
 	ip = mtod(m, struct ip *);
 	hlen = ip->ip_hl << 2;
-	if ((m->m_pkthdr.pf.flags & (PF_TAG_REROUTE | PF_TAG_GENERATED)) ==
-	    (PF_TAG_REROUTE | PF_TAG_GENERATED))
+	if ((m->m_pkthdr.pf.flags & (PF_FLAG_REROUTE | PF_FLAG_GENERATED)) ==
+	    (PF_FLAG_REROUTE | PF_FLAG_GENERATED))
 		/* already rerun the route lookup, go on */
-		m->m_pkthdr.pf.flags &= ~(PF_TAG_GENERATED | PF_TAG_REROUTE);
-	else if (m->m_pkthdr.pf.flags & PF_TAG_REROUTE) {
+		m->m_pkthdr.pf.flags &= ~(PF_FLAG_GENERATED | PF_FLAG_REROUTE);
+	else if (m->m_pkthdr.pf.flags & PF_FLAG_REROUTE) {
 		/* tag as generated to skip over pf_test on rerun */
-		m->m_pkthdr.pf.flags |= PF_TAG_GENERATED;
+		m->m_pkthdr.pf.flags |= PF_FLAG_GENERATED;
 		if (ro == &iproute)
 			rtfree(ro->ro_rt);
 		ro = NULL;
@@ -483,8 +482,11 @@ reroute:
 	    (error = if_output_ml(ifp, &ml, sintosa(dst), ro->ro_rt)))
 		goto done;
 	ipstat_inc(ips_fragmented);
+	goto done;
 
-done:
+ bad:
+	m_freem(m);
+ done:
 	if (ro == &iproute)
 		rtfree(ro->ro_rt);
 	if_put(ifp);
@@ -492,16 +494,13 @@ done:
 	tdb_unref(tdb);
 #endif /* IPSEC */
 	return (error);
-
-bad:
-	m_freem(m);
-	goto done;
 }
 
 #ifdef IPSEC
 int
 ip_output_ipsec_lookup(struct mbuf *m, int hlen,
-    const struct ipsec_level *seclevel, struct tdb **tdbout, int ipsecflowinfo)
+    const struct ipsec_level *seclevel, struct tdb **tdbout,
+    uint32_t ipsecflowinfo)
 {
 	struct m_tag *mtag;
 	struct tdb_ident *tdbi;
@@ -597,7 +596,7 @@ ip_output_ipsec_send(struct tdb *tdb, struct mbuf *m, struct route *ro,
 	if (m == NULL)
 		return 0;
 	/*
-	 * PF_TAG_REROUTE handling or not...
+	 * PF_FLAG_REROUTE handling or not...
 	 * Packet is entering IPsec so the routing is
 	 * already overruled by the IPsec policy.
 	 * Until now the change was not reconsidered.
@@ -1784,16 +1783,14 @@ in_hdr_cksum_out(struct mbuf *m, struct ifnet *ifp)
  *	Compute significant parts of the IPv4 checksum pseudo-header
  *	for use in a delayed TCP/UDP checksum calculation.
  */
-static u_int16_t
-in_cksum_phdr(u_int32_t src, u_int32_t dst, u_int32_t lenproto)
+uint16_t
+in_cksum_phdr(uint32_t src, uint32_t dst, uint32_t lenproto)
 {
 	u_int32_t sum;
 
-	sum = lenproto +
-	      (u_int16_t)(src >> 16) +
-	      (u_int16_t)(src /*& 0xffff*/) +
-	      (u_int16_t)(dst >> 16) +
-	      (u_int16_t)(dst /*& 0xffff*/);
+	sum = (u_int16_t)(lenproto >> 16) + (u_int16_t)(lenproto /*& 0xffff*/) +
+	      (u_int16_t)(src >> 16) + (u_int16_t)(src /*& 0xffff*/) +
+	      (u_int16_t)(dst >> 16) + (u_int16_t)(dst /*& 0xffff*/);
 
 	sum = (u_int16_t)(sum >> 16) + (u_int16_t)(sum /*& 0xffff*/);
 

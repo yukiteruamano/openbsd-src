@@ -1,4 +1,4 @@
-/*	$OpenBSD: relay_udp.c,v 1.53 2026/06/15 11:02:13 rsadowski Exp $	*/
+/*	$OpenBSD: relay_udp.c,v 1.56 2026/11/22 19:06:01 rsadowski Exp $	*/
 
 /*
  * Copyright (c) 2007 - 2013 Reyk Floeter <reyk@openbsd.org>
@@ -316,8 +316,9 @@ relay_udp_server(int fd, short sig, void *arg)
 		cnl->proto = IPPROTO_UDP;
 		bcopy(&con->se_in.ss, &cnl->src, sizeof(cnl->src));
 		bcopy(&rlay->rl_conf.ss, &cnl->dst, sizeof(cnl->dst));
-		proc_compose(env->sc_ps, PROC_PFE,
-		    IMSG_NATLOOK, cnl, sizeof(*cnl));
+		if (proc_compose(env->sc_ps, PROC_PFE, IMSG_NATLOOK, cnl,
+		    sizeof(*cnl)) == -1)
+			log_warn("%s: proc_compose", __func__);
 
 		/* Schedule timeout */
 		evtimer_set(&con->se_ev, relay_natlook, con);
@@ -464,7 +465,7 @@ relay_dns_request(struct rsession *con)
 
 	if (buf == NULL || priv == NULL || len < 1)
 		return (-1);
-	if (log_getverbose() > 1)
+	if (log_is_debug())
 		relay_dns_log(con, buf, len);
 
 	getmonotime(&con->se_tv_start);
@@ -491,13 +492,13 @@ relay_dns_request(struct rsession *con)
 	    (struct sockaddr *)&con->se_out.ss, slen) == -1) {
 		if (con->se_retry) {
 			con->se_retry--;
-			log_debug("%s: session %d: "
+			log_warn("%s: session %d: "
 			    "forward failed: %s, %s", __func__,
 			    con->se_id, strerror(errno),
 			    con->se_retry ? "next retry" : "last retry");
 			goto retry;
 		}
-		log_debug("%s: session %d: forward failed: %s", __func__,
+		log_warn("%s: session %d: forward failed: %s", __func__,
 		    con->se_id, strerror(errno));
 		return (-1);
 	}
@@ -519,7 +520,7 @@ relay_dns_result(struct rsession *con, u_int8_t *buf, size_t len)
 	if (priv == NULL)
 		fatalx("%s: response to invalid session", __func__);
 
-	if (log_getverbose() > 1)
+	if (log_is_debug())
 		relay_dns_log(con, buf, len);
 
 	/*

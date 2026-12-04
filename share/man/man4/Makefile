@@ -1,4 +1,4 @@
-#	$OpenBSD: Makefile,v 1.880 2026/05/26 03:52:37 mglocker Exp $
+#	$OpenBSD: Makefile,v 1.886 2026/12/02 04:44:59 mglocker Exp $
 
 MAN=	aac.4 abcrtc.4 abl.4 ac97.4 acphy.4 acrtc.4 \
 	acpi.4 acpiac.4 acpials.4 acpiasus.4 acpibat.4 \
@@ -42,7 +42,7 @@ MAN=	aac.4 abcrtc.4 abl.4 ac97.4 acphy.4 acrtc.4 \
 	gpiocharger.4 gpiodcf.4 \
 	gpioiic.4 gpiokeys.4 gpioleds.4 gpioow.4 graphaudio.4 gre.4 gscsio.4 \
 	hds.4 hiclock.4 hidwusb.4 hil.4 hilid.4 hilkbd.4 hilms.4 \
-	hireset.4 hitemp.4 hme.4 hotplug.4 hsq.4 \
+	hireset.4 hitemp.4 hme.4 hotplug.4 hpec.4 hsq.4 \
 	hvn.4 hvs.4 hyperv.4 \
 	iasuskbd.4 iatp.4 iavf.4 icc.4 ice.4 ichiic.4 ichwdt.4 \
 	icmp.4 icmp6.4 icsphy.4 ietp.4 ifmedia.4 \
@@ -51,8 +51,8 @@ MAN=	aac.4 abcrtc.4 abl.4 ac97.4 acphy.4 acrtc.4 \
 	imxpwm.4 imxrtc.4 imxspi.4 imxsrc.4 imxtmu.4 imxuart.4 \
 	inet.4 inet6.4 inphy.4 intelpmc.4 inthid.4 \
 	iophy.4 iosf.4 ip.4 ip6.4 ipcomp.4 ipgphy.4 \
-	ipmi.4 ips.4 ipsec.4 ipw.4 isa.4 isagpio.4 isapnp.4 islrtc.4 ispi.4 \
-	it.4 itherm.4 iwi.4 iwn.4 iwm.4 iwx.4 ix.4 ixv.4 ixgb.4 ixl.4 \
+	ipmi.4 ips.4 ipsec.4 ipw.4 isa.4 isagpio.4 isapnp.4 islchg.4 islrtc.4 \
+	ispi.4 it.4 itherm.4 iwi.4 iwn.4 iwm.4 iwx.4 ix.4 ixv.4 ixgb.4 ixl.4 \
 	jmb.4 jme.4 jmphy.4 \
 	kate.4 kcov.4 km.4 ksmn.4 kstat.4 ksyms.4 kubsan.4 kue.4 \
 	lc.4 lge.4 lii.4 \
@@ -64,7 +64,7 @@ MAN=	aac.4 abcrtc.4 abl.4 ac97.4 acphy.4 acrtc.4 \
 	mtintc.4 mtio.4 mtrng.4 mtw.4 mtxhci.4 mue.4 \
 	multicast.4 mvclock.4 mvdog.4 mvgicp.4 mvgpio.4 mvicu.4 mviic.4 \
 	mvkpcie.4 mvneta.4 mvpinctrl.4 mvpp.4 mvrng.4 mvrtc.4 mvspi.4 \
-	mvtemp.4 mvsw.4 mvuart.4 myx.4 \
+	mvtemp.4 mvsw.4 mvuart.4 mwx.4 myx.4 \
 	ne.4 neo.4 nep.4 netintro.4 nfe.4 ngbe.4 nge.4 nhi.4 nmea.4 \
 	nsclpcsio.4 nsgphy.4 nsphy.4 nsphyter.4 null.4 nviic.4 nvme.4 nvt.4 \
 	oce.4 ociic.4 ohci.4 onewire.4 oosiop.4 openprom.4 options.4 \
@@ -77,8 +77,8 @@ MAN=	aac.4 abcrtc.4 abl.4 ac97.4 acphy.4 acrtc.4 \
 	pgt.4 piixpm.4 pijuice.4 pinctrl.4 pipex.4 plgpio.4 plrtc.4 pluart.4 \
 	pms.4 ppb.4 ppp.4 pppoe.4 pppx.4 psci.4 psp.4 pty.4 puc.4 pvbus.4 \
 	pvclock.4 pwdog.4 pwmbl.4 pwmfan.4 pwmleds.4 pwmreg.4 \
-	qccpu.4 qccpucp.4 qcdpc.4 qcdrm.4 qcdwusb.4 qcgpio.4 \
-	qciic.4 qcpdc.4 qcpmic.4 \
+	qccpu.4 qccpucp.4 qcdpc.4 qcdrm.4 qcdwusb.4 qcgcc.4 qcgeniqup.4 \
+	qcgpio.4 qciic.4 qcpdc.4 qcpmic.4 \
 	qcpmicgpio.4 qcpon.4 qcpwm.4 qcrng.4 qcrtc.4 qcspmi.4 qcuart.4 \
 	qla.4 qle.4 qlw.4 qsphy.4 qwx.4 qwz.4 \
 	radio.4 ral.4 random.4 rdomain.4 rd.4 rdac.4 re.4 rdcphy.4 rgephy.4 \
@@ -88,7 +88,7 @@ MAN=	aac.4 abcrtc.4 abl.4 ac97.4 acphy.4 acrtc.4 \
 	rkpcie.4 rkpciephy.4 rkpinctrl.4 rkpmic.4 rkpwm.4 \
 	rkrng.4 rkspi.4 rktcphy.4 rktemp.4 rkusbphy.4 rkvop.4 \
 	rl.4 rlphy.4 route.4 rport.4 rsu.4 rtsx.4 rum.4 run.4 rtw.4 rtwn.4 \
-	safte.4 sambat.4 samsabi.4 sbus.4 schsio.4 scmi.4 scsi.4 sd.4 \
+	sambat.4 sampdic.4 samsabi.4 sbus.4 schsio.4 scmi.4 scsi.4 sd.4 \
 	sdmmc.4 sdhc.4 se.4 sec.4 ses.4 sf.4 sili.4 \
 	simpleamp.4 simpleaudio.4 simplefb.4 simplepanel.4 siop.4 sis.4 sk.4 \
 	sm.4 smsc.4 sncodec.4 \
@@ -106,7 +106,8 @@ MAN=	aac.4 abcrtc.4 abl.4 ac97.4 acphy.4 acrtc.4 \
 	uftdi.4 ugen.4 ugl.4 ugold.4 uguru.4 uhci.4 uhid.4 uhidev.4 uhidpp.4 \
 	uipaq.4 ujoy.4 uk.4 ukbd.4 \
 	ukphy.4 ulpt.4 umass.4 umb.4 umbg.4 umcs.4 umct.4 umidi.4 umodem.4 \
-	ums.4 umsm.4 umstc.4 umt.4 unix.4 uonerng.4 uow.4 uoaklux.4 uoakrh.4 \
+	ums.4 umsm.4 umstc.4 umt.4 uncm.4 unix.4 uonerng.4 uow.4 uoaklux.4 \
+	uoakrh.4 \
 	uoakv.4 upd.4 upgt.4 upl.4 uplcom.4 ural.4 ure.4 url.4 urlphy.4 \
 	urndis.4 urng.4 urtw.4 urtwn.4 usb.4 uscom.4 uslcom.4 usps.4 \
 	uthum.4 uticom.4 utpms.4 utwitch.4 utrh.4 uts.4 utvfu.4 uvideo.4 \
@@ -123,7 +124,7 @@ MAN=	aac.4 abcrtc.4 abl.4 ac97.4 acphy.4 acrtc.4 \
 	yds.4 ytphy.4 zero.4 zyd.4
 
 SUBDIR=	man4.alpha man4.amd64 man4.arm64 man4.armv7 \
-	man4.hppa man4.i386 man4.landisk man4.loongson man4.luna88k \
+	man4.hppa man4.i386 man4.landisk man4.luna88k \
 	man4.macppc man4.octeon man4.powerpc64 man4.riscv64 man4.sparc64
 
 .include <bsd.prog.mk>

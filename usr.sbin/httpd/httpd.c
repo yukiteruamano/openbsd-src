@@ -1,4 +1,4 @@
-/*	$OpenBSD: httpd.c,v 1.79 2026/06/03 19:25:06 rsadowski Exp $	*/
+/*	$OpenBSD: httpd.c,v 1.93 2026/11/21 07:45:22 rsadowski Exp $	*/
 
 /*
  * Copyright (c) 2014 Reyk Floeter <reyk@openbsd.org>
@@ -55,9 +55,9 @@ void		 parent_reopen(struct httpd *);
 void		 parent_sig_handler(int, short, void *);
 void		 parent_shutdown(struct httpd *);
 int		 parent_dispatch_server(int, struct privsep_proc *,
-		    struct imsg *);
+    struct imsg *);
 int		 parent_dispatch_logger(int, struct privsep_proc *,
-		    struct imsg *);
+    struct imsg *);
 void		 parent_tls_ticket_rekey_start(struct server *);
 void		 parent_tls_ticket_rekey(int, short, void *);
 
@@ -126,6 +126,7 @@ main(int argc, char *argv[])
 	int			 proc_instance = 0;
 	const char		*errp, *title = NULL;
 	int			 argc0 = argc;
+	char			 execpath[PATH_MAX];
 
 	while ((c = getopt(argc, argv, "dD:nf:I:P:v")) != -1) {
 		switch (c) {
@@ -172,6 +173,9 @@ main(int argc, char *argv[])
 	if (argc > 0)
 		usage();
 
+	if (getexecpath(execpath, sizeof execpath) != 0)
+		fatalx("getexecpath");
+
 	if ((env = calloc(1, sizeof(*env))) == NULL ||
 	    (ps = calloc(1, sizeof(*ps))) == NULL)
 		exit(1);
@@ -179,7 +183,6 @@ main(int argc, char *argv[])
 	httpd_env = env;
 	env->sc_ps = ps;
 	ps->ps_env = env;
-	TAILQ_INIT(&ps->ps_rcsocks);
 	env->sc_conffile = conffile;
 	env->sc_opts = opts;
 
@@ -189,11 +192,8 @@ main(int argc, char *argv[])
 	if (geteuid())
 		errx(1, "need root privileges");
 
-	if ((ps->ps_pw =  getpwnam(HTTPD_USER)) == NULL)
+	if ((ps->ps_pw = getpwnam(HTTPD_USER)) == NULL)
 		errx(1, "unknown user %s", HTTPD_USER);
-
-	/* Configure the control socket */
-	ps->ps_csock.cs_name = NULL;
 
 	log_init(debug, LOG_DAEMON);
 	log_setverbose(verbose);
@@ -213,12 +213,13 @@ main(int argc, char *argv[])
 
 	if (env->sc_logdir == NULL) {
 		if (asprintf(&env->sc_logdir, "%s%s", env->sc_chroot,
-			HTTPD_LOGROOT) == -1)
+		    HTTPD_LOGROOT) == -1)
 			errx(1, "malloc failed");
 	}
 
 	/* only the parent returns */
-	proc_init(ps, procs, nitems(procs), debug, argc0, argv, proc_id);
+	proc_init(ps, procs, nitems(procs), debug, execpath, argc0, argv,
+	    proc_id);
 
 	log_procinit("parent");
 
@@ -297,7 +298,8 @@ parent_configure(struct httpd *env)
 			continue;
 		/* start the rekey of the tls ticket keys */
 		if (srv->srv_conf.flags & SRVFLAG_TLS &&
-		    srv->srv_conf.tls_ticket_lifetime)
+		    srv->srv_conf.tls_ticket_lifetime &&
+		    server_bysocket(srv) == srv)
 			parent_tls_ticket_rekey_start(srv);
 		if (config_setserver(env, srv) == -1)
 			fatal("send server");
@@ -395,10 +397,6 @@ parent_shutdown(struct httpd *env)
 	config_purge(env, CONFIG_ALL);
 
 	proc_kill(env->sc_ps);
-	control_cleanup(&env->sc_ps->ps_csock);
-	if (env->sc_ps->ps_csock.cs_name != NULL)
-		(void)unlink(env->sc_ps->ps_csock.cs_name);
-
 	free(env->sc_ps);
 	free(env);
 
@@ -413,7 +411,7 @@ parent_dispatch_server(int fd, struct privsep_proc *p, struct imsg *imsg)
 	struct privsep		*ps = p->p_ps;
 	struct httpd		*env = ps->ps_env;
 
-	switch (imsg->hdr.type) {
+	switch (imsg_get_type(imsg)) {
 	case IMSG_CFG_DONE:
 		parent_configure_done(env);
 		break;
@@ -430,19 +428,12 @@ parent_dispatch_logger(int fd, struct privsep_proc *p, struct imsg *imsg)
 	struct privsep		*ps = p->p_ps;
 	struct httpd		*env = ps->ps_env;
 	unsigned int		 v;
-	char			*str = NULL;
 
-	switch (imsg->hdr.type) {
+	switch (imsg_get_type(imsg)) {
 	case IMSG_CTL_RESET:
-		IMSG_SIZE_CHECK(imsg, &v);
-		memcpy(&v, imsg->data, sizeof(v));
+		if (imsg_get_data(imsg, &v, sizeof(v)) == -1)
+			fatalx("%s: imsg_get_data", __func__);
 		parent_reload(env, v, NULL);
-		break;
-	case IMSG_CTL_RELOAD:
-		if (IMSG_DATA_SIZE(imsg) > 0)
-			str = get_string(imsg->data, IMSG_DATA_SIZE(imsg));
-		parent_reload(env, CONFIG_RELOAD, str);
-		free(str);
 		break;
 	case IMSG_CTL_SHUTDOWN:
 		parent_shutdown(env);
@@ -691,7 +682,7 @@ url_encode(const char *src)
 		return (NULL);
 
 	for (dp = dst; *src != 0; src++) {
-		c = (unsigned char) *src;
+		c = (unsigned char)*src;
 		if (c == ' ' || c == '#' || c == '%' || c == '?' || c == '"' ||
 		    c == '&' || c == '<' || c <= 0x1f || c >= 0x7f) {
 			*dp++ = '%';
@@ -703,8 +694,8 @@ url_encode(const char *src)
 	return (dst);
 }
 
-char*
-escape_html(const char* src)
+char *
+escape_html(const char *src)
 {
 	char		*dp, *dst;
 
@@ -893,7 +884,7 @@ prefixlen2mask(uint8_t prefixlen)
 struct in6_addr *
 prefixlen2mask6(uint8_t prefixlen, uint32_t *mask)
 {
-	static struct in6_addr  s6;
+	static struct in6_addr	s6;
 	int			i;
 
 	if (prefixlen > 128)
@@ -924,13 +915,13 @@ accept_reserve(int sockfd, struct sockaddr *addr, socklen_t *addrlen,
 
 	if ((ret = accept4(sockfd, addr, addrlen, SOCK_NONBLOCK)) > -1) {
 		(*counter)++;
-		DPRINTF("%s: inflight incremented, now %d",__func__, *counter);
+		DPRINTF("%s: inflight incremented, now %d", __func__, *counter);
 	}
 	return (ret);
 }
 
 struct kv *
-kv_add(struct kvtree *keys, char *key, char *value)
+kv_add(struct kvtree *keys, const char *key, const char *value)
 {
 	struct kv	*kv, *oldkv;
 
@@ -961,10 +952,10 @@ kv_add(struct kvtree *keys, char *key, char *value)
 int
 kv_set(struct kv *kv, char *fmt, ...)
 {
-	va_list		  ap;
+	va_list		 ap;
 	char		*value = NULL;
 	struct kv	*ckv;
-	int		ret;
+	int		 ret;
 
 	va_start(ap, fmt);
 	ret = vasprintf(&value, fmt, ap);
@@ -989,9 +980,9 @@ kv_set(struct kv *kv, char *fmt, ...)
 int
 kv_setkey(struct kv *kv, char *fmt, ...)
 {
-	va_list  ap;
+	va_list	 ap;
 	char	*key = NULL;
-	int	ret;
+	int	 ret;
 
 	va_start(ap, fmt);
 	ret = vasprintf(&key, fmt, ap);
@@ -1186,7 +1177,6 @@ auth_free(struct serverauth *serverauth, struct auth *auth)
 	TAILQ_REMOVE(serverauth, auth, auth_entry);
 }
 
-
 const char *
 print_host(struct sockaddr_storage *ss, char *buf, size_t len)
 {
@@ -1246,4 +1236,110 @@ getmonotime(struct timeval *tv)
 		fatal("clock_gettime");
 
 	TIMESPEC_TO_TIMEVAL(tv, &ts);
+}
+
+void
+print_custom_header(const char *i, const struct custom_header *hdr)
+{
+	if (hdr == NULL) {
+		DPRINTF("%s: hdr=NULL", i);
+		return;
+	}
+	DPRINTF("%s: hdr (%s%s%s%s) %s: %s", i,
+	    (hdr->flags & HEADER_REMOVE) ? "remove " : "",
+	    (hdr->flags & HEADER_ADD) ? "add " : "",
+	    (hdr->flags & HEADER_SET) ? "set " : "",
+	    (hdr->flags & HEADER_ALWAYS) ? "always" : "",
+	    hdr->name, hdr->value);
+}
+
+int
+header_exists(struct server_config *srv_conf, const char *name)
+{
+	struct custom_header	*hdr;
+
+	TAILQ_FOREACH(hdr, &srv_conf->headers, entry) {
+		if (strcasecmp(hdr->name, name) == 0)
+			return (1);
+	}
+	return (0);
+}
+
+struct custom_header *
+header_dup(const struct custom_header *src)
+{
+	struct custom_header	*h;
+
+	if ((h = calloc(1, sizeof(*h))) == NULL)
+		fatal("out of memory");
+	if ((h->name = strdup(src->name)) == NULL ||
+	    (h->value = strdup(src->value)) == NULL)
+		fatal("out of memory");
+	h->flags = src->flags;
+	return (h);
+}
+
+struct header_rule *
+header_rule_dup(const struct header_rule *src)
+{
+	struct header_rule *r;
+
+	if ((r = calloc(1, sizeof(*r))) == NULL)
+		fatal("out of memory");
+	if ((r->name = strdup(src->name)) == NULL ||
+	    (r->value = strdup(src->value)) == NULL)
+		fatal("out of memory");
+
+	r->action = src->action;
+	r->return_code = src->return_code;
+	if ((r->return_uri = strdup(src->return_uri)) == NULL)
+		fatal("out of memory");
+
+	return (r);
+}
+
+int
+parse_url(const char *url, char **protoptr, char **hostptr, char **pathptr)
+{
+	char	*p, *proto = NULL, *host = NULL, *path = NULL;
+
+	/* return error if it is not a URL */
+	if ((p = strstr(url, ":/")) == NULL ||
+	    (strcspn(url, ":/") != (size_t)(p - url)))
+		return (-1);
+
+	/* get protocol */
+	if ((proto = strdup(url)) == NULL)
+		goto fail;
+	p = proto + (p - url);
+
+	/* get host */
+	p += strspn(p, ":/");
+	if (*p == '\0' || (host = strdup(p)) == NULL)
+		goto fail;
+	*p = '\0';
+
+	/* find and copy path or default to "/" */
+	if ((p = strchr(host, '/')) == NULL)
+		p = "/";
+	if ((path = strdup(p)) == NULL)
+		goto fail;
+
+	/* strip path after host */
+	host[strcspn(host, "/")] = '\0';
+
+	log_debug("%s: %s proto %s, host %s, path %s", __func__,
+	    url, proto, host, path);
+
+	*protoptr = proto;
+	*hostptr = host;
+	*pathptr = path;
+
+	return (0);
+
+ fail:
+	free(proto);
+	free(host);
+	free(path);
+	return (-1);
 }

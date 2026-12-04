@@ -1,4 +1,4 @@
-/*	$OpenBSD: cert.c,v 1.239 2026/06/15 17:30:04 tb Exp $ */
+/*	$OpenBSD: cert.c,v 1.257 2026/11/26 09:01:52 tb Exp $ */
 /*
  * Copyright (c) 2022,2025 Theo Buehler <tb@openbsd.org>
  * Copyright (c) 2021 Job Snijders <job@openbsd.org>
@@ -19,6 +19,7 @@
 
 #include <assert.h>
 #include <err.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,6 +30,7 @@
 #include <openssl/x509v3.h>
 
 #include "extern.h"
+#include "thread.h"
 
 int certid = TALSZ_MAX;
 
@@ -401,8 +403,7 @@ cert_compliant_ec_key(const char *fn, struct cert *cert)
 			warnx("%s: i2d_PUBKEY failed", fn);
 			return 0;
 		}
-		if (base64_encode(der, der_len, &cert->pubkey) == -1)
-			errx(1, "base64_encode");
+		base64_encode(der, der_len, &cert->pubkey);
 		free(der);
 	}
 
@@ -586,13 +587,13 @@ cert_aki(const char *fn, struct cert *cert, const X509_EXTENSION *ext)
 static int
 cert_crldp(const char *fn, struct cert *cert, const X509_EXTENSION *ext)
 {
-	CRL_DIST_POINTS	*crldp = NULL;
+	CRL_DIST_POINTS	*dps = NULL;
 	DIST_POINT	*dp;
 	GENERAL_NAMES	*names;
 	GENERAL_NAME	*name;
 	int		 i, rc = 0;
 
-	assert(cert->crl == NULL);
+	assert(cert->crldp == NULL);
 
 	if (cert->purpose == CERT_PURPOSE_TA) {
 		warnx("%s: RFC 6487 section 4.8.6: CRL distribution point "
@@ -607,19 +608,19 @@ cert_crldp(const char *fn, struct cert *cert, const X509_EXTENSION *ext)
 	}
 
 	/* XXX - cast away const for OpenSSL 3 and LibreSSL */
-	if ((crldp = X509V3_EXT_d2i((X509_EXTENSION *)ext)) == NULL) {
+	if ((dps = X509V3_EXT_d2i((X509_EXTENSION *)ext)) == NULL) {
 		warnx("%s: RFC 6487 section 4.8.6: CRL distribution point: "
 		    "failed extension parse", fn);
 		goto out;
 	}
 
-	if (sk_DIST_POINT_num(crldp) != 1) {
+	if (sk_DIST_POINT_num(dps) != 1) {
 		warnx("%s: RFC 6487 section 4.8.6: CRL distribution point: "
-		    "want 1 element, have %d", fn, sk_DIST_POINT_num(crldp));
+		    "want 1 element, have %d", fn, sk_DIST_POINT_num(dps));
 		goto out;
 	}
 
-	dp = sk_DIST_POINT_value(crldp, 0);
+	dp = sk_DIST_POINT_value(dps, 0);
 	if (dp->CRLissuer != NULL) {
 		warnx("%s: RFC 6487 section 4.8.6: CRL CRLIssuer field"
 		    " disallowed", fn);
@@ -650,25 +651,25 @@ cert_crldp(const char *fn, struct cert *cert, const X509_EXTENSION *ext)
 
 	names = dp->distpoint->name.fullname;
 	for (i = 0; i < sk_GENERAL_NAME_num(names); i++) {
-		char	*crl = NULL;
+		char *crldp = NULL;
 
 		name = sk_GENERAL_NAME_value(names, i);
 
-		if (!x509_location(fn, "CRL distribution point", name, &crl))
+		if (!x509_location(fn, "CRL distribution point", name, &crldp))
 			goto out;
 
-		if (cert->crl == NULL && strncasecmp(crl, RSYNC_PROTO,
+		if (cert->crldp == NULL && strncmp(crldp, RSYNC_PROTO,
 		    RSYNC_PROTO_LEN) == 0) {
-			cert->crl = crl;
+			cert->crldp = crldp;
 			continue;
 		}
 		if (verbose)
 			warnx("%s: ignoring CRL distribution point %s",
-			    fn, crl);
-		free(crl);
+			    fn, crldp);
+		free(crldp);
 	}
 
-	if (cert->crl == NULL) {
+	if (cert->crldp == NULL) {
 		warnx("%s: RFC 6487 section 4.8.6: no rsync URI in "
 		    "CRL distribution point", fn);
 		goto out;
@@ -676,7 +677,7 @@ cert_crldp(const char *fn, struct cert *cert, const X509_EXTENSION *ext)
 
 	rc = 1;
  out:
-	CRL_DIST_POINTS_free(crldp);
+	CRL_DIST_POINTS_free(dps);
 	return rc;
 }
 
@@ -724,7 +725,7 @@ cert_aia(const char *fn, struct cert *cert, const X509_EXTENSION *ext)
 			if (!x509_location(fn, "AIA: caIssuers", ad->location,
 			    &caissuers))
 				goto out;
-			if (cert->aia == NULL && strncasecmp(caissuers,
+			if (cert->aia == NULL && strncmp(caissuers,
 			    RSYNC_PROTO, RSYNC_PROTO_LEN) == 0) {
 				cert->aia = caissuers;
 				caissuers = NULL;
@@ -800,7 +801,7 @@ cert_ca_sia(const char *fn, struct cert *cert, const X509_EXTENSION *ext)
 			if (!x509_location(fn, "SIA: caRepository",
 			    ad->location, &carepo))
 				goto out;
-			if (cert->repo == NULL && strncasecmp(carepo,
+			if (cert->repo == NULL && strncmp(carepo,
 			    RSYNC_PROTO, RSYNC_PROTO_LEN) == 0) {
 				if (carepo[strlen(carepo) - 1] != '/') {
 					char *carepo_tmp;
@@ -825,7 +826,7 @@ cert_ca_sia(const char *fn, struct cert *cert, const X509_EXTENSION *ext)
 			if (!x509_location(fn, "SIA: rpkiManifest",
 			    ad->location, &rpkimft))
 				goto out;
-			if (cert->mft == NULL && strncasecmp(rpkimft,
+			if (cert->mft == NULL && strncmp(rpkimft,
 			    RSYNC_PROTO, RSYNC_PROTO_LEN) == 0) {
 				cert->mft = rpkimft;
 				rpkimft = NULL;
@@ -840,10 +841,10 @@ cert_ca_sia(const char *fn, struct cert *cert, const X509_EXTENSION *ext)
 			if (!x509_location(fn, "SIA: rpkiNotify",
 			    ad->location, &notify))
 				goto out;
-			if (strncasecmp(notify, HTTPS_PROTO,
+			if (strncmp(notify, HTTPS_PROTO,
 			    HTTPS_PROTO_LEN) != 0) {
 				warnx("%s: non-https uri in rpkiNotify: %s",
-				    fn, cert->notify);
+				    fn, notify);
 				free(notify);
 				goto out;
 			}
@@ -949,7 +950,7 @@ cert_ee_sia(const char *fn, struct cert *cert, const X509_EXTENSION *ext)
 			if (!x509_location(fn, "SIA: signedObject",
 			    ad->location, &signedobj))
 				goto out;
-			if (cert->signedobj == NULL && strncasecmp(signedobj,
+			if (cert->signedobj == NULL && strncmp(signedobj,
 			    RSYNC_PROTO, RSYNC_PROTO_LEN) == 0) {
 				cert->signedobj = signedobj;
 				signedobj = NULL;
@@ -1088,6 +1089,38 @@ cert_policies(const char *fn, struct cert *cert, const X509_EXTENSION *ext)
 }
 
 /*
+ * The inherit element applies to an entire AF. We have IPv4 and/or IPv6,
+ * so inherit elements are at the start of cert->ips[] and/or at the end.
+ */
+
+static int
+cert_all_ips_inherit(const struct cert *cert)
+{
+	if (cert->num_ips == 1)
+		return cert->ips[0].type == CERT_IP_INHERIT;
+
+	if (cert->num_ips == 2)
+		return cert->ips[0].type == CERT_IP_INHERIT &&
+		    cert->ips[1].type == CERT_IP_INHERIT;
+
+	return 0;
+}
+
+static int
+cert_any_ip_inherits(const struct cert *cert)
+{
+	if (cert->num_ips == 0)
+		return 0;
+
+	if (cert->ips[0].type == CERT_IP_INHERIT)
+		return 1;
+	if (cert->ips[cert->num_ips - 1].type == CERT_IP_INHERIT)
+		return 1;
+
+	return 0;
+}
+
+/*
  * Parse an IP Resources X.509v3 extension, RFC 6487 4.8.10, with
  * syntax documented in RFC 3779 starting in section 2.2.
  * Returns zero on failure, non-zero on success.
@@ -1134,13 +1167,32 @@ cert_as_inherit(const struct cert *cert)
 	return cert->ases[0].type == CERT_AS_INHERIT;
 }
 
-static int
+int
 cert_has_one_as(const struct cert *cert)
 {
 	if (cert->num_ases != 1)
 		return 0;
 
 	return cert->ases[0].type == CERT_AS_ID;
+}
+
+int
+cert_inherits(const struct cert *cert)
+{
+	/* Need one type of resources */
+	if (cert->num_ips == 0 && cert->num_ases == 0)
+		return 0;
+	if (cert->num_ips > 0 && !cert_all_ips_inherit(cert))
+		return 0;
+	if (cert->num_ases > 0 && !cert_as_inherit(cert))
+		return 0;
+	return 1;
+}
+
+int
+cert_any_inherits(const struct cert *cert)
+{
+	return cert_any_ip_inherits(cert) || cert_as_inherit(cert);
 }
 
 /*
@@ -1398,18 +1450,16 @@ cert_parse_extensions(const char *fn, struct cert *cert)
 
 	if (sia == 0) {
 		/*
-		 * Allow one special snowflake to omit the SIA in EE certs
-		 * even though this extension is mandated by RFC 6487, 4.8.8.2.
-		 * RFC 9323, 2 clarifies: it is because RSCs are not distributed
-		 * through the RPKI repository system.
+		 * Allow missing SIA for BGPsec certs (RFC 8209, 3.1.3.3) and
+		 * in filemode for the EE cert of an RSC (RFC 9323, section 2).
+		 * Absence of the RSC SIA is enforced in rsc_cert_info().
 		 */
-		if (filemode && cert->purpose == CERT_PURPOSE_EE) {
-			if (rtype_from_file_extension(fn) != RTYPE_RSC) {
-				warnx("%s: RFC 6487, 4.8.8: cert without SIA",
-				    fn);
-				goto out;
-			}
-		} else if (cert->purpose != CERT_PURPOSE_BGPSEC_ROUTER) {
+		if (cert->purpose == CERT_PURPOSE_BGPSEC_ROUTER) {
+			;
+		} else if (filemode && cert->purpose == CERT_PURPOSE_EE &&
+		    rtype_from_file_extension(fn) == RTYPE_RSC) {
+			;
+		} else {
 			warnx("%s: RFC 6487, 4.8.8: cert without SIA", fn);
 			goto out;
 		}
@@ -1433,7 +1483,7 @@ cert_parse_extensions(const char *fn, struct cert *cert)
 	}
 
 	if (cert->purpose == CERT_PURPOSE_TA) {
-		if (x509_any_inherits(cert->x509)) {
+		if (cert_any_inherits(cert)) {
 			warnx("%s: RFC 8630, 2.3: Trust Anchor INRs "
 			    "must not inherit", fn);
 			goto out;
@@ -1505,7 +1555,7 @@ cert_parse_internal(const char *fn, X509 *x)
 		warnx("%s: RFC 6487 4.2: missing serialNumber", fn);
 		goto out;
 	}
-	if (!x509_valid_seqnum(fn, "RFC 6487 4.2: serialNumber", serial))
+	if (!x509_valid_serial(fn, "RFC 6487 4.2: serialNumber", serial))
 		goto out;
 
 	if (!cert_check_sigalg(fn, cert))
@@ -1542,40 +1592,6 @@ cert_parse_internal(const char *fn, X509 *x)
 }
 
 /*
- * Parse an EE cert extracted from a CMS signed object. Store all cert and
- * extension data we need later in the returned struct cert.
- * Check the certificate's purpose and validate the TA constraints.
- * Returns cert on success and NULL on failure.
- */
-struct cert *
-cert_parse_ee_cert(const char *fn, int talid, X509 *x)
-{
-	struct cert		*cert = NULL;
-
-	if (!X509_up_ref(x))
-		goto out;
-
-	if ((cert = cert_parse_internal(fn, x)) == NULL)
-		goto out;
-	cert->talid = talid;
-
-	if (cert->purpose != CERT_PURPOSE_EE) {
-		warnx("%s: expected EE cert, got %s", fn,
-		    purpose2str(cert->purpose));
-		goto out;
-	}
-
-	if (!constraints_validate(fn, cert))
-		goto out;
-
-	return cert;
-
- out:
-	cert_free(cert);
-	return NULL;
-}
-
-/*
  * This is a generic parser for resource certificates and can only do as much
  * validation as can be extracted from the bare DER. Callers should at least
  * check the cert->purpose and consider any further validation.
@@ -1586,6 +1602,11 @@ cert_deserialize_and_parse(const char *fn, const unsigned char *der, size_t len)
 	struct cert		*cert = NULL;
 	const unsigned char	*oder;
 	X509			*x = NULL;
+
+	if (len > INT_MAX) {
+		warnx("%s: overlong DER", fn);
+		goto out;
+	}
 
 	oder = der;
 	if ((x = d2i_X509(NULL, &der, len)) == NULL) {
@@ -1610,6 +1631,38 @@ cert_deserialize_and_parse(const char *fn, const unsigned char *der, size_t len)
  out:
 	cert_free(cert);
 	X509_free(x);
+	return NULL;
+}
+
+/*
+ * Parse an EE cert extracted from a CMS signed object. Store all cert and
+ * extension data we need later in the returned struct cert.
+ * Check the certificate's purpose and validate the TA constraints.
+ * Returns cert on success and NULL on failure.
+ */
+struct cert *
+cert_parse_ee_cert(const char *fn, int talid, const unsigned char *der,
+    size_t len)
+{
+	struct cert *cert = NULL;
+
+	if ((cert = cert_deserialize_and_parse(fn, der, len)) == NULL)
+		goto out;
+	cert->talid = talid;
+
+	if (cert->purpose != CERT_PURPOSE_EE) {
+		warnx("%s: expected EE cert, got %s", fn,
+		    purpose2str(cert->purpose));
+		goto out;
+	}
+
+	if (!constraints_validate(fn, cert))
+		goto out;
+
+	return cert;
+
+ out:
+	cert_free(cert);
 	return NULL;
 }
 
@@ -1799,7 +1852,7 @@ cert_free(struct cert *cert)
 	if (cert == NULL)
 		return;
 
-	free(cert->crl);
+	free(cert->crldp);
 	free(cert->repo);
 	free(cert->path);
 	free(cert->mft);
@@ -1823,8 +1876,10 @@ void
 cert_buffer(struct ibuf *b, const struct cert *cert)
 {
 	io_simple_buffer(b, &cert->notafter, sizeof(cert->notafter));
+	io_simple_buffer(b, &cert->expires, sizeof(cert->expires));
 	io_simple_buffer(b, &cert->purpose, sizeof(cert->purpose));
 	io_simple_buffer(b, &cert->talid, sizeof(cert->talid));
+	io_simple_buffer(b, &cert->issuerid, sizeof(cert->issuerid));
 	io_simple_buffer(b, &cert->certid, sizeof(cert->certid));
 	io_simple_buffer(b, &cert->repoid, sizeof(cert->repoid));
 	io_simple_buffer(b, &cert->num_ips, sizeof(cert->num_ips));
@@ -1846,14 +1901,14 @@ cert_buffer(struct ibuf *b, const struct cert *cert)
 		io_str_buffer(b, cert->mft);
 		io_opt_str_buffer(b, cert->notify);
 		io_str_buffer(b, cert->repo);
-		io_str_buffer(b, cert->crl);
+		io_str_buffer(b, cert->crldp);
 		io_str_buffer(b, cert->aia);
 		io_str_buffer(b, cert->aki);
 		io_str_buffer(b, cert->ski);
 		io_simple_buffer(b, &cert->mfthash, sizeof(cert->mfthash));
 	} else if (cert->purpose == CERT_PURPOSE_BGPSEC_ROUTER) {
 		/* No SIA, so no mft, notify, repo. */
-		io_str_buffer(b, cert->crl);
+		io_str_buffer(b, cert->crldp);
 		io_str_buffer(b, cert->aia);
 		io_str_buffer(b, cert->aki);
 		io_str_buffer(b, cert->ski);
@@ -1878,8 +1933,10 @@ cert_read(struct ibuf *b)
 		err(1, NULL);
 
 	io_read_buf(b, &cert->notafter, sizeof(cert->notafter));
+	io_read_buf(b, &cert->expires, sizeof(cert->expires));
 	io_read_buf(b, &cert->purpose, sizeof(cert->purpose));
 	io_read_buf(b, &cert->talid, sizeof(cert->talid));
+	io_read_buf(b, &cert->issuerid, sizeof(cert->issuerid));
 	io_read_buf(b, &cert->certid, sizeof(cert->certid));
 	io_read_buf(b, &cert->repoid, sizeof(cert->repoid));
 	io_read_buf(b, &cert->num_ips, sizeof(cert->num_ips));
@@ -1914,14 +1971,14 @@ cert_read(struct ibuf *b)
 		io_read_str(b, &cert->mft);
 		io_read_opt_str(b, &cert->notify);
 		io_read_str(b, &cert->repo);
-		io_read_str(b, &cert->crl);
+		io_read_str(b, &cert->crldp);
 		io_read_str(b, &cert->aia);
 		io_read_str(b, &cert->aki);
 		io_read_str(b, &cert->ski);
 		io_read_buf(b, &cert->mfthash, sizeof(cert->mfthash));
 	} else if (cert->purpose == CERT_PURPOSE_BGPSEC_ROUTER) {
 		/* No SIA, so no mft, notify, repo. */
-		io_read_str(b, &cert->crl);
+		io_read_str(b, &cert->crldp);
 		io_read_str(b, &cert->aia);
 		io_read_str(b, &cert->aki);
 		io_read_str(b, &cert->ski);
@@ -1950,19 +2007,15 @@ void
 auth_tree_free(struct auth_tree *auths)
 {
 	struct auth	*auth, *tauth;
-	int error;
 
-	if ((error = pthread_rwlock_wrlock(&cert_lk)) != 0)
-		errx(1, "pthread_rwlock_wrlock: %s", strerror(error));
+	rw_enter_write(&cert_lk);
 	RB_FOREACH_SAFE(auth, auth_tree, auths, tauth) {
 		RB_REMOVE(auth_tree, auths, auth);
 		cert_free(auth->cert);
 		free(auth);
 	}
-	if ((error = pthread_rwlock_unlock(&cert_lk)) != 0)
-		errx(1, "pthread_rwlock_unlock: %s", strerror(error));
-	if ((error = pthread_rwlock_destroy(&cert_lk)) != 0)
-		errx(1, "pthread_rwlock_destroy: %s", strerror(error));
+	rw_leave(&cert_lk);
+	rw_destroy(&cert_lk);
 }
 
 struct auth *
@@ -1970,32 +2023,29 @@ auth_find(struct auth_tree *auths, int id)
 {
 	struct auth a, *f;
 	struct cert c;
-	int error;
 
 	c.certid = id;
 	a.cert = &c;
 
-	if ((error = pthread_rwlock_rdlock(&cert_lk)) != 0)
-		errx(1, "pthread_rwlock_rdlock: %s", strerror(error));
+	rw_enter_read(&cert_lk);
 	f = RB_FIND(auth_tree, auths, &a);
-	if ((error = pthread_rwlock_unlock(&cert_lk)) != 0)
-		errx(1, "pthread_rwlock_unlock: %s", strerror(error));
+	rw_leave(&cert_lk);
 	return f;
 }
 
 struct auth *
 auth_insert(const char *fn, struct auth_tree *auths, struct cert *cert,
-    struct auth *issuer)
+    struct auth *issuer, struct crl *crl)
 {
 	struct auth *na;
-	int error;
+
+	cert->expires = x509_find_expires(cert->notafter, issuer, crl);
 
 	na = calloc(1, sizeof(*na));
 	if (na == NULL)
 		err(1, NULL);
 
-	if ((error = pthread_rwlock_wrlock(&cert_lk)) != 0)
-		errx(1, "pthread_rwlock_wrlock: %s", strerror(error));
+	rw_enter_write(&cert_lk);
 	if (issuer == NULL) {
 		cert->certid = cert->talid;
 	} else {
@@ -2015,25 +2065,23 @@ auth_insert(const char *fn, struct auth_tree *auths, struct cert *cert,
 
 	na->issuer = issuer;
 	na->cert = cert;
-	na->any_inherits = x509_any_inherits(cert->x509);
+	na->any_inherits = cert_any_inherits(cert);
 
 	if (RB_INSERT(auth_tree, auths, na) != NULL)
 		errx(1, "auth tree corrupted");
 
-	if ((error = pthread_rwlock_unlock(&cert_lk)) != 0)
-		errx(1, "pthread_rwlock_unlock: %s", strerror(error));
+	rw_leave(&cert_lk);
 
 	return na;
 
  fail:
-	if ((error = pthread_rwlock_unlock(&cert_lk)) != 0)
-		errx(1, "pthread_rwlock_unlock: %s", strerror(error));
+	rw_leave(&cert_lk);
 	free(na);
 	return NULL;
 }
 
 static void
-insert_brk(struct brk_tree *tree, struct cert *cert, int asid)
+insert_brk(struct brk_tree *tree, struct cert *cert, uint32_t asid)
 {
 	struct brk	*b, *found;
 
@@ -2041,7 +2089,7 @@ insert_brk(struct brk_tree *tree, struct cert *cert, int asid)
 		err(1, NULL);
 
 	b->asid = asid;
-	b->expires = cert->notafter;
+	b->expires = cert->expires;
 	b->talid = cert->talid;
 	if ((b->ski = strdup(cert->ski)) == NULL)
 		err(1, NULL);
@@ -2108,57 +2156,3 @@ brkcmp(struct brk *a, struct brk *b)
 }
 
 RB_GENERATE(brk_tree, brk, entry, brkcmp);
-
-/*
- * Add each CA cert into the non-functional CA tree.
- */
-void
-cert_insert_nca(struct nca_tree *tree, const struct cert *cert, struct repo *rp)
-{
-	struct nonfunc_ca *nca;
-
-	if ((nca = calloc(1, sizeof(*nca))) == NULL)
-		err(1, NULL);
-	if ((nca->location = strdup(cert->path)) == NULL)
-		err(1, NULL);
-	if ((nca->carepo = strdup(cert->repo)) == NULL)
-		err(1, NULL);
-	if ((nca->mfturi = strdup(cert->mft)) == NULL)
-		err(1, NULL);
-	if ((nca->ski = strdup(cert->ski)) == NULL)
-		err(1, NULL);
-	nca->certid = cert->certid;
-	nca->talid = cert->talid;
-
-	if (RB_INSERT(nca_tree, tree, nca) != NULL)
-		errx(1, "non-functional CA tree corrupted");
-	repo_stat_inc(rp, nca->talid, RTYPE_CER, STYPE_NONFUNC);
-}
-
-void
-cert_remove_nca(struct nca_tree *tree, int cid, struct repo *rp)
-{
-	struct nonfunc_ca *found, needle = { .certid = cid };
-
-	if ((found = RB_FIND(nca_tree, tree, &needle)) != NULL) {
-		RB_REMOVE(nca_tree, tree, found);
-		repo_stat_inc(rp, found->talid, RTYPE_CER, STYPE_FUNC);
-		free(found->location);
-		free(found->carepo);
-		free(found->mfturi);
-		free(found->ski);
-		free(found);
-	}
-}
-
-static inline int
-ncacmp(const struct nonfunc_ca *a, const struct nonfunc_ca *b)
-{
-	if (a->certid < b->certid)
-		return -1;
-	if (a->certid > b->certid)
-		return 1;
-	return 0;
-}
-
-RB_GENERATE(nca_tree, nonfunc_ca, entry, ncacmp);

@@ -1,4 +1,4 @@
-/*	$OpenBSD: udp_encap.c,v 1.24 2022/01/16 14:30:11 naddy Exp $	*/
+/*	$OpenBSD: udp_encap.c,v 1.26 2026/10/03 01:31:30 deraadt Exp $	*/
 
 /*
  * Copyright (c) 1998, 1999, 2001 Niklas Hallqvist.  All rights reserved.
@@ -70,7 +70,6 @@ char		 *udp_decode_ids(struct transport *);
 void		  udp_remove(struct transport *);
 
 static struct transport *udp_encap_create(char *);
-static void		 udp_encap_report(struct transport *);
 static void		 udp_encap_handle_message(struct transport *);
 static struct transport *udp_encap_make(struct sockaddr *);
 static int		 udp_encap_send_message(struct message *,
@@ -81,7 +80,6 @@ static struct transport_vtbl udp_encap_transport_vtbl = {
 	udp_encap_create,
 	0,
 	udp_remove,
-	udp_encap_report,
 	udp_fd_set,
 	udp_fd_isset,
 	udp_encap_handle_message,
@@ -150,7 +148,7 @@ udp_encap_make(struct sockaddr *laddr)
 	 * SO_REUSEPORT.
 	 */
 	on = 1;
-	if (setsockopt(s, SOL_SOCKET,
+	if (monitor_setsockopt(s, SOL_SOCKET,
 	    wildcardaddress ? SO_REUSEPORT : SO_REUSEADDR,
 	    (void *)&on, sizeof on) == -1) {
 		log_error("udp_encap_make: setsockopt (%d, %d, %d, %p, %lu)",
@@ -314,29 +312,6 @@ ret:
 	return rv;
 }
 
-/* Report transport-method specifics of the T transport.  */
-void
-udp_encap_report(struct transport *t)
-{
-	struct udp_transport *u = (struct udp_transport *)t;
-	char	 *src = NULL, *dst = NULL;
-	in_port_t sport, dport;
-
-	if (sockaddr2text(u->src, &src, 0))
-		return;
-	sport = sockaddr_port(u->src);
-
-	if (!u->dst || sockaddr2text(u->dst, &dst, 0))
-		dst = 0;
-	dport = dst ? sockaddr_port(u->dst) : 0;
-
-	LOG_DBG ((LOG_REPORT, 0, "udp_encap_report: fd %d src %s:%u dst %s:%u",
-	    u->s, src, ntohs(sport), dst ? dst : "*", ntohs(dport)));
-
-	free(dst);
-	free(src);
-}
-
 /*
  * A message has arrived on transport T's socket.  If T is single-ended,
  * clone it into a double-ended transport which we will use from now on.
@@ -347,6 +322,7 @@ static void
 udp_encap_handle_message(struct transport *t)
 {
 	struct udp_transport	*u = (struct udp_transport *)t;
+	struct transport	*newt;
 	struct sockaddr_storage	 from;
 	struct message		*msg;
 	u_int32_t	len = sizeof from;
@@ -376,8 +352,8 @@ udp_encap_handle_message(struct transport *t)
 	 * Make a specialized UDP transport structure out of the incoming
 	 * transport and the address information we got from recvfrom(2).
 	 */
-	t = t->virtual->vtbl->clone(t->virtual, (struct sockaddr *)&from);
-	if (!t)
+	newt = t->virtual->vtbl->clone(t->virtual, (struct sockaddr *)&from);
+	if (!newt)
 		return;
 
 	/* Check NULL-ESP marker.  */
@@ -385,18 +361,22 @@ udp_encap_handle_message(struct transport *t)
 		/* Should never happen.  */
 		log_print("udp_encap_handle_message: "
 		    "Null-ESP marker not NULL or short message");
+		newt->vtbl->remove(newt);
 		return;
 	}
 
 	/* NAT-Keepalive messages should not be processed further.  */
 	n -= sizeof(u_int32_t);
-	if (n == 1 && buf[sizeof(u_int32_t)] == 0xFF)
+	if (n == 1 && buf[sizeof(u_int32_t)] == 0xFF) {
+		newt->vtbl->remove(newt);
 		return;
+	}
 
-	msg = message_alloc(t, buf + sizeof (u_int32_t), n);
+	msg = message_alloc(newt, buf + sizeof (u_int32_t), n);
 	if (!msg) {
 		log_error("failed to allocate message structure, dropping "
 		    "packet received on transport %p", u);
+		newt->vtbl->remove(newt);
 		return;
 	}
 

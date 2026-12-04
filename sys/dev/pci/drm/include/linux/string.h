@@ -11,6 +11,7 @@
 
 #include <linux/compiler.h>
 #include <linux/err.h>
+#include <linux/overflow.h>
 
 void *memchr_inv(const void *, int, size_t);
 
@@ -47,6 +48,11 @@ memset_p(void **p, void *v, size_t n)
 	return memset32((uint32_t *)p, (uintptr_t)v, n);
 #endif
 }
+
+#define memset_after(type, c, member) ({ \
+	memset(((uint8_t *)(type)) + offsetofend(typeof(*(type)), member), c, \
+	    sizeof(*(type)) - offsetofend(typeof(*(type)), member)); \
+})
 
 static inline void *
 kmemdup(const void *src, size_t len, int flags)

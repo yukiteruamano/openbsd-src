@@ -1,4 +1,4 @@
-/*	$OpenBSD: relayd.c,v 1.202 2026/06/15 11:02:13 rsadowski Exp $	*/
+/*	$OpenBSD: relayd.c,v 1.214 2026/11/22 19:06:01 rsadowski Exp $	*/
 
 /*
  * Copyright (c) 2007 - 2016 Reyk Floeter <reyk@openbsd.org>
@@ -48,6 +48,7 @@
 #include <tls.h>
 
 #include "relayd.h"
+#include "patterns.h"
 #include "log.h"
 
 #define MAXIMUM(a, b)	(((a) > (b)) ? (a) : (b))
@@ -69,6 +70,8 @@ int		 bindany(struct ctl_bindany *);
 void		 parent_tls_ticket_rekey(int, short, void *);
 
 struct relayd			*relayd_env;
+
+static int			 cli_verbose;
 
 static struct privsep_proc procs[] = {
 	{ "pfe",	PROC_PFE, parent_dispatch_pfe, pfe },
@@ -121,11 +124,12 @@ int
 main(int argc, char *argv[])
 {
 	int			 c;
-	int			 debug = 0, verbose = 0;
-	u_int32_t		 opts = 0;
+	int			 debug = 0;
+	u_int16_t		 opts = 0;
 	struct relayd		*env;
 	struct privsep		*ps;
 	const char		*conffile = CONF_FILE;
+	char			 execpath[PATH_MAX];
 	enum privsep_procid	 proc_id = PROC_PARENT;
 	int			 proc_instance = 0;
 	const char		*errp, *title = NULL;
@@ -149,8 +153,7 @@ main(int argc, char *argv[])
 			conffile = optarg;
 			break;
 		case 'v':
-			verbose++;
-			opts |= RELAYD_OPT_VERBOSE;
+			cli_verbose = 1;
 			break;
 		case 'P':
 			title = optarg;
@@ -183,7 +186,6 @@ main(int argc, char *argv[])
 	relayd_env = env;
 	env->sc_ps = ps;
 	ps->ps_env = env;
-	TAILQ_INIT(&ps->ps_rcsocks);
 	env->sc_conffile = conffile;
 	env->sc_conf.opts = opts;
 	TAILQ_INIT(&env->sc_hosts);
@@ -192,11 +194,17 @@ main(int argc, char *argv[])
 	/* initialize the TLS session id to a random key for all relay procs */
 	arc4random_buf(env->sc_conf.tls_sid, sizeof(env->sc_conf.tls_sid));
 
+	env->sc_conf.loglevel = LOGLVL_DEFAULT;
+
 	if (parse_config(env->sc_conffile, env) == -1)
 		exit(1);
 
+	/* CLI always wins over log level form config. */
+	if (cli_verbose)
+		env->sc_conf.loglevel = LOGLVL_DEBUG;
+
 	if (debug)
-		env->sc_conf.opts |= RELAYD_OPT_LOGUPDATE;
+		env->sc_conf.opts |= RELAYD_OPT_LOG_STATE_CHANGE;
 
 	if (geteuid())
 		errx(1, "need root privileges");
@@ -205,7 +213,7 @@ main(int argc, char *argv[])
 		errx(1, "unknown user %s", RELAYD_USER);
 
 	log_init(debug, LOG_DAEMON);
-	log_setverbose(verbose);
+	log_setlevel(env->sc_conf.loglevel);
 
 	if (env->sc_conf.opts & RELAYD_OPT_NOACTION)
 		ps->ps_noaction = 1;
@@ -216,8 +224,12 @@ main(int argc, char *argv[])
 	if (title != NULL)
 		ps->ps_title[proc_id] = title;
 
+	if (getexecpath(execpath, sizeof execpath) != 0)
+		errx(1, "getexecpath");
+
 	/* only the parent returns */
-	proc_init(ps, procs, nitems(procs), debug, argc0, argv, proc_id);
+	proc_init(ps, procs, nitems(procs), debug, execpath, argc0, argv,
+	    proc_id);
 
 	log_procinit("parent");
 
@@ -312,11 +324,18 @@ parent_configure(struct relayd *env)
 	/* HCE, PFE, CA and the relays need to reload their config. */
 	env->sc_reload = 2 + (2 * env->sc_conf.prefork_relay);
 
+	/* CLI always wins over log level form config. */
+	if (cli_verbose)
+		env->sc_conf.loglevel = LOGLVL_DEBUG;
+
+	log_setlevel(env->sc_conf.loglevel);
+
 	for (id = 0; id < PROC_MAX; id++) {
 		if (id == privsep_process)
 			continue;
-		proc_compose_imsg(env->sc_ps, id, -1, IMSG_CFG_DONE, -1,
-		    -1, &env->sc_conf, sizeof(env->sc_conf));
+		if (proc_compose_imsg(env->sc_ps, id, -1, IMSG_CFG_DONE, -1,
+		    -1, &env->sc_conf, sizeof(env->sc_conf)) == -1)
+			fatal("%s: proc_compose_imsg", __func__);
 	}
 
 	ret = 0;
@@ -344,14 +363,14 @@ parent_reload(struct relayd *env, u_int reset, const char *filename)
 
 	if (reset == CONFIG_RELOAD) {
 		if (load_config(filename, env) == -1) {
-			log_debug("%s: failed to load config file %s",
+			log_warn("%s: failed to load config file %s",
 			    __func__, filename);
 		}
 
 		config_setreset(env, CONFIG_ALL);
 
 		if (parent_configure(env) == -1) {
-			log_debug("%s: failed to commit config from %s",
+			log_warn("%s: failed to commit config from %s",
 			    __func__, filename);
 		}
 	} else
@@ -374,7 +393,9 @@ parent_configure_done(struct relayd *env)
 			if (id == privsep_process)
 				continue;
 
-			proc_compose(env->sc_ps, id, IMSG_CTL_START, NULL, 0);
+			if (proc_compose(env->sc_ps, id, IMSG_CTL_START, NULL,
+			    0) == -1)
+				fatal("%s: proc_compose", __func__);
 		}
 	}
 }
@@ -404,18 +425,37 @@ parent_dispatch_pfe(int fd, struct privsep_proc *p, struct imsg *imsg)
 	struct relayd		*env = ps->ps_env;
 	struct ctl_demote	 demote;
 	struct ctl_netroute	 crt;
+	struct ctl_logopt	 logopt;
 	u_int			 v;
+	u_int8_t		 loglv;
 	char			*str = NULL;
 	size_t			 s;
 
-	switch (imsg->hdr.type) {
+	switch (imsg_get_type(imsg)) {
+	case IMSG_CTL_LOGLEVEL:
+		if (imsg_get_data(imsg, &loglv, sizeof(loglv)) == -1) {
+			log_warn("%s: imsg_get_data", __func__);
+			return (-1);
+		}
+		env->sc_conf.loglevel = loglv;
+		log_setlevel(loglv);
+		proc_forward_imsg(ps, imsg, PROC_CA);
+		break;
+	case IMSG_CTL_LOGOPTION:
+		if (imsg_get_data(imsg, &logopt, sizeof(logopt)) == -1) {
+			log_warn("%s: imsg_get_data", __func__);
+			return (-1);
+		}
+		config_setlogoption(&logopt, &env->sc_conf);
+		break;
 	case IMSG_DEMOTE:
 		if (imsg_get_data(imsg, &demote, sizeof(demote)) == -1) {
 			log_warn("%s: imsg_get_data", __func__);
 			return (-1);
 		}
 		demote.group[sizeof(demote.group) - 1] = '\0';
-		carp_demote_set(demote.group, demote.level);
+		if (carp_demote_set(demote.group, demote.level) != 0)
+			return (-1);
 		break;
 	case IMSG_RTMSG:
 		if (imsg_get_data(imsg, &crt, sizeof(crt)) == -1) {
@@ -425,7 +465,8 @@ parent_dispatch_pfe(int fd, struct privsep_proc *p, struct imsg *imsg)
 		crt.host.name[sizeof(crt.host.name) - 1] = '\0';
 		crt.rt.name[sizeof(crt.rt.name) - 1] = '\0';
 		crt.rt.label[sizeof(crt.rt.label) - 1] = '\0';
-		pfe_route(env, &crt);
+		if (pfe_route(env, &crt) != 0)
+			return (-1);
 		break;
 	case IMSG_CTL_RESET:
 		if (imsg_get_data(imsg, &v, sizeof(v)) == -1) {
@@ -468,7 +509,7 @@ parent_dispatch_hce(int fd, struct privsep_proc *p, struct imsg *imsg)
 	struct relayd		*env = ps->ps_env;
 	struct ctl_script	 scr;
 
-	switch (imsg->hdr.type) {
+	switch (imsg_get_type(imsg)) {
 	case IMSG_SCRIPT:
 		if (imsg_get_data(imsg, &scr, sizeof(scr)) == -1) {
 			log_warn("%s: imsg_get_data", __func__);
@@ -477,7 +518,9 @@ parent_dispatch_hce(int fd, struct privsep_proc *p, struct imsg *imsg)
 		scr.name[sizeof(scr.name) - 1] = '\0';
 		scr.path[sizeof(scr.path) - 1] = '\0';
 		scr.retval = script_exec(env, &scr);
-		proc_compose(ps, PROC_HCE, IMSG_SCRIPT, &scr, sizeof(scr));
+		if (proc_compose(ps, PROC_HCE, IMSG_SCRIPT, &scr,
+		    sizeof(scr)) == -1)
+			log_warn("%s: proc_compose", __func__);
 		break;
 	case IMSG_CFG_DONE:
 		parent_configure_done(env);
@@ -497,7 +540,7 @@ parent_dispatch_relay(int fd, struct privsep_proc *p, struct imsg *imsg)
 	struct ctl_bindany	 bnd;
 	int			 s;
 
-	switch (imsg->hdr.type) {
+	switch (imsg_get_type(imsg)) {
 	case IMSG_BINDANY:
 		if (imsg_get_data(imsg, &bnd, sizeof(bnd)) == -1) {
 			log_warn("%s: imsg_get_data", __func__);
@@ -517,8 +560,9 @@ parent_dispatch_relay(int fd, struct privsep_proc *p, struct imsg *imsg)
 			/* NOTREACHED */
 		}
 		s = bindany(&bnd);
-		proc_compose_imsg(ps, PROC_RELAY, bnd.bnd_proc,
-		    IMSG_BINDANY, -1, s, &bnd.bnd_id, sizeof(bnd.bnd_id));
+		if (proc_compose_imsg(ps, PROC_RELAY, bnd.bnd_proc,
+		    IMSG_BINDANY, -1, s, &bnd.bnd_id, sizeof(bnd.bnd_id)) == -1)
+			log_warn("%s: proc_compose_imsg", __func__);
 		break;
 	case IMSG_CFG_DONE:
 		parent_configure_done(env);
@@ -536,7 +580,7 @@ parent_dispatch_ca(int fd, struct privsep_proc *p, struct imsg *imsg)
 	struct privsep		*ps = p->p_ps;
 	struct relayd		*env = ps->ps_env;
 
-	switch (imsg->hdr.type) {
+	switch (imsg_get_type(imsg)) {
 	case IMSG_CFG_DONE:
 		parent_configure_done(env);
 		break;
@@ -822,18 +866,94 @@ kv_log(struct rsession *con, struct kv *kv, u_int16_t labelid,
 	return (0);
 }
 
+/*
+ * Match "pattern" against "str".
+ * Returns 1 on match, 0 on no match or error.
+ */
+static int
+_kv_match(const char *pattern, const char *str, u_int16_t matching)
+{
+	struct str_find	 sm;
+	const char	*errstr = NULL;
+
+	if (pattern == NULL || str == NULL)
+		return (0);
+
+	if (matching & (KV_FLAG_VAL_PATTERN | KV_FLAG_KEY_PATTERN)) {
+		if (str_find(str, pattern, &sm, 1, &errstr) > 0 &&
+		    errstr == NULL)
+			return (1);
+		if (errstr != NULL)
+			log_warnx("%s: pattern \"%s\": %s", __func__, pattern,
+			    errstr);
+		return (0);
+	}
+	if (matching &
+	    (KV_FLAG_VAL_GLOBBING_ICASE | KV_FLAG_KEY_GLOBBING_ICASE))
+		return (fnmatch(pattern, str, FNM_CASEFOLD) != FNM_NOMATCH);
+
+	if (matching &
+	    (KV_FLAG_VAL_GLOBBING | KV_FLAG_KEY_GLOBBING))
+		return (fnmatch(pattern, str, 0) != FNM_NOMATCH);
+
+	/* no matching keyword: literal, case-insensitive */
+	return (strcasecmp(pattern, str) == 0);
+}
+
+int
+kv_match_key(const struct kv *kv, const char *str)
+{
+	u_int16_t	matching = kv->kv_flags & (KV_FLAG_KEY_PATTERN |
+	    KV_FLAG_KEY_GLOBBING | KV_FLAG_KEY_GLOBBING_ICASE);
+
+	return (_kv_match(kv->kv_key, str, matching));
+}
+
+int
+kv_match_val(const struct kv *kv, const char *str)
+{
+	u_int16_t	matching = kv->kv_flags & (KV_FLAG_VAL_PATTERN |
+	    KV_FLAG_VAL_GLOBBING | KV_FLAG_VAL_GLOBBING_ICASE);
+
+	return (_kv_match(kv->kv_value, str, matching));
+}
+
+const char *
+kv_key_flag_str(u_int16_t flags)
+{
+	if (flags & KV_FLAG_KEY_PATTERN)
+		return ("pattern");
+	if (flags & KV_FLAG_KEY_GLOBBING_ICASE)
+		return ("glob ignorecase");
+	if (flags & KV_FLAG_KEY_GLOBBING)
+		return ("glob");
+	return ("literal");
+}
+
+/*
+ * Look up for "kv"
+ * Return the matched kv, or NULL if none.
+ */
 struct kv *
 kv_find(struct kvtree *keys, struct kv *kv)
 {
-	struct kv	*match;
-	const char	*key;
+	struct kv	*match = NULL;
 
-	if (kv->kv_flags & KV_FLAG_GLOBBING) {
-		/* Test header key using shell globbing rules */
-		key = kv->kv_key == NULL ? "" : kv->kv_key;
+	 /*
+	  * If the key uses glob(7) or a patterns(7) expression, fall back
+	  * to a linear scan and match each entry.
+	  */
+	if (kv->kv_flags &
+	    (KV_FLAG_KEY_GLOBBING | KV_FLAG_KEY_GLOBBING_ICASE |
+	     KV_FLAG_KEY_PATTERN)) {
 		RB_FOREACH(match, kvtree, keys) {
-			if (fnmatch(key, match->kv_key, FNM_CASEFOLD) == 0)
+			if (kv_match_key(kv, match->kv_key)) {
+				log_debug("%s: %s \"%s\" matched key \"%s\"",
+				    __func__,
+				    kv_key_flag_str(kv->kv_flags),
+				    kv->kv_key, match->kv_key);
 				break;
+			}
 		}
 	} else {
 		/* Fast tree-based lookup only works without globbing */
@@ -877,10 +997,8 @@ kv_find_value(struct kvtree *keys, char *key, const char *value,
 	/* not matched */
 	match = NULL;
  done:
-#ifdef DEBUG
 	if (match != NULL)
-		DPRINTF("%s: matched %s: %s", __func__, key, value);
-#endif
+		log_debug("%s: matched %s: %s", __func__, key, value);
 	free(val);
 	return (match);
 }
@@ -930,10 +1048,41 @@ rule_add(struct protocol *proto, struct relay_rule *rule, const char *rulefile)
 			break;
 		}
 
-		if (kv->kv_value != NULL && strchr(kv->kv_value, '$') != NULL)
+		/* Only auto-detect on the side that is not a pattern. */
+		if ((kv->kv_option == KEY_OPTION_APPEND ||
+		    kv->kv_option == KEY_OPTION_SET) &&
+		    kv->kv_value != NULL &&
+		    !(kv->kv_flags & KV_FLAG_VAL_PATTERN) &&
+		    strchr(kv->kv_value, '$') != NULL)
 			kv->kv_flags |= KV_FLAG_MACRO;
-		if (kv->kv_key != NULL && strpbrk(kv->kv_key, "*?[") != NULL)
-			kv->kv_flags |= KV_FLAG_GLOBBING;
+		/*
+		 * Without a matching keyword, path and query keys are
+		 * case-sensitive glob(7), cookie and url keys literal
+		 * and case-insensitive.
+		 */
+		if ((kv->kv_type == KEY_TYPE_PATH ||
+		    kv->kv_type == KEY_TYPE_QUERY) &&
+		    (kv->kv_flags & (KV_FLAG_KEY_PATTERN |
+		     KV_FLAG_KEY_GLOBBING | KV_FLAG_KEY_GLOBBING_ICASE)) == 0)
+			kv->kv_flags |= KV_FLAG_KEY_GLOBBING;
+		/*
+		 * glob ignorecase without metacharacters is a literal
+		 * compare, which allows the tree lookup.
+		 */
+		if (kv->kv_key != NULL &&
+		    (kv->kv_flags & KV_FLAG_KEY_GLOBBING_ICASE) &&
+		    strpbrk(kv->kv_key, "*?[\\") == NULL)
+			kv->kv_flags &= ~KV_FLAG_KEY_GLOBBING_ICASE;
+		/*
+		 * Header keys without a matching keyword that contain "*?[",
+		 * including the "*" set above for "header log" without a key,
+		 * are glob ignorecase.
+		 */
+		if (kv->kv_type == KEY_TYPE_HEADER && kv->kv_key != NULL &&
+		    (kv->kv_flags & (KV_FLAG_KEY_PATTERN |
+		     KV_FLAG_KEY_GLOBBING | KV_FLAG_KEY_GLOBBING_ICASE)) == 0 &&
+		    strpbrk(kv->kv_key, "*?[") != NULL)
+			kv->kv_flags |= KV_FLAG_KEY_GLOBBING_ICASE;
 	}
 
 	if (rulefile == NULL) {
@@ -1179,12 +1328,12 @@ table_findbyconf(struct relayd *env, struct table *tb)
 
 	bcopy(&tb->conf, &a, sizeof(a));
 	a.id = a.rdrid = 0;
-	a.flags &= ~(F_USED|F_BACKUP);
+	a.flags &= ~F_USED;
 
 	TAILQ_FOREACH(table, env->sc_tables, entry) {
 		bcopy(&table->conf, &b, sizeof(b));
 		b.id = b.rdrid = 0;
-		b.flags &= ~(F_USED|F_BACKUP);
+		b.flags &= ~F_USED;
 
 		/*
 		 * Compare two tables and return the existing table if
@@ -1515,7 +1664,6 @@ expand_string(char *label, size_t len, const char *srch, const char *repl)
 	char *p, *q;
 
 	if ((tmp = calloc(1, len)) == NULL) {
-		log_debug("%s: calloc", __func__);
 		return (-1);
 	}
 	p = label;
@@ -1523,7 +1671,7 @@ expand_string(char *label, size_t len, const char *srch, const char *repl)
 		*q = '\0';
 		if ((strlcat(tmp, p, len) >= len) ||
 		    (strlcat(tmp, repl, len) >= len)) {
-			log_debug("%s: string too long", __func__);
+			log_warn("%s: string too long", __func__);
 			free(tmp);
 			return (-1);
 		}
@@ -1531,7 +1679,7 @@ expand_string(char *label, size_t len, const char *srch, const char *repl)
 		p = q;
 	}
 	if (strlcat(tmp, p, len) >= len) {
-		log_debug("%s: string too long", __func__);
+		log_warn("%s: string too long", __func__);
 		free(tmp);
 		return (-1);
 	}
@@ -1668,7 +1816,7 @@ parse_url(const char *url, char **protoptr, char **hostptr, char **pathptr)
 	/* strip path after host */
 	host[strcspn(host, "/")] = '\0';
 
-	DPRINTF("%s: %s proto %s, host %s, path %s", __func__,
+	log_debug("%s: %s proto %s, host %s, path %s", __func__,
 	    url, proto, host, path);
 
 	*protoptr = proto;
@@ -1912,7 +2060,8 @@ accept_reserve(int sockfd, struct sockaddr *addr, socklen_t *addrlen,
 
 	if ((ret = accept4(sockfd, addr, addrlen, SOCK_NONBLOCK)) > -1) {
 		(*counter)++;
-		DPRINTF("%s: inflight incremented, now %d", __func__, *counter);
+		log_debug("%s: inflight incremented, now %d", __func__,
+		    *counter);
 	}
 	return (ret);
 }
@@ -1925,13 +2074,14 @@ parent_tls_ticket_rekey(int fd, short events, void *arg)
 	struct timeval		 tv;
 	struct relay_ticket_key	 key;
 
-	log_debug("%s: rekeying tickets", __func__);
+	DPRINTF("%s: rekeying tickets", __func__);
 
 	key.tt_keyrev = arc4random();
 	arc4random_buf(key.tt_key, sizeof(key.tt_key));
 
-	proc_compose_imsg(env->sc_ps, PROC_RELAY, -1, IMSG_TLSTICKET_REKEY,
-	    -1, -1, &key, sizeof(key));
+	if (proc_compose_imsg(env->sc_ps, PROC_RELAY, -1, IMSG_TLSTICKET_REKEY,
+	    -1, -1, &key, sizeof(key)) == -1)
+		log_warn("%s: proc_compose_imsg", __func__);
 
 	evtimer_set(&rekeyev, parent_tls_ticket_rekey, env);
 	timerclear(&tv);

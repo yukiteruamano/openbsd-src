@@ -1,4 +1,4 @@
-/* $OpenBSD: ssl_clnt.c,v 1.173 2026/06/06 15:24:26 jsing Exp $ */
+/* $OpenBSD: ssl_clnt.c,v 1.180 2026/09/21 23:43:25 jsing Exp $ */
 /* Copyright (C) 1995-1998 Eric Young (eay@cryptsoft.com)
  * All rights reserved.
  *
@@ -546,10 +546,8 @@ ssl3_connect(SSL *s)
 
 		case SSL3_ST_CR_FINISHED_A:
 		case SSL3_ST_CR_FINISHED_B:
-			if (SSL_is_dtls(s))
-				s->d1->change_cipher_spec_ok = 1;
-			else
-				s->s3->flags |= SSL3_FLAGS_CCS_OK;
+			s->s3->flags |= SSL3_FLAGS_CCS_OK;
+
 			ret = ssl3_get_server_finished(s);
 			if (ret <= 0)
 				goto end;
@@ -893,7 +891,7 @@ ssl3_get_server_hello(SSL *s)
 	if (s->s3->hs.our_max_tls_version >= TLS1_2_VERSION &&
 	    s->s3->hs.negotiated_tls_version < s->s3->hs.our_max_tls_version) {
 		/*
-		 * RFC 8446 section 4.1.3. We must not downgrade if the server
+		 * RFC 9846 section 4.2.3. We must not downgrade if the server
 		 * random value contains the TLS 1.2 or TLS 1.1 magical value.
 		 */
 		if (!CBS_skip(&server_random,
@@ -1003,16 +1001,17 @@ ssl3_get_server_hello(SSL *s)
 		goto fatal_err;
 	}
 
-	/* TLS v1.2 only ciphersuites require v1.2 or later. */
-	if ((cipher->algorithm_ssl & SSL_TLSV1_2) &&
-	    s->s3->hs.negotiated_tls_version < TLS1_2_VERSION) {
+	if (!ssl_cipher_in_list(SSL_get_ciphers(s), cipher)) {
+		/* we did not say we would use this cipher */
 		al = SSL_AD_ILLEGAL_PARAMETER;
 		SSLerror(s, SSL_R_WRONG_CIPHER_RETURNED);
 		goto fatal_err;
 	}
 
-	if (!ssl_cipher_in_list(SSL_get_ciphers(s), cipher)) {
-		/* we did not say we would use this cipher */
+	/* Require a ciphersuite that can be used with TLSv1.2. */
+	if (cipher->algorithm_ssl != SSL_SSLV3 &&
+	    cipher->algorithm_ssl != SSL_TLSV1 &&
+	    cipher->algorithm_ssl != SSL_TLSV1_2) {
 		al = SSL_AD_ILLEGAL_PARAMETER;
 		SSLerror(s, SSL_R_WRONG_CIPHER_RETURNED);
 		goto fatal_err;
@@ -1059,7 +1058,7 @@ ssl3_get_server_hello(SSL *s)
 	 * which doesn't support RI so for the immediate future tolerate RI
 	 * absence on initial connect only.
 	 */
-	if (!s->s3->renegotiate_seen &&
+	if (!tlsext_extension_seen(s, TLSEXT_TYPE_renegotiate) &&
 	    !(s->options & SSL_OP_LEGACY_SERVER_CONNECT)) {
 		al = SSL_AD_HANDSHAKE_FAILURE;
 		SSLerror(s, SSL_R_UNSAFE_LEGACY_RENEGOTIATION_DISABLED);
@@ -1218,7 +1217,7 @@ ssl3_get_server_kex_dhe(SSL *s, CBS *cbs)
 	if (!tls_key_share_peer_security(s, s->s3->hs.key_share)) {
 		SSLerror(s, SSL_R_DH_KEY_TOO_SMALL);
 		ssl3_send_alert(s, SSL3_AL_FATAL, SSL_AD_HANDSHAKE_FAILURE);
-		return 0;
+		goto err;
 	}
 
 	return 1;
@@ -1864,7 +1863,7 @@ ssl3_send_client_kex_dhe(SSL *s, CBB *cbb)
 	if (!tls_key_share_peer_security(s, s->s3->hs.key_share)) {
 		SSLerror(s, SSL_R_DH_KEY_TOO_SMALL);
 		ssl3_send_alert(s, SSL3_AL_FATAL, SSL_AD_HANDSHAKE_FAILURE);
-		return 0;
+		goto err;
 	}
 
 	if (!tls12_derive_master_secret(s, key, key_len))
@@ -2347,7 +2346,8 @@ ssl3_get_server_finished(SSL *s)
 		goto fatal_err;
 	}
 
-	if (!CBS_mem_equal(&cbs, s->s3->hs.peer_finished, CBS_len(&cbs))) {
+	if (!CBS_mem_equal(&cbs,
+	    s->s3->hs.peer_finished, s->s3->hs.peer_finished_len)) {
 		al = SSL_AD_DECRYPT_ERROR;
 		SSLerror(s, SSL_R_DIGEST_CHECK_FAILED);
 		goto fatal_err;

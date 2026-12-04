@@ -1,4 +1,4 @@
-/*	$OpenBSD: proc.c,v 1.56 2026/06/15 11:02:13 rsadowski Exp $	*/
+/*	$OpenBSD: proc.c,v 1.64 2026/11/22 19:06:01 rsadowski Exp $	*/
 
 /*
  * Copyright (c) 2010 - 2016 Reyk Floeter <reyk@openbsd.org>
@@ -37,8 +37,8 @@
 #include "relayd.h"
 #include "log.h"
 
-void	 proc_exec(struct privsep *, struct privsep_proc *, unsigned int, int,
-    char **);
+void	 proc_exec(struct privsep *, struct privsep_proc *, unsigned int,
+    char *, int, char **);
 void	 proc_setup(struct privsep *, struct privsep_proc *, unsigned int);
 void	 proc_open(struct privsep *, int, int);
 void	 proc_accept(struct privsep *, int, enum privsep_procid,
@@ -69,7 +69,7 @@ proc_getid(struct privsep_proc *procs, unsigned int nproc,
 
 void
 proc_exec(struct privsep *ps, struct privsep_proc *procs, unsigned int nproc,
-    int argc, char **argv)
+    char *execpath, int argc, char **argv)
 {
 	unsigned int		  proc, nargc, i, proc_i;
 	char			**nargv;
@@ -84,7 +84,7 @@ proc_exec(struct privsep *ps, struct privsep_proc *procs, unsigned int nproc,
 
 	/* Copy call argument first. */
 	nargc = 0;
-	nargv[nargc++] = argv[0];
+	nargv[nargc++] = execpath;
 
 	/* Set process name argument and save the position. */
 	nargv[nargc++] = "-P";
@@ -126,8 +126,8 @@ proc_exec(struct privsep *ps, struct privsep_proc *procs, unsigned int nproc,
 				} else if (fcntl(fd, F_SETFD, 0) == -1)
 					fatal("fcntl");
 
-				execvp(argv[0], nargv);
-				fatal("%s: execvp", __func__);
+				execv(execpath, nargv);
+				fatal("%s: execv", __func__);
 				break;
 			default:
 				/* Close child end. */
@@ -158,7 +158,7 @@ proc_connect(struct privsep *ps)
 			iev = &ps->ps_ievs[dst][inst];
 			if (imsgbuf_init(&iev->ibuf,
 			    ps->ps_pp->pp_pipes[dst][inst]) == -1)
-				fatal("imsgbuf_init");
+				fatal("%s: imsgbuf_init", __func__);
 			imsgbuf_allow_fdpass(&iev->ibuf);
 			event_set(&iev->ev, iev->ibuf.fd, iev->events,
 			    iev->handler, iev->data);
@@ -179,7 +179,8 @@ proc_connect(struct privsep *ps)
 
 void
 proc_init(struct privsep *ps, struct privsep_proc *procs, unsigned int nproc,
-    int debug, int argc, char **argv, enum privsep_procid proc_id)
+    int debug, char *execpath, int argc, char **argv,
+    enum privsep_procid proc_id)
 {
 	struct privsep_proc	*p = NULL;
 	struct privsep_pipes	*pa, *pb;
@@ -222,7 +223,7 @@ proc_init(struct privsep *ps, struct privsep_proc *procs, unsigned int nproc,
 		}
 
 		/* Engage! */
-		proc_exec(ps, procs, nproc, argc, argv);
+		proc_exec(ps, procs, nproc, execpath, argc, argv);
 		return;
 	}
 
@@ -249,6 +250,11 @@ proc_accept(struct privsep *ps, int fd, enum privsep_procid dst,
 	struct privsep_pipes	*pp = ps->ps_pp;
 	struct imsgev		*iev;
 
+	if (fd == -1 || dst < 0 || dst >= PROC_MAX ||
+	    n >= ps->ps_instances[dst])
+		fatalx("%s: invalid descriptor target %d instance %u",
+		    __func__, dst, n);
+
 	if (ps->ps_ievs[dst] == NULL) {
 #if DEBUG > 1
 		log_debug("%s: %s src %d %d to dst %d %d not connected",
@@ -260,16 +266,13 @@ proc_accept(struct privsep *ps, int fd, enum privsep_procid dst,
 		return;
 	}
 
-	if (pp->pp_pipes[dst][n] != -1) {
-		log_warnx("%s: duplicated descriptor", __func__);
-		close(fd);
-		return;
-	} else
-		pp->pp_pipes[dst][n] = fd;
+	if (pp->pp_pipes[dst][n] != -1)
+		fatalx("%s: duplicated descriptor", __func__);
+	pp->pp_pipes[dst][n] = fd;
 
 	iev = &ps->ps_ievs[dst][n];
 	if (imsgbuf_init(&iev->ibuf, fd) == -1)
-		fatal("imsgbuf_init");
+		fatal("%s: imsgbuf_init", __func__);
 	imsgbuf_allow_fdpass(&iev->ibuf);
 	event_set(&iev->ev, iev->ibuf.fd, iev->events, iev->handler, iev->data);
 	event_add(&iev->ev, NULL);
@@ -515,16 +518,12 @@ proc_run(struct privsep *ps, struct privsep_proc *p,
 {
 	struct passwd		*pw;
 	const char		*root;
-	struct control_sock	*rcs;
 
 	log_procinit(p->p_title);
 
 	if (p->p_id == PROC_CONTROL && ps->ps_instance == 0) {
 		if (control_init(ps, &ps->ps_csock) == -1)
 			fatalx("%s: control_init", __func__);
-		TAILQ_FOREACH(rcs, &ps->ps_rcsocks, cs_entry)
-			if (control_init(ps, rcs) == -1)
-				fatalx("%s: control_init", __func__);
 	}
 
 	/* Use non-standard user */
@@ -574,9 +573,6 @@ proc_run(struct privsep *ps, struct privsep_proc *p,
 	if (p->p_id == PROC_CONTROL && ps->ps_instance == 0) {
 		if (control_listen(&ps->ps_csock) == -1)
 			fatalx("%s: control_listen", __func__);
-		TAILQ_FOREACH(rcs, &ps->ps_rcsocks, cs_entry)
-			if (control_listen(rcs) == -1)
-				fatalx("%s: control_listen", __func__);
 	}
 
 	DPRINTF("%s: %s %d/%d, pid %d", __func__, p->p_title,
@@ -598,8 +594,8 @@ proc_dispatch(int fd, short event, void *arg)
 	struct privsep		*ps = p->p_ps;
 	struct imsgbuf		*ibuf;
 	struct imsg		 imsg;
-	ssize_t			 n;
-	int			 ver;
+	int			 n;
+	u_int8_t		 loglv;
 	const char		*title;
 	struct privsep_fd	 pf;
 
@@ -621,8 +617,7 @@ proc_dispatch(int fd, short event, void *arg)
 
 	if (event & EV_WRITE) {
 		if (imsgbuf_write(ibuf) == -1) {
-			if (errno == EPIPE) {
-				/* this pipe is dead, remove the handler */
+			if (errno == EPIPE) {	/* Connection closed. */
 				event_del(&iev->ev);
 				event_loopexit(NULL);
 				return;
@@ -657,13 +652,18 @@ proc_dispatch(int fd, short event, void *arg)
 		 * Generic message handling
 		 */
 		switch (imsg_get_type(&imsg)) {
-		case IMSG_CTL_VERBOSE:
-			if (imsg_get_data(&imsg, &ver, sizeof(ver)) == -1)
+		case IMSG_CTL_LOGLEVEL:
+			if (imsg_get_data(&imsg, &loglv, sizeof(loglv)) == -1)
 				fatalx("%s: imsg_get_data", __func__);
-
-			log_setverbose(ver);
+			log_setlevel(loglv);
 			break;
 		case IMSG_CTL_PROCFD:
+			if (p->p_id != PROC_PARENT) {
+				fatalx("%s: received unexpected "
+				    "IMSG_CTL_PROCFD from %s",
+				    __func__, p->p_title);
+			}
+
 			if (imsg_get_data(&imsg, &pf, sizeof(pf)) == -1)
 				fatalx("%s: imsg_get_data", __func__);
 

@@ -1,4 +1,4 @@
-/*	$OpenBSD: ccr.c,v 1.39 2026/06/13 19:16:14 job Exp $ */
+/*	$OpenBSD: ccr.c,v 1.52 2026/11/26 09:01:52 tb Exp $ */
 /*
  * Copyright (c) 2025 Job Snijders <job@openbsd.org>
  *
@@ -197,16 +197,16 @@ hex_encode_asn1_string(const ASN1_STRING *str)
 	return hex_encode(ASN1_STRING_get0_data(str), ASN1_STRING_length(str));
 }
 
-static int
+static void
 base64_encode_asn1_string(const ASN1_OCTET_STRING *astr, char **out)
 {
 	const unsigned char *data = ASN1_STRING_get0_data(astr);
 	int length = ASN1_STRING_length(astr);
 
-	return base64_encode(data, length, out) == 0;
+	base64_encode(data, length, out);
 }
 
-static int
+int
 copy_asn1_string(const ASN1_STRING *astr, unsigned char *buf, size_t len)
 {
 	const unsigned char *data = ASN1_STRING_get0_data(astr);
@@ -249,8 +249,7 @@ validate_asn1_hash(const char *fn, const char *descr,
 		goto out;
 	}
 
-	if (!base64_encode_asn1_string(astr, &b64))
-		errx(1, "base64_encode_asn1_string");
+	base64_encode_asn1_string(astr, &b64);
 
  out:
 	ASN1_OCTET_STRING_free(astr);
@@ -371,9 +370,7 @@ generate_manifeststate(struct validation_data *vd)
 		errx(1, "ASN1_GENERALIZEDTIME_set");
 
 	hash_asn1_item(ms->hash, ASN1_ITEM_rptr(ManifestInstances), ms->mis);
-
-	if (!base64_encode_asn1_string(ms->hash, &ccr->mfts_hash))
-		errx(1, "base64_encode_asn1_string");
+	base64_encode_asn1_string(ms->hash, &ccr->mfts_hash);
 
 	return ms;
 }
@@ -461,9 +458,7 @@ generate_roapayloadstate(struct validation_data *vd)
 	}
 
 	hash_asn1_item(vrps->hash, ASN1_ITEM_rptr(ROAPayloadSets), vrps->rps);
-
-	if (!base64_encode_asn1_string(vrps->hash, &ccr->vrps_hash))
-		errx(1, "base64_encode_asn1_string");
+	base64_encode_asn1_string(vrps->hash, &ccr->vrps_hash);
 
 	return vrps;
 }
@@ -514,9 +509,7 @@ generate_aspapayloadstate(struct validation_data *vd)
 	}
 
 	hash_asn1_item(vaps->hash, ASN1_ITEM_rptr(ASPAPayloadSets), vaps->aps);
-
-	if (!base64_encode_asn1_string(vaps->hash, &ccr->vaps_hash))
-		errx(1, "base64_encode_asn1_string");
+	base64_encode_asn1_string(vaps->hash, &ccr->vaps_hash);
 
 	return vaps;
 }
@@ -551,9 +544,7 @@ generate_trustanchorstate(struct validation_data *vd)
 
 	hash_asn1_item(tas->hash, ASN1_ITEM_rptr(SubjectKeyIdentifiers),
 	    tas->skis);
-
-	if (!base64_encode_asn1_string(tas->hash, &vd->ccr.tas_hash))
-		errx(1, "base64_encode_asn1_string");
+	base64_encode_asn1_string(tas->hash, &vd->ccr.tas_hash);
 
 	return tas;
 }
@@ -616,9 +607,7 @@ generate_routerkeystate(struct validation_data *vd)
 	}
 
 	hash_asn1_item(rks->hash, ASN1_ITEM_rptr(RouterKeySets), rks->rksets);
-
-	if (!base64_encode_asn1_string(rks->hash, &vd->ccr.brks_hash))
-		errx(1, "base64_encode_asn1_string");
+	base64_encode_asn1_string(rks->hash, &vd->ccr.brks_hash);
 
 	return rks;
 }
@@ -719,7 +708,7 @@ ccr_insert_mft_sub(struct ccr_mft_tree *tree, const struct cert *cert)
 	memcpy(needle.hash, cert->mfthash, sizeof(cert->mfthash));
 
 	if ((m = RB_FIND(ccr_mft_tree, tree, &needle)) == NULL)
-		errx(1, "RB_FIND ccr_mft_tree");
+		errx(1, "Can't find mfthash in ccr_mft_tree");
 
 	if ((sub = calloc(1, sizeof(*sub))) == NULL)
 		err(1, NULL);
@@ -751,6 +740,25 @@ ccr_mft_new(void)
 	return ccr_mft;
 }
 
+static void
+ccr_mft_free(struct ccr_mft *ccr_mft)
+{
+	struct ccr_mft_sub_ski *sub_ski;
+
+	if (ccr_mft == NULL)
+		return;
+
+	while (!SIMPLEQ_EMPTY(&ccr_mft->subordinates)) {
+		sub_ski = SIMPLEQ_FIRST(&ccr_mft->subordinates);
+		SIMPLEQ_REMOVE_HEAD(&ccr_mft->subordinates, entry);
+		free(sub_ski);
+	}
+
+	free(ccr_mft->seqnum);
+	free(ccr_mft->sia);
+	free(ccr_mft);
+}
+
 void
 ccr_insert_mft(struct ccr_mft_tree *tree, const struct mft *mft)
 {
@@ -772,8 +780,10 @@ ccr_insert_mft(struct ccr_mft_tree *tree, const struct mft *mft)
 	ccr_mft->size = mft->mftsize;
 	ccr_mft->thisupdate = mft->thisupdate;
 
-	if (RB_INSERT(ccr_mft_tree, tree, ccr_mft) != NULL)
-		errx(1, "CCR MFT tree corrupted");
+	if (RB_INSERT(ccr_mft_tree, tree, ccr_mft) != NULL) {
+		warnx("duplicate CCR MFT at %s", ccr_mft->sia);
+		ccr_mft_free(ccr_mft);
+	}
 }
 
 void
@@ -852,25 +862,6 @@ output_ccr_der(FILE *out, struct validation_data *vd, struct stats *st)
 		err(1, "fwrite");
 
 	return 0;
-}
-
-static void
-ccr_mft_free(struct ccr_mft *ccr_mft)
-{
-	struct ccr_mft_sub_ski *sub_ski;
-
-	if (ccr_mft == NULL)
-		return;
-
-	while (!SIMPLEQ_EMPTY(&ccr_mft->subordinates)) {
-		sub_ski = SIMPLEQ_FIRST(&ccr_mft->subordinates);
-		SIMPLEQ_REMOVE_HEAD(&ccr_mft->subordinates, entry);
-		free(sub_ski);
-	}
-
-	free(ccr_mft->seqnum);
-	free(ccr_mft->sia);
-	free(ccr_mft);
 }
 
 static void
@@ -1008,16 +999,19 @@ parse_mft_instances(const char *fn, struct ccr *ccr,
 
 		if (!copy_asn1_string(mi->aki,
 		    ccr_mft->aki, sizeof(ccr_mft->aki))) {
-			warnx("%s: manifest instance #%d corrupted", fn, i);
+			warnx("%s: manifest instance #%d corrupted: aki",
+			    fn, i);
 			goto out;
 		}
 
 		if (!ASN1_INTEGER_get_uint64(&size, mi->size)) {
-			warnx("%s: manifest instance #%d corrupted", fn, i);
+			warnx("%s: manifest instance #%d corrupted: size parse",
+			    fn, i);
 			goto out;
 		}
-		if (size < 1000 || size > MAX_FILE_SIZE) {
-			warnx("%s: manifest instance #%d corrupted", fn, i);
+		if (size > MAX_FILE_SIZE) {
+			warnx("%s: manifest instance #%d corrupted: size",
+			    fn, i);
 			goto out;
 		}
 		ccr_mft->size = size;
@@ -1032,7 +1026,8 @@ parse_mft_instances(const char *fn, struct ccr *ccr,
 			goto out;
 
 		if (sk_ACCESS_DESCRIPTION_num(mi->locations) != 1) {
-			warnx("%s: unexpected number of locations", fn);
+			warnx("%s: manifest instance #%d corrupted: unexpected"
+			    " number of locations", fn, i);
 			goto out;
 		}
 
@@ -1052,8 +1047,8 @@ parse_mft_instances(const char *fn, struct ccr *ccr,
 
 			s = sk_SubjectKeyIdentifier_value(mi->subordinates, j);
 			if (!copy_asn1_string(s, sub->ski, sizeof(sub->ski))) {
-				warnx("%s: manifest instance #%d corrupted",
-				    fn, i);
+				warnx("%s: manifest instance #%d corrupted: "
+				    "subordinates ski", fn, i);
 				goto out;
 			}
 			SIMPLEQ_INSERT_TAIL(&ccr_mft->subordinates, sub, entry);
@@ -1106,7 +1101,7 @@ parse_manifeststate(const char *fn, struct ccr *ccr, const ManifestState *state)
 }
 
 static int
-parse_roa_addresses(const char *fn, struct ccr *ccr, int asid, enum afi afi,
+parse_roa_addresses(const char *fn, struct ccr *ccr, uint32_t asid, enum afi afi,
     const STACK_OF(ROAIPAddress) *addrs)
 {
 	const ROAIPAddress *r;
@@ -1174,7 +1169,7 @@ parse_roa_addresses(const char *fn, struct ccr *ccr, int asid, enum afi afi,
 }
 
 static int
-parse_roa_ipaddrb(const char *fn, struct ccr *ccr, int asid,
+parse_roa_ipaddrb(const char *fn, struct ccr *ccr, uint32_t asid,
     const STACK_OF(ROAIPAddressFamily) *ipaddrblocks)
 {
 	const ROAIPAddressFamily *ripaf;
@@ -1184,7 +1179,7 @@ parse_roa_ipaddrb(const char *fn, struct ccr *ccr, int asid,
 
 	ipb_num = sk_ROAIPAddressFamily_num(ipaddrblocks);
 	if (ipb_num != 1 && ipb_num != 2) {
-		warnx("%s: unexpected ipAddrBlocks count for AS %d", fn, asid);
+		warnx("%s: unexpected ipAddrBlocks count for AS %u", fn, asid);
 		goto out;
 	}
 
@@ -1192,7 +1187,7 @@ parse_roa_ipaddrb(const char *fn, struct ccr *ccr, int asid,
 		ripaf = sk_ROAIPAddressFamily_value(ipaddrblocks, i);
 
 		if (!ip_addr_afi_parse(fn, ripaf->addressFamily, &afi)) {
-			warnx("%s: invalid afi for AS %d", fn, asid);
+			warnx("%s: invalid afi for AS %u", fn, asid);
 			goto out;
 		}
 
@@ -1200,19 +1195,19 @@ parse_roa_ipaddrb(const char *fn, struct ccr *ccr, int asid,
 		case AFI_IPV4:
 			if (ipv6_seen > 0) {
 				warnx("%s: misordered IPv4 addressFamily for AS"
-				    " %d", fn, asid);
+				    " %u", fn, asid);
 				goto out;
 			}
 			if (ipv4_seen++ > 0) {
 				warnx("%s: IPv4 addressFamily duplicate for AS"
-				    " %d", fn, asid);
+				    " %u", fn, asid);
 				goto out;
 			}
 			break;
 		case AFI_IPV6:
 			if (ipv6_seen++ > 0) {
 				warnx("%s: IPv6 addressFamily duplicate for AS"
-				    " %d", fn, asid);
+				    " %u", fn, asid);
 				goto out;
 			}
 			break;
@@ -1239,7 +1234,7 @@ parse_roa_payloads(const char *fn, struct ccr *ccr,
 	RB_INIT(&ccr->vrps);
 
 	for (i = 0; i < rps_num; i++) {
-		int asid;
+		uint32_t asid;
 
 		rp = sk_ROAPayloadSet_value(rps, i);
 
@@ -1276,7 +1271,7 @@ parse_roastate(const char *fn, struct ccr *ccr, const ROAPayloadState *state)
 }
 
 static int
-parse_aspa_providers(const char *fn, struct ccr *ccr, int asid,
+parse_aspa_providers(const char *fn, struct ccr *ccr, uint32_t asid,
     STACK_OF(ASN1_INTEGER) *providers)
 {
 	struct vap *vap = NULL;
@@ -1285,7 +1280,7 @@ parse_aspa_providers(const char *fn, struct ccr *ccr, int asid,
 	int i, p_num, rc = 0;
 
 	if ((p_num = sk_ASN1_INTEGER_num(providers)) <= 0) {
-		warnx("%s: AS %d ASPAPayloadSet providers missing", fn, asid);
+		warnx("%s: AS %u ASPAPayloadSet providers missing", fn, asid);
 		goto out;
 	}
 
@@ -1302,13 +1297,19 @@ parse_aspa_providers(const char *fn, struct ccr *ccr, int asid,
 		aint = sk_ASN1_INTEGER_value(providers, i);
 
 		if (!as_id_parse(aint, &provider)) {
-			warnx("%s: AS %d malformed ASPA provider", fn, asid);
+			warnx("%s: AS %u malformed ASPA provider", fn, asid);
+			goto out;
+		}
+
+		if (asid == provider) {
+			warnx("%s: CustomerASID %u MUST NOT be provider",
+			    fn, asid);
 			goto out;
 		}
 
 		if (i > 0) {
 			if (provider <= prev) {
-				warnx("%s: AS %d misordered providers", fn,
+				warnx("%s: AS %u misordered providers", fn,
 				    asid);
 				goto out;
 			}
@@ -1316,6 +1317,11 @@ parse_aspa_providers(const char *fn, struct ccr *ccr, int asid,
 
 		vap->providers[i] = provider;
 		prev = provider;
+	}
+	if (p_num > 1 && vap->providers[0] == 0) {
+		warnx("%s: AS %u malformed ASPA payload: AS 0 alongside others",
+		    fn, asid);
+		goto out;
 	}
 
 	if ((RB_INSERT(vap_tree, &ccr->vaps, vap)) != NULL) {
@@ -1347,6 +1353,10 @@ parse_aspa_payloads(const char *fn, struct ccr *ccr,
 
 		if (!as_id_parse(a->asID, &asid)) {
 			warnx("%s: malformed asID in ASPAPayloadSet", fn);
+			goto out;
+		}
+		if (asid == 0) {
+			warnx("%s: CustomerASID 0 not allowed", fn);
 			goto out;
 		}
 
@@ -1469,7 +1479,7 @@ parse_routerkeys(const char *fn, struct ccr *ccr, uint32_t asid,
 	prev = NULL;
 	for (i = 0; i < rk_num; i++) {
 		unsigned char *der;
-		size_t der_len;
+		int der_len;
 
 		if ((brk = calloc(1, sizeof(*brk))) == NULL)
 			err(1, NULL);
@@ -1479,7 +1489,7 @@ parse_routerkeys(const char *fn, struct ccr *ccr, uint32_t asid,
 		rk = sk_RouterKey_value(routerkeys, i);
 
 		if (ASN1_STRING_length(rk->ski) != SHA_DIGEST_LENGTH) {
-			warnx("%s: AS%d RouterKey SKI corrupted", fn, asid);
+			warnx("%s: AS %u RouterKey SKI corrupted", fn, asid);
 			goto out;
 		}
 
@@ -1487,12 +1497,11 @@ parse_routerkeys(const char *fn, struct ccr *ccr, uint32_t asid,
 
 		der = NULL;
 		if ((der_len = i2d_X509_PUBKEY(rk->spki, &der)) <= 0) {
-			warnx("%s: AS%d RouterKey SPKI corrupted", fn, asid);
+			warnx("%s: AS %u RouterKey SPKI corrupted", fn, asid);
 			goto out;
 		}
 
-		if (base64_encode(der, der_len, &brk->pubkey) == -1)
-			errx(1, "base64_encode");
+		base64_encode(der, der_len, &brk->pubkey);
 
 		free(der);
 
@@ -1539,7 +1548,7 @@ parse_rksets(const char *fn, struct ccr *ccr, STACK_OF(RouterKeySet) *rksets)
 
 		if (i > 0) {
 			if (asid <= prev) {
-				warnx("%s: AS %d misordered routerkeyset", fn,
+				warnx("%s: AS %u misordered routerkeyset", fn,
 				    asid);
 				goto out;
 			}

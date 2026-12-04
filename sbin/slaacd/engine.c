@@ -1,4 +1,4 @@
-/*	$OpenBSD: engine.c,v 1.102 2026/05/22 10:12:40 florian Exp $	*/
+/*	$OpenBSD: engine.c,v 1.106 2026/10/22 04:31:42 bket Exp $	*/
 
 /*
  * Copyright (c) 2017 Florian Obser <florian@openbsd.org>
@@ -459,8 +459,7 @@ engine_dispatch_frontend(int fd, short event, void *bula)
 	struct imsg_del_addr		 del_addr;
 	struct imsg_del_route		 del_route;
 	struct imsg_dup_addr		 dup_addr;
-	ssize_t				 n;
-	int				 shut = 0;
+	int				 n, shut = 0;
 #ifndef	SMALL
 	int				 verbose;
 #endif	/* SMALL */
@@ -482,8 +481,8 @@ engine_dispatch_frontend(int fd, short event, void *bula)
 	}
 
 	for (;;) {
-		if ((n = imsg_get(ibuf, &imsg)) == -1)
-			fatal("%s: imsg_get error", __func__);
+		if ((n = imsgbuf_get(ibuf, &imsg)) == -1)
+			fatal("%s: imsgbuf_get error", __func__);
 		if (n == 0)	/* No more messages. */
 			break;
 
@@ -630,9 +629,8 @@ engine_dispatch_main(int fd, short event, void *bula)
 	struct imsgev		*iev = bula;
 	struct imsgbuf		*ibuf = &iev->ibuf;
 	struct imsg_ifinfo	 imsg_ifinfo;
-	ssize_t			 n;
 	uint32_t		 type;
-	int			 shut = 0;
+	int			 n, shut = 0;
 
 	if (event & EV_READ) {
 		if ((n = imsgbuf_read(ibuf)) == -1)
@@ -650,8 +648,8 @@ engine_dispatch_main(int fd, short event, void *bula)
 	}
 
 	for (;;) {
-		if ((n = imsg_get(ibuf, &imsg)) == -1)
-			fatal("%s: imsg_get error", __func__);
+		if ((n = imsgbuf_get(ibuf, &imsg)) == -1)
+			fatal("%s: imsgbuf_get error", __func__);
 		if (n == 0)	/* No more messages. */
 			break;
 
@@ -1031,10 +1029,9 @@ iface_state_transition(struct slaacd_iface *iface, enum if_state new_state)
 		    if_state_name(new_state), iface->timo.tv_sec);
 	}
 
-	if (iface->timo.tv_sec == -1) {
-		if (evtimer_pending(&iface->timer, NULL))
-			evtimer_del(&iface->timer);
-	} else
+	if (iface->timo.tv_sec == -1)
+		evtimer_del(&iface->timer);
+	else
 		evtimer_add(&iface->timer, &iface->timo);
 }
 
@@ -1112,10 +1109,9 @@ void addr_proposal_state_transition(struct address_proposal *addr_proposal,
 		    proposal_state_name(new_state), addr_proposal->timo.tv_sec);
 	}
 
-	if (addr_proposal->timo.tv_sec == -1) {
-		if (evtimer_pending(&addr_proposal->timer, NULL))
-			evtimer_del(&addr_proposal->timer);
-	} else
+	if (addr_proposal->timo.tv_sec == -1)
+		evtimer_del(&addr_proposal->timer);
+	else
 		evtimer_add(&addr_proposal->timer, &addr_proposal->timo);
 }
 
@@ -1188,10 +1184,9 @@ void dfr_proposal_state_transition(struct dfr_proposal *dfr_proposal,
 		    proposal_state_name(new_state), dfr_proposal->timo.tv_sec);
 	}
 
-	if (dfr_proposal->timo.tv_sec == -1) {
-		if (evtimer_pending(&dfr_proposal->timer, NULL))
-			evtimer_del(&dfr_proposal->timer);
-	} else
+	if (dfr_proposal->timo.tv_sec == -1)
+		evtimer_del(&dfr_proposal->timer);
+	else
 		evtimer_add(&dfr_proposal->timer, &dfr_proposal->timo);
 
 }
@@ -1265,10 +1260,9 @@ void rdns_proposal_state_transition(struct rdns_proposal *rdns_proposal,
 		    proposal_state_name(new_state), rdns_proposal->timo.tv_sec);
 	}
 
-	if (rdns_proposal->timo.tv_sec == -1) {
-		if (evtimer_pending(&rdns_proposal->timer, NULL))
-			evtimer_del(&rdns_proposal->timer);
-	} else
+	if (rdns_proposal->timo.tv_sec == -1)
+		evtimer_del(&rdns_proposal->timer);
+	else
 		evtimer_add(&rdns_proposal->timer, &rdns_proposal->timo);
 }
 
@@ -1496,7 +1490,7 @@ parse_ra(struct slaacd_iface *iface, struct imsg_ra *ra)
 			prf = (struct nd_opt_prefix_info*) nd_opt_hdr;
 
 			if (prf->nd_opt_pi_prefix_len > 128) {
-				log_debug("%s: invalid prefix length(%d)\n",
+				log_debug("%s: invalid prefix length(%d)",
 				    __func__, prf->nd_opt_pi_prefix_len);
 				goto err;
 			}
@@ -1655,7 +1649,7 @@ in6_prefixlen2mask(struct in6_addr *maskp, int len)
 	int bytelen, bitlen, i;
 
 	if (0 > len || len > 128) {
-		log_debug("%s: invalid prefix length(%d)\n", __func__, len);
+		log_debug("%s: invalid prefix length(%d)", __func__, len);
 		len = 128;
 	}
 

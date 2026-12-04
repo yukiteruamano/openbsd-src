@@ -1,4 +1,4 @@
-#	$OpenBSD: GENERIC,v 1.25 2024/11/28 13:13:03 aoyama Exp $
+#	$OpenBSD: GENERIC,v 1.27 2026/10/19 04:40:41 gnezdo Exp $
 #
 # For further information on compiling OpenBSD kernels, see the config(8)
 # man page.
@@ -15,9 +15,6 @@ maxusers	64			# estimated number of users
 
 # Processor type
 option		M88100		# 88100 support; mandatory
-
-# Number of maximum processors
-option		MAX_CPUS=4	# may have up to 4 processors 
 
 # Define this if your processor has the xxx.usr bug (mask C82N)
 option		ERRATA__XXX_USR
@@ -76,7 +73,6 @@ sd*		at scsibus?
 st*		at scsibus?
 cd*		at scsibus?
 ch*		at scsibus?
-safte*		at scsibus?
 ses*		at scsibus?
 uk*		at scsibus?
 

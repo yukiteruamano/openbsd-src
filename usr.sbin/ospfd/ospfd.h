@@ -1,4 +1,4 @@
-/*	$OpenBSD: ospfd.h,v 1.108 2021/01/19 09:37:53 claudio Exp $ */
+/*	$OpenBSD: ospfd.h,v 1.113 2026/11/30 09:48:21 claudio Exp $ */
 
 /*
  * Copyright (c) 2004 Esben Norby <norby@openbsd.org>
@@ -29,7 +29,7 @@
 #include <netinet/in.h>
 #include <event.h>
 
-#include <imsg.h>
+#include "imsgev.h"
 #include "ospf.h"
 #include "log.h"
 
@@ -65,14 +65,6 @@ static const char * const log_procnames[] = {
 	"parent",
 	"ospfe",
 	"rde"
-};
-
-struct imsgev {
-	struct imsgbuf		 ibuf;
-	void			(*handler)(int, short, void *);
-	struct event		 ev;
-	void			*data;
-	short			 events;
 };
 
 enum imsg_type {
@@ -556,6 +548,7 @@ struct area	*area_find(struct ospfd_conf *, struct in_addr);
 void		 area_track(struct area *);
 int		 area_border_router(struct ospfd_conf *);
 u_int8_t	 area_ospf_options(struct area *);
+struct area 	*area_txsan(const struct area *);
 
 /* carp.c */
 int		 carp_demote_init(char *, int);
@@ -579,8 +572,8 @@ u_int16_t	 iso_cksum(void *, u_int16_t, u_int16_t);
 int		 kif_init(void);
 void		 kif_clear(void);
 int		 kr_init(int, u_int, int, u_int8_t);
-int		 kr_change(struct kroute *, int);
-int		 kr_delete(struct kroute *);
+int		 kr_change(struct imsg *);
+int		 kr_delete(struct imsg *);
 void		 kr_shutdown(void);
 void		 kr_fib_couple(void);
 void		 kr_fib_decouple(void);
@@ -607,20 +600,21 @@ const char	*path_type_name(enum path_type);
 u_int16_t	 rtlabel_name2id(const char *);
 const char	*rtlabel_id2name(u_int16_t);
 void		 rtlabel_unref(u_int16_t);
+void		 rtlabel_ref(u_int16_t);
 u_int32_t	 rtlabel_id2tag(u_int16_t);
 u_int16_t	 rtlabel_tag2id(u_int32_t);
 void		 rtlabel_tag(u_int16_t, u_int32_t);
 
 /* ospfd.c */
+void	ospfd_dispatch_error(struct imsgbuf *, void *, short, int);
 void	main_imsg_compose_ospfe(int, pid_t, void *, u_int16_t);
 void	main_imsg_compose_ospfe_fd(int, pid_t, int);
 void	main_imsg_compose_rde(int, pid_t, void *, u_int16_t);
 int	ospf_redistribute(struct kroute *, u_int32_t *);
 void	merge_config(struct ospfd_conf *, struct ospfd_conf *);
-void	imsg_event_add(struct imsgev *);
-int	imsg_compose_event(struct imsgev *, u_int16_t, u_int32_t,
-	    pid_t, int, void *, u_int16_t);
 int	ifstate_is_up(struct kif *kif);
+struct iface
+	*iface_txsan(const struct iface *);
 
 /* printconf.c */
 void	print_config(struct ospfd_conf *);

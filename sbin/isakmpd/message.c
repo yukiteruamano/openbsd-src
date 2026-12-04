@@ -1,4 +1,4 @@
-/* $OpenBSD: message.c,v 1.134 2026/06/16 11:50:53 hshoexer Exp $	 */
+/* $OpenBSD: message.c,v 1.138 2026/10/21 06:03:35 hshoexer Exp $	 */
 /* $EOM: message.c,v 1.156 2000/10/10 12:36:39 provos Exp $	 */
 
 /*
@@ -73,7 +73,6 @@ static int	message_index_payload(struct message *, struct payload *,
 		    u_int8_t ,u_int8_t *);
 static int	message_parse_transform(struct message *, struct payload *,
 		    u_int8_t, u_int8_t *);
-static struct field *message_get_field(u_int8_t);
 static int	message_validate_payload(struct message *, struct payload *,
 		    u_int8_t);
 static u_int16_t message_payload_sz(u_int8_t);
@@ -93,8 +92,6 @@ static int      message_validate_sa(struct message *, struct payload *);
 static int      message_validate_sig(struct message *, struct payload *);
 static int      message_validate_transform(struct message *, struct payload *);
 static int      message_validate_vendor(struct message *, struct payload *);
-
-static void     message_packet_log(struct message *);
 
 /*
  * Fields used for checking monotonic increasing of proposal and transform
@@ -396,56 +393,6 @@ message_parse_transform(struct message *msg, struct payload *p,
 	    msg->exchange->doi->debug_attribute, msg);
 
 	return 0;
-}
-
-static struct field *
-message_get_field(u_int8_t payload)
-{
-	switch (payload) {
-	case ISAKMP_PAYLOAD_SA:
-		return isakmp_sa_fld;
-	case ISAKMP_PAYLOAD_PROPOSAL:
-		return isakmp_prop_fld;
-	case ISAKMP_PAYLOAD_TRANSFORM:
-		return isakmp_transform_fld;
-	case ISAKMP_PAYLOAD_KEY_EXCH:
-		return isakmp_ke_fld;
-	case ISAKMP_PAYLOAD_ID:
-		return isakmp_id_fld;
-	case ISAKMP_PAYLOAD_CERT:
-		return isakmp_cert_fld;
-	case ISAKMP_PAYLOAD_CERT_REQ:
-		return isakmp_certreq_fld;
-	case ISAKMP_PAYLOAD_HASH:
-		return isakmp_hash_fld;
-	case ISAKMP_PAYLOAD_SIG:
-		return isakmp_sig_fld;
-	case ISAKMP_PAYLOAD_NONCE:
-		return isakmp_nonce_fld;
-	case ISAKMP_PAYLOAD_NOTIFY:
-		return isakmp_notify_fld;
-	case ISAKMP_PAYLOAD_DELETE:
-		return isakmp_delete_fld;
-	case ISAKMP_PAYLOAD_VENDOR:
-		return isakmp_vendor_fld;
-	case ISAKMP_PAYLOAD_ATTRIBUTE:
-		return isakmp_attribute_fld;
-	case ISAKMP_PAYLOAD_NAT_D:
-	case ISAKMP_PAYLOAD_NAT_D_DRAFT:
-		return isakmp_nat_d_fld;
-	case ISAKMP_PAYLOAD_NAT_OA:
-	case ISAKMP_PAYLOAD_NAT_OA_DRAFT:
-		return isakmp_nat_oa_fld;
-	/* Not yet supported and any other unknown payloads. */
-	case ISAKMP_PAYLOAD_SAK:
-	case ISAKMP_PAYLOAD_SAT:
-	case ISAKMP_PAYLOAD_KD:
-	case ISAKMP_PAYLOAD_SEQ:
-	case ISAKMP_PAYLOAD_POP:
-	default:
-		break;
-	}
-	return NULL;
 }
 
 static int
@@ -762,6 +709,9 @@ message_validate_hash(struct message *msg, struct payload *p)
 	hash = hash_get(isa->hash);
 	if (hash == NULL)
 		goto invalid;
+	if (GET_ISAKMP_GEN_LENGTH(hashp->p) !=
+	    ISAKMP_HASH_SZ + hash->hashsize)
+		goto invalid;
 
 	/* If no SKEYID_a, we can not do anything (should not happen).  */
 	if (!isa->skeyid_a)
@@ -952,6 +902,15 @@ message_validate_notify(struct message *msg, struct payload *p)
 	if (proto != ISAKMP_PROTO_ISAKMP && doi->validate_proto(proto)) {
 		log_print("message_validate_notify: protocol not supported");
 		message_free(msg);
+		return -1;
+	}
+
+	if (GET_ISAKMP_GEN_LENGTH(p->p) <
+	    ISAKMP_NOTIFY_SPI_OFF + GET_ISAKMP_NOTIFY_SPI_SZ(p->p)) {
+		LOG_DBG((LOG_MESSAGE, 50, "message_validate_notify: "
+		    "payload too short for SPI size %u",
+		    GET_ISAKMP_NOTIFY_SPI_SZ(p->p)));
+		message_drop(msg, ISAKMP_NOTIFY_PAYLOAD_MALFORMED, 0, 1, 1);
 		return -1;
 	}
 
@@ -1258,15 +1217,12 @@ message_validate_payloads(struct message *msg)
 {
 	int             i;
 	struct payload *p;
-	struct field   *f;
 
 	for (i = ISAKMP_PAYLOAD_SA; i < ISAKMP_PAYLOAD_MAX; i++)
 		TAILQ_FOREACH(p, &msg->payload[i], link) {
 			LOG_DBG((LOG_MESSAGE, 60, "message_validate_payloads: "
 			    "payload %s at %p of message %p",
 			    constant_name(isakmp_payload_cst, i), p->p, msg));
-			if ((f = message_get_field(i)) != NULL)
-				field_dump_payload(f, p->p);
 			if (message_validate_payload(msg, p, i))
 				return -1;
 		}
@@ -1297,8 +1253,6 @@ message_recv(struct message *msg)
 		message_drop(msg, 0, 0, 1, 1);
 		return -1;
 	}
-	/* Possibly dump a raw hex image of the message to the log channel.  */
-	message_dump_raw("message_recv", msg, LOG_MESSAGE);
 
 	/*
 	 * If the responder cookie is zero, this is a request to setup an
@@ -1466,10 +1420,21 @@ message_recv(struct message *msg)
 			message_free(msg);
 			return -1;
 		}
+		/*
+		 * Encrypted data must be a non-zero multiple of the
+		 * block size.
+		 */
+		if (sz - ISAKMP_HDR_SZ == 0 ||
+		    (sz - ISAKMP_HDR_SZ) % ks->xf->blocksize != 0) {
+			log_print("message_recv: bad encrypted message length");
+			message_free(msg);
+			freezero(ks, sizeof(*ks));
+			return -1;
+		}
 		msg->orig = malloc(sz);
 		if (!msg->orig) {
 			message_free(msg);
-			free(ks);
+			freezero(ks, sizeof(*ks));
 			return -1;
 		}
 		memcpy(msg->orig, buf, sz);
@@ -1478,16 +1443,13 @@ message_recv(struct message *msg)
 		msg->orig = buf;
 	msg->orig_sz = sz;
 
-	/* IKE packet capture */
-	message_packet_log(msg);
-
 	/*
 	 * Check the overall payload structure at the same time as indexing
 	 * them by type.
 	 */
 	if (GET_ISAKMP_HDR_NEXT_PAYLOAD(buf) != ISAKMP_PAYLOAD_NONE &&
 	    message_sort_payloads(msg, GET_ISAKMP_HDR_NEXT_PAYLOAD(buf))) {
-		free(ks);
+		freezero(ks, sizeof(*ks));
 		return -1;
 	}
 	/*
@@ -1497,7 +1459,7 @@ message_recv(struct message *msg)
 	 * XXX Should SAs and even transports be cleaned up then too?
 	 */
 	if (message_validate_payloads(msg)) {
-		free(ks);
+		freezero(ks, sizeof(*ks));
 		return -1;
 	}
 	/*
@@ -1507,7 +1469,7 @@ message_recv(struct message *msg)
 	if (!msg->exchange) {
 		log_print("message_recv: no exchange");
 		message_drop(msg, ISAKMP_NOTIFY_PAYLOAD_MALFORMED, 0, 1, 1);
-		free(ks);
+		freezero(ks, sizeof(*ks));
 		return -1;
 	}
 	/*
@@ -1532,7 +1494,7 @@ message_recv(struct message *msg)
 		    exch_type);
 		message_drop(msg, ISAKMP_NOTIFY_INVALID_EXCHANGE_TYPE, 0, 1,
 		    1);
-		free(ks);
+		freezero(ks, sizeof(*ks));
 		return -1;
 	}
 	/* Make sure the IV we used gets saved in the proper SA.  */
@@ -1541,7 +1503,7 @@ message_recv(struct message *msg)
 			msg->exchange->keystate = ks;
 			msg->exchange->crypto = ks->xf;
 		} else
-			free(ks);
+			freezero(ks, sizeof(*ks));
 	}
 	/* Handle the flags.  */
 	if (flags & ISAKMP_FLAGS_ENC)
@@ -1591,8 +1553,6 @@ message_send(struct message *msg)
 		timer_remove_event(msg->retrans);
 		msg->retrans = 0;
 	}
-	/* IKE packet capture */
-	message_packet_log(msg);
 
 	/*
 	 * If the ISAKMP SA has set up encryption, encrypt the message.
@@ -1618,7 +1578,6 @@ message_send(struct message *msg)
 		    GET_ISAKMP_HDR_FLAGS(msg->iov[0].iov_base)
 		    | ISAKMP_FLAGS_COMMIT);
 
-	message_dump_raw("message_send", msg, LOG_MESSAGE);
 	msg->flags |= MSG_IN_TRANSIT;
 	exchange->in_transit = msg;
 
@@ -1959,61 +1918,6 @@ message_drop(struct message *msg, int notify, struct proto *proto,
 }
 
 /*
- * If the user demands debug printouts, printout MSG with as much detail
- * as we can without resorting to per-payload handling.
- */
-void
-message_dump_raw(char *header, struct message *msg, int class)
-{
-	u_int32_t	i, j, k = 0;
-	char            buf[80], *p = buf;
-
-	LOG_DBG((class, 70, "%s: message %p", header, msg));
-	field_dump_payload(isakmp_hdr_fld, msg->iov[0].iov_base);
-	for (i = 0; i < msg->iovlen; i++)
-		for (j = 0; j < msg->iov[i].iov_len; j++) {
-			snprintf(p, sizeof buf - (int) (p - buf), "%02x",
-			    ((u_int8_t *) msg->iov[i].iov_base)[j]);
-			p += strlen(p);
-			if (++k % 32 == 0) {
-				*p = '\0';
-				LOG_DBG((class, 70, "%s: %s", header, buf));
-				p = buf;
-			} else if (k % 4 == 0)
-				*p++ = ' ';
-		}
-	*p = '\0';
-	if (p != buf)
-		LOG_DBG((class, 70, "%s: %s", header, buf));
-}
-
-static void
-message_packet_log(struct message *msg)
-{
-	struct sockaddr *src, *dst;
-	struct transport *t = msg->transport;
-
-	/* Don't log retransmissions. Redundant for incoming packets... */
-	if (msg->xmits > 0)
-		return;
-
-	if (msg->exchange && msg->exchange->flags & EXCHANGE_FLAG_NAT_T_ENABLE)
-		t = ((struct virtual_transport *)msg->transport)->encap;
-
-	/* Figure out direction. */
-	if (msg->exchange &&
-	    msg->exchange->initiator ^ (msg->exchange->step % 2)) {
-		t->vtbl->get_src(t, &src);
-		t->vtbl->get_dst(t, &dst);
-	} else {
-		t->vtbl->get_src(t, &dst);
-		t->vtbl->get_dst(t, &src);
-	}
-
-	log_packet_iov(src, dst, msg->iov, msg->iovlen);
-}
-
-/*
  * Encrypt an outgoing message MSG.  As outgoing messages are represented
  * with an iovec with one segment per payload, we need to coalesce them
  * into just une buffer containing all payloads and some padding before
@@ -2109,6 +2013,17 @@ message_check_duplicate(struct message *msg)
 			message_free(msg);
 			return -1;
 		}
+	}
+	/*
+	 * A finalized exchange only answers retransmits of the peer's
+	 * last message.  Anything else is not ours.
+	 */
+	if (exchange->flags & EXCHANGE_FLAG_FINALIZED) {
+		LOG_DBG((LOG_MESSAGE, 80,
+		    "message_check_duplicate: ignoring message for finalized "
+		    "exchange %p", exchange));
+		message_free(msg);
+		return -1;
 	}
 	/*
 	 * As this new message is an indication that state is moving forward

@@ -1,4 +1,4 @@
-/*	$OpenBSD: util.c,v 1.6 2026/03/02 19:28:01 rsadowski Exp $	*/
+/*	$OpenBSD: util.c,v 1.8 2026/11/22 19:06:01 rsadowski Exp $	*/
 
 /*
  * Copyright (c) 2006 - 2015 Reyk Floeter <reyk@openbsd.org>
@@ -179,7 +179,6 @@ table_check(enum table_check check)
 	return ("invalid");
 }
 
-#ifdef DEBUG
 const char *
 relay_state(enum relay_state state)
 {
@@ -200,7 +199,6 @@ relay_state(enum relay_state state)
 	/* NOTREACHED */
 	return ("invalid");
 }
-#endif
 
 const char *
 print_availability(u_long cnt, u_long up)
@@ -328,12 +326,23 @@ fail:
 	return NULL;
 }
 
+#ifdef DEBUG
+void
+print_debug(const char *emsg, ...)
+{
+	va_list	 ap;
+
+	va_start(ap, emsg);
+	vfprintf(stderr, emsg, ap);
+	va_end(ap);
+}
+
 void
 print_hex(uint8_t *buf, off_t offset, size_t length)
 {
 	unsigned int	 i;
 
-	if (log_getverbose() < 3 || !length)
+	if (!length)
 		return;
 
 	for (i = 0; i < length; i++) {
@@ -347,15 +356,4 @@ print_hex(uint8_t *buf, off_t offset, size_t length)
 	}
 	print_debug("\n");
 }
-
-void
-print_debug(const char *emsg, ...)
-{
-	va_list	 ap;
-
-	if (log_getverbose() > 2) {
-		va_start(ap, emsg);
-		vfprintf(stderr, emsg, ap);
-		va_end(ap);
-	}
-}
+#endif

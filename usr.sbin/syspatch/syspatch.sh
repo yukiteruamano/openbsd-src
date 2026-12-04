@@ -1,6 +1,6 @@
 #!/bin/ksh
 #
-# $OpenBSD: syspatch.sh,v 1.169 2025/10/27 16:30:24 deraadt Exp $
+# $OpenBSD: syspatch.sh,v 1.174 2026/11/02 15:31:39 phessler Exp $
 #
 # Copyright (c) 2016, 2017 Antoine Jacoutot <ajacoutot@openbsd.org>
 #
@@ -28,7 +28,7 @@ err()
 
 usage()
 {
-	echo "usage: ${0##*/} [-c | -l | -R | -r]" 1>&2
+	echo "usage: ${0##*/} [-46] [-c | -l | -R | -r]" 1>&2
 	return 1
 }
 
@@ -139,7 +139,7 @@ fetch_and_verify()
 	[[ -n ${_tgz} ]]
 
 	[[ -t 0 ]] || echo "${_title} ${_tgz}"
-	unpriv -f "${_TMP}/${_tgz}" ftp -N syspatch -VD "${_title}" -o \
+	unpriv -f "${_TMP}/${_tgz}" ftp ${AF} -N syspatch -VD "${_title}" -o \
 		"${_TMP}/${_tgz}" "${_MIRROR}/${_tgz}"
 
 	(cd ${_TMP} && sha256 -qC ${_TMP}/SHA256 ${_tgz})
@@ -170,10 +170,10 @@ ls_installed()
 
 ls_missing()
 {
-	local _c _f _cmd _l="$(ls_installed)" _p _sha=${_TMP}/SHA256
+	local _c _f _l="$(ls_installed)" _p _sha=${_TMP}/SHA256
 
 	# don't output anything on stdout to prevent corrupting the patch list
-	unpriv -f "${_sha}.sig" ftp -N syspatch -MVo "${_sha}.sig" \
+	unpriv -f "${_sha}.sig" ftp ${AF} -N syspatch -MVo "${_sha}.sig" \
 		"${_MIRROR}/SHA256.sig" >/dev/null
 	unpriv -f "${_sha}" signify -Veq -x ${_sha}.sig -m ${_sha} -p \
 		/etc/signify/openbsd-${_OSrev}-syspatch.pub >/dev/null
@@ -186,14 +186,16 @@ ls_missing()
 		while read _c; do _c=${_c##syspatch${_OSrev}-} &&
 		[[ -n ${_l} ]] && echo ${_c} | grep -qw -- "${_l}" || echo ${_c}
 	done | while read _p; do
-		_cmd="ftp -N syspatch -MVo - \
-			${_MIRROR}/syspatch${_OSrev}-${_p}.tgz"
-		unpriv "${_cmd}" | tar tzf - | while read _f; do
-			# no earlier version of _all_ files contained in the tgz
-			# exists on the system, it means a missing set: skip it
+		# no earlier version of _all_ files contained in the tgz
+		# exists on the system, it means a missing set: skip it;
+		# otherwise stop ftp(1) and tell pipefail it's not an error
+		{ unpriv "ftp -N syspatch -MVo - \
+			${_MIRROR}/syspatch${_OSrev}-${_p}.tgz" |
+			(cd ${TMPDIR:-/tmp} && unpriv "tar tzf -") |
+			while read _f; do
 			[[ -f /${_f} ]] || continue && echo ${_p} && pkill -u \
-				_syspatch -xf "${_cmd}" || true && break
-		done
+				_syspatch -f "${_p}.tgz" || true && exit 125
+		done; } 2>/dev/null || (($? == 125))
 	done | sort -V # only used as a buffer to display all patches at once
 	set +o pipefail
 }
@@ -283,14 +285,15 @@ set -A _KERNV -- $(sysctl -n kern.version |
 
 [[ $@ == @(|-[[:alpha:]]) ]] || usage; [[ $@ == @(|-(c|R|r)) ]] &&
 	(($(id -u) != 0)) && err "need root privileges"
-[[ $@ == @(|-(R|r)) ]] && pgrep -qxf '/bin/ksh .*reorder_kernel' &&
+[[ $@ == @(|-(R|r)) ]] && pgrep -U 0 -qxf '/bin/ksh .*reorder_kernel$' &&
 	err "cannot apply patches while reorder_kernel is running"
 
 _OSrev=${_KERNV[0]%.*}${_KERNV[0]#*.}
 [[ -n ${_OSrev} ]]
 
 _MIRROR=$(while read _line; do _line=${_line%%#*}; [[ -n ${_line} ]] &&
-	print -r -- "${_line}"; done </etc/installurl | tail -1) 2>/dev/null
+	print -r -- "${_line}" | grep -v '[[:cntrl:]"$&;<>\`|'\']
+	done </etc/installurl | tail -1) 2>/dev/null
 [[ ${_MIRROR} == @(file|ftp|http|https)://* ]] ||
 	_MIRROR=https://cdn.openbsd.org/pub/OpenBSD
 _MIRROR="${_MIRROR}/syspatch/${_KERNV[0]}/$(machine)"
@@ -302,11 +305,15 @@ _KARL=false
 
 readonly _KERNV _MIRROR _OSrev _PDIR _TMP
 
+AF=''
+
 trap 'trap_handler' EXIT
 trap exit HUP INT TERM
 
-while getopts clRr arg; do
+while getopts 46clRr arg; do
 	case ${arg} in
+		4) AF='-4' ;;
+		6) AF='-6' ;;
 		c) ls_missing ;;
 		l) ls_installed ;;
 		R) while [[ -n $(ls_installed) ]]; do rollback_patch; done ;;

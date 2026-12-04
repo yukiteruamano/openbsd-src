@@ -1,4 +1,4 @@
-/*	$OpenBSD: validate.c,v 1.84 2026/06/15 14:30:53 job Exp $ */
+/*	$OpenBSD: validate.c,v 1.100 2026/12/02 09:51:25 tb Exp $ */
 /*
  * Copyright (c) 2019 Kristaps Dzonsons <kristaps@bsd.lv>
  *
@@ -80,18 +80,32 @@ valid_ip(struct auth *a, enum afi afi,
 
 /*
  * Validate a non-TA certificate: make sure its IP and AS resources are
- * fully covered by those in the authority key (which must exist).
+ * fully covered by those in the issuing certificate.
  * Returns 1 if valid, 0 otherwise.
  */
-int
-valid_cert(const char *fn, struct auth *a, const struct cert *cert)
+static int
+valid_resources(const char *fn, struct auth *a, const struct cert *cert)
 {
 	size_t		 i;
 	uint32_t	 min, max;
 
 	for (i = 0; i < cert->num_ases; i++) {
-		if (cert->ases[i].type == CERT_AS_INHERIT)
-			continue;
+		if (cert->ases[i].type == CERT_AS_INHERIT) {
+			if (a->cert->num_ases > 0)
+				continue;
+
+			/*
+			 * Many MFTs are issued by a CA without AS resources.
+			 * Accept this non-compliance with RFC 3779, 3.3.
+			 * Apart from MFTs, this affects only TAKs and GBRs.
+			 * https://errata.rfc-editor.org/eid9314/
+			 */
+			if (cert->purpose == CERT_PURPOSE_EE)
+				continue;
+
+			warnx("%s: parent without AS resources", fn);
+			return 0;
+		}
 
 		if (cert->ases[i].type == CERT_AS_ID) {
 			min = cert->ases[i].id;
@@ -109,8 +123,22 @@ valid_cert(const char *fn, struct auth *a, const struct cert *cert)
 	}
 
 	for (i = 0; i < cert->num_ips; i++) {
-		if (cert->ips[i].type == CERT_IP_INHERIT)
-			continue;
+		if (cert->ips[i].type == CERT_IP_INHERIT) {
+			if (a->cert->num_ips > 0)
+				continue;
+
+			/*
+			 * Many MFT are issued by a CA without IP resources.
+			 * Accept this non-compliance with RFC 3779, 2.3.
+			 * Apart from MFTs, this affects only TAKs and GBRs.
+			 * https://errata.rfc-editor.org/eid9314/
+			 */
+			if (cert->purpose == CERT_PURPOSE_EE)
+				continue;
+
+			warnx("%s: parent without IP resources", fn);
+			return 0;
+		}
 
 		if (valid_ip(a, cert->ips[i].afi, cert->ips[i].min,
 		    cert->ips[i].max))
@@ -121,47 +149,6 @@ valid_cert(const char *fn, struct auth *a, const struct cert *cert)
 	}
 
 	return 1;
-}
-
-/*
- * Validate our ROA: check that the prefixes (ipAddrBlocks) are contained.
- * Returns 1 if valid, 0 otherwise.
- */
-int
-valid_roa(const char *fn, struct cert *cert, struct roa *roa)
-{
-	size_t	 i;
-	char	 buf[64];
-
-	for (i = 0; i < roa->num_ips; i++) {
-		if (ip_addr_check_covered(roa->ips[i].afi, roa->ips[i].min,
-		    roa->ips[i].max, cert->ips, cert->num_ips) > 0)
-			continue;
-
-		ip_addr_print(&roa->ips[i].addr, roa->ips[i].afi, buf,
-		    sizeof(buf));
-		warnx("%s: RFC 9582: uncovered IP: %s", fn, buf);
-		return 0;
-	}
-
-	return 1;
-}
-
-/*
- * Validate our SPL: check that the asID is contained in the end-entity
- * certificate's resources.
- * Returns 1 if valid, 0 otherwise.
- */
-int
-valid_spl(const char *fn, struct cert *cert, struct spl *spl)
-{
-	if (as_check_covered(spl->asid, spl->asid, cert->ases,
-	    cert->num_ases) > 0)
-		return 1;
-
-	warnx("%s: SPL: uncovered ASID: %u", fn, spl->asid);
-
-	return 0;
 }
 
 /*
@@ -247,7 +234,8 @@ valid_filename(const char *fn, size_t len)
 int
 valid_uri(const char *uri, size_t usz, const char *proto)
 {
-	size_t s;
+	const char *p;
+	size_t len, s;
 
 	if (usz > MAX_URI_LENGTH)
 		return 0;
@@ -265,12 +253,29 @@ valid_uri(const char *uri, size_t usz, const char *proto)
 			return 0;
 	}
 
-	/* do not allow files or directories to start with a '.' */
-	if (strstr(uri, "/.") != NULL)
+	/* skip over the proto, if any */
+	if ((p = memmem(uri, usz, "://", strlen("://"))) != NULL) {
+		p += strlen("://");
+		len = usz - (p - uri);
+	} else {
+		p = uri;
+		len = usz;
+	}
+
+	if (len == 0 || *p == '.')
 		return 0;
 
-	if (strncasecmp(uri, RSYNC_PROTO, RSYNC_PROTO_LEN) == 0) {
-		if (!rsync_base_uri(uri, NULL))
+	/* do not allow "//" */
+	if (memmem(p, len, "//", strlen("//")) != NULL)
+		return 0;
+
+	/* do not allow files or directories to start with a '.' */
+	if (memmem(p, len, "/.", strlen("/.")) != NULL)
+		return 0;
+
+	if (usz > RSYNC_PROTO_LEN &&
+	    strncasecmp(uri, RSYNC_PROTO, RSYNC_PROTO_LEN) == 0) {
+		if (!rsync_base_uri(uri, usz, NULL))
 			return 0;
 	}
 
@@ -382,15 +387,16 @@ pretty_revocation_time(X509 *x509, X509_CRL *crl, const char **errstr)
  * returned by X509_verify_cert_error_string().
  */
 int
-valid_x509(char *file, X509_STORE_CTX *store_ctx, X509 *x509, struct auth *a,
-    struct crl *crl, const char **errstr)
+valid_cert(char *file, X509_STORE_CTX *store_ctx, struct cert *cert,
+    struct auth *a, struct crl *crl, const char **errstr)
 {
+	X509			*x509 = cert->x509;
 	X509_VERIFY_PARAM	*params;
 	ASN1_OBJECT		*cp_oid;
 	STACK_OF(X509)		*intermediates, *root;
 	STACK_OF(X509_CRL)	*crls = NULL;
 	unsigned long		 flags;
-	int			 error;
+	int			 error, ret = 0;
 
 	*errstr = NULL;
 	build_chain(a, &intermediates, &root);
@@ -429,18 +435,25 @@ valid_x509(char *file, X509_STORE_CTX *store_ctx, X509 *x509, struct auth *a,
 		*errstr = X509_verify_cert_error_string(error);
 		if (filemode && error == X509_V_ERR_CERT_REVOKED)
 			pretty_revocation_time(x509, crl->x509_crl, errstr);
-		X509_STORE_CTX_cleanup(store_ctx);
-		sk_X509_free(intermediates);
-		sk_X509_free(root);
-		sk_X509_CRL_free(crls);
-		return 0;
+		goto out;
 	}
 
+	if (cert->purpose != CERT_PURPOSE_TA) {
+		if (strcmp(cert->crldp, crl->mftcrldp) != 0) {
+			*errstr = "invalid CRLDP pointer";
+			goto out;
+		}
+		if (!valid_resources(file, a, cert))
+			goto out;
+	}
+
+	ret = 1;
+ out:
 	X509_STORE_CTX_cleanup(store_ctx);
 	sk_X509_free(intermediates);
 	sk_X509_free(root);
 	sk_X509_CRL_free(crls);
-	return 1;
+	return ret;
 }
 
 /*
@@ -490,7 +503,8 @@ valid_econtent_version(const char *fn, const ASN1_INTEGER *aint,
 	if (aint == NULL) {
 		if (expected == 0)
 			return 1;
-		warnx("%s: unexpected version 0", fn);
+		warnx("%s: unexpected version (expected %llu, got 0)",
+		    fn, (unsigned long long)expected);
 		return 0;
 	}
 
@@ -511,23 +525,6 @@ valid_econtent_version(const char *fn, const ASN1_INTEGER *aint,
 	}
 
 	return 1;
-}
-
-/*
- * Validate the ASPA: check that the customerASID is contained.
- * Returns 1 if valid, 0 otherwise.
- */
-int
-valid_aspa(const char *fn, struct cert *cert, struct aspa *aspa)
-{
-
-	if (as_check_covered(aspa->custasid, aspa->custasid,
-	    cert->ases, cert->num_ases) > 0)
-		return 1;
-
-	warnx("%s: ASPA: uncovered Customer ASID: %u", fn, aspa->custasid);
-
-	return 0;
 }
 
 /*

@@ -1,4 +1,4 @@
-/*	$OpenBSD: raw_ip6.c,v 1.194 2025/07/08 00:47:41 jsg Exp $	*/
+/*	$OpenBSD: raw_ip6.c,v 1.196 2026/11/12 13:59:44 henning Exp $	*/
 /*	$KAME: raw_ip6.c,v 1.69 2001/03/04 15:55:44 itojun Exp $	*/
 
 /*
@@ -157,7 +157,7 @@ rip6_input(struct mbuf **mp, int *offp, int proto, int af, struct netstack *ns)
 
 	key = &ip6->ip6_dst;
 #if NPF > 0
-	if (m->m_pkthdr.pf.flags & PF_TAG_DIVERTED) {
+	if (m->m_pkthdr.pf.flags & PF_FLAG_DIVERTED) {
 		struct pf_divert *divert;
 
 		divert = pf_find_divert(m);
@@ -627,8 +627,7 @@ rip6_detach(struct socket *so)
 	if (inp == NULL)
 		panic("%s", __func__);
 #ifdef MROUTING
-	if (so == ip6_mrouter[inp->inp_rtableid])
-		ip6_mrouter_done(so);
+	ip6_mrouter_done(so);
 #endif
 	free(inp->inp_icmp6filt, M_PCB, sizeof(struct icmp6_filter));
 	inp->inp_icmp6filt = NULL;

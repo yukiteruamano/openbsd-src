@@ -1,4 +1,4 @@
-#	$OpenBSD: special,v 1.130 2025/10/12 15:48:32 landry Exp $
+#	$OpenBSD: special,v 1.132 2026/11/07 08:59:53 robert Exp $
 #
 # Hand-crafted mtree specification for the dangerous files.
 #
@@ -25,7 +25,6 @@ daily.local	type=file mode=0644 uname=root gname=wheel optional
 dhcpd.conf	type=file mode=0644 uname=root gname=wheel optional
 dvmrpd.conf	type=file mode=0600 uname=root gname=wheel optional
 exports		type=file mode=0644 uname=root gname=wheel optional
-fbtab		type=file mode=0644 uname=root gname=wheel
 fstab		type=file mode=0644 uname=root gname=wheel
 ftpchroot	type=file mode=0644 uname=root gname=wheel optional
 ftpusers	type=file mode=0644 uname=root gname=wheel
@@ -106,6 +105,8 @@ ssh_host_ed25519_key	type=file mode=0600 uname=root gname=wheel optional
 ssh_host_ed25519_key.pub	type=file mode=0644 uname=root gname=wheel optional
 ssh_host_key	type=file mode=0600 uname=root gname=wheel optional
 ssh_host_key.pub	type=file mode=0644 uname=root gname=wheel optional
+ssh_host_mldsa44_ed25519_key	type=file mode=0600 uname=root gname=wheel optional
+ssh_host_mldsa44_ed25519_key.pub	type=file mode=0644 uname=root gname=wheel optional
 ssh_host_rsa_key	type=file mode=0600 uname=root gname=wheel optional
 ssh_host_rsa_key.pub	type=file mode=0644 uname=root gname=wheel optional
 sshd_config	type=file mode=0644 uname=root gname=wheel

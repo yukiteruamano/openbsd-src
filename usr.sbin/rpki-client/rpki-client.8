@@ -1,4 +1,4 @@
-.\"	$OpenBSD: rpki-client.8,v 1.140 2026/05/30 02:09:04 tb Exp $
+.\"	$OpenBSD: rpki-client.8,v 1.149 2026/12/02 07:54:31 tb Exp $
 .\"
 .\" Copyright (c) 2019 Kristaps Dzonsons <kristaps@bsd.lv>
 .\"
@@ -14,7 +14,7 @@
 .\" ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 .\" OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 .\"
-.Dd $Mdocdate: May 30 2026 $
+.Dd $Mdocdate: December 2 2026 $
 .Dt RPKI-CLIENT 8
 .Os
 .Sh NAME
@@ -22,7 +22,7 @@
 .Nd RPKI validator to support BGP routing security
 .Sh SYNOPSIS
 .Nm
-.Op Fl 0ABcjmnoRVvx
+.Op Fl 0ABcjmNnoRrVvx
 .Op Fl b Ar sourceaddr
 .Op Fl d Ar cachedir
 .Op Fl e Ar rsync_prog
@@ -153,6 +153,12 @@ for a description of the fields.
 Create output in the file
 .Pa metrics
 in the output directory in OpenMetrics format.
+.It Fl N
+Disable the backoff retry mechanism applied to non-functional CAs.
+By default
+.Nm
+progressively decreases the synchronization frequency for persistently
+non-functional CAs, eventually settling on retrying about once per day.
 .It Fl n
 Offline mode.
 Validate the contents of
@@ -176,7 +182,8 @@ options are not specified this is the default.
 Specify the time for the evaluation in
 .Ar posix-seconds
 seconds from the unix epoch.
-This overrides the default of using the current system time.
+This option overrides the default of using the current system time and implies
+.Fl n .
 .It Fl p Ar threads
 Validate using the specified number of threads.
 The default is two.
@@ -184,6 +191,10 @@ Has no effect in combination with
 .Fl f .
 .It Fl R
 Disable RRDP, synchronize only via RSYNC.
+.It Fl r
+Send output to the
+.Xr rtrd 8
+controller socket.
 .It Fl S Ar skiplist
 Do not connect to hosts listed in the
 .Ar skiplist
@@ -330,7 +341,10 @@ This facility is experimental and is still subject to change.
 .Ex -std
 .Sh SEE ALSO
 .Xr openrsync 1 ,
-.Xr bgpd.conf 5
+.Xr bgpd.conf 5 ,
+.Xr bgpd 8 ,
+.Xr rtrctl 8 ,
+.Xr rtrd 8
 .Sh STANDARDS
 .Rs
 .%T X.509 Extensions for IP Addresses and AS Identifiers
@@ -443,6 +457,11 @@ This facility is experimental and is still subject to change.
 .Re
 .Pp
 .Rs
+.%T Tiebreaking RPKI Trust Anchors
+.%U RFC 10097
+.Re
+.Pp
+.Rs
 .%T A Profile for Autonomous System Provider Authorization (ASPA)
 .%U https://datatracker.ietf.org/doc/html/draft-ietf-sidrops-aspa-profile
 .%D February, 2026
@@ -457,13 +476,7 @@ This facility is experimental and is still subject to change.
 .Rs
 .%T A profile for Signed Prefix Lists for Use in the RPKI
 .%U https://datatracker.ietf.org/doc/html/draft-ietf-sidrops-rpki-prefixlist
-.%D March, 2025
-.Re
-.Pp
-.Rs
-.%T Tiebreaking RPKI Trust Anchors
-.%U https://datatracker.ietf.org/doc/html/draft-ietf-sidrops-rpki-ta-tiebreaker
-.%D February, 2025
+.%D December, 2025
 .Re
 .Pp
 .Rs

@@ -1,4 +1,4 @@
-/*	$OpenBSD: smtpctl.c,v 1.177 2026/02/18 08:54:46 deraadt Exp $	*/
+/*	$OpenBSD: smtpctl.c,v 1.179 2026/09/13 19:14:41 op Exp $	*/
 
 /*
  * Copyright (c) 2013 Eric Faurot <eric@openbsd.org>
@@ -175,13 +175,13 @@ srv_send(int msg, const void *data, size_t len)
 static void
 srv_recv(int type)
 {
-	ssize_t	n;
+	int	n;
 
 	srv_flush();
 
 	while (1) {
-		if ((n = imsg_get(ibuf, &imsg)) == -1)
-			errx(1, "imsg_get error");
+		if ((n = imsgbuf_get(ibuf, &imsg)) == -1)
+			errx(1, "imsgbuf_get error");
 		if (n) {
 			if (imsg.hdr.type == IMSG_CTL_FAIL &&
 			    imsg.hdr.peerid != 0 &&
@@ -1161,6 +1161,7 @@ show_queue_envelope(struct envelope *e, int online)
 	getflag(&e->flags, EF_BOUNCE, "bounce", status, sizeof(status));
 	getflag(&e->flags, EF_AUTHENTICATED, "auth", status, sizeof(status));
 	getflag(&e->flags, EF_INTERNAL, "internal", status, sizeof(status));
+	getflag(&e->flags, EF_TLS, "tls", status, sizeof(status));
 	getflag(&e->flags, EF_SUSPEND, "suspend", status, sizeof(status));
 	getflag(&e->flags, EF_HOLD, "hold", status, sizeof(status));
 

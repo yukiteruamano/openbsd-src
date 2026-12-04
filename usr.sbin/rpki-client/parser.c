@@ -1,4 +1,4 @@
-/*	$OpenBSD: parser.c,v 1.181 2026/04/29 11:14:11 tb Exp $ */
+/*	$OpenBSD: parser.c,v 1.214 2026/11/23 11:26:36 tb Exp $ */
 /*
  * Copyright (c) 2019 Claudio Jeker <claudio@openbsd.org>
  * Copyright (c) 2019 Kristaps Dzonsons <kristaps@bsd.lv>
@@ -16,9 +16,9 @@
  * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 
+#include <sys/types.h>
 #include <sys/queue.h>
 #include <sys/tree.h>
-#include <sys/types.h>
 
 #include <err.h>
 #include <fcntl.h>
@@ -38,6 +38,7 @@
 #include <openssl/x509v3.h>
 
 #include "extern.h"
+#include "thread.h"
 
 extern int certid;
 
@@ -55,8 +56,8 @@ static volatile int	 quit;
 
 struct parse_repo {
 	RB_ENTRY(parse_repo)	 entry;
-	char			*path;
 	char			*validpath;
+	char			*tmppath;
 	unsigned int		 id;
 };
 
@@ -75,57 +76,47 @@ static struct parse_repo *
 repo_get(unsigned int id)
 {
 	struct parse_repo needle = { .id = id }, *r;
-	int error;
 
-	if ((error = pthread_rwlock_rdlock(&repos_lk)) != 0)
-		errx(1, "pthread_rwlock_rdlock: %s", strerror(error));
+	rw_enter_read(&repos_lk);
 	r = RB_FIND(repo_tree, &repos, &needle);
-	if ((error = pthread_rwlock_unlock(&repos_lk)) != 0)
-		errx(1, "pthread_rwlock_unlock: %s", strerror(error));
+	rw_leave(&repos_lk);
 	return r;
 }
 
 static void
-repo_add(unsigned int id, char *path, char *validpath)
+repo_add(unsigned int id, char *validpath, char *tmppath)
 {
 	struct parse_repo *rp;
-	int error;
 
 	if ((rp = calloc(1, sizeof(*rp))) == NULL)
 		err(1, NULL);
 	rp->id = id;
-	if (path != NULL)
-		if ((rp->path = strdup(path)) == NULL)
-			err(1, NULL);
 	if ((rp->validpath = strdup(validpath)) == NULL)
 		err(1, NULL);
+	if (tmppath != NULL)
+		if ((rp->tmppath = strdup(tmppath)) == NULL)
+			err(1, NULL);
 
-	if ((error = pthread_rwlock_wrlock(&repos_lk)) != 0)
-		errx(1, "pthread_rwlock_wrlock: %s", strerror(error));
+	rw_enter_write(&repos_lk);
 	if (RB_INSERT(repo_tree, &repos, rp) != NULL)
-		errx(1, "repository already added: id %d, %s", id, path);
-	if ((error = pthread_rwlock_unlock(&repos_lk)) != 0)
-		errx(1, "pthread_rwlock_unlock: %s", strerror(error));
+		errx(1, "repository already added: id %d, %s", id, validpath);
+	rw_leave(&repos_lk);
 }
 
 static void
 repo_tree_free(struct repo_tree *tree)
 {
 	struct parse_repo *repo, *trepo;
-	int error;
 
-	if ((error = pthread_rwlock_wrlock(&repos_lk)) != 0)
-		errx(1, "pthread_rwlock_wrlock: %s", strerror(error));
+	rw_enter_write(&repos_lk);
 	RB_FOREACH_SAFE(repo, repo_tree, tree, trepo) {
 		RB_REMOVE(repo_tree, tree, repo);
-		free(repo->path);
 		free(repo->validpath);
+		free(repo->tmppath);
 		free(repo);
 	}
-	if ((error = pthread_rwlock_unlock(&repos_lk)) != 0)
-		errx(1, "pthread_rwlock_unlock: %s", strerror(error));
-	if ((error = pthread_rwlock_destroy(&repos_lk)) != 0)
-		errx(1, "pthread_rwlock_destroy: %s", strerror(error));
+	rw_leave(&repos_lk);
+	rw_destroy(&repos_lk);
 }
 
 /*
@@ -164,16 +155,15 @@ find_issuer(const char *fn, int id, const char *aki, const char *mftaki)
 }
 
 /*
- * Build access path to file based on repoid, path, location and file values.
+ * Build access path to file based on repoid and file.
+ * Can return NULL when loc is set to DIR_TEMP.
  */
 static char *
-parse_filepath(unsigned int repoid, const char *path, const char *file,
-    enum location loc)
+parse_filepath(unsigned int repoid, const char *file, enum location loc)
 {
 	struct parse_repo	*rp;
 	char			*fn, *repopath;
 
-	/* build file path based on repoid, entity path and filename */
 	rp = repo_get(repoid);
 	if (rp == NULL)
 		errx(1, "build file path: repository %u missing", repoid);
@@ -181,29 +171,52 @@ parse_filepath(unsigned int repoid, const char *path, const char *file,
 	if (loc == DIR_VALID)
 		repopath = rp->validpath;
 	else
-		repopath = rp->path;
+		repopath = rp->tmppath;
 
 	if (repopath == NULL)
 		return NULL;
 
-	if (path == NULL) {
-		if (asprintf(&fn, "%s/%s", repopath, file) == -1)
-			err(1, NULL);
-	} else {
-		if (asprintf(&fn, "%s/%s/%s", repopath, path, file) == -1)
-			err(1, NULL);
-	}
+	if (asprintf(&fn, "%s/%s", repopath, file) == -1)
+		err(1, NULL);
 	return fn;
 }
 
 /*
- * Parse and validate a ROA.
- * This is standard stuff.
- * Returns the roa on success, NULL on failure.
+ * Build access path based on mft and file value.
+ * Can return NULL when loc is set to DIR_TEMP.
+ */
+static char *
+mft_filepath(const struct mft *mft, const char *file, enum location loc)
+{
+	struct parse_repo	*rp;
+	char			*fn, *repopath;
+
+	/* build file path based on repoid, entity path and filename */
+	rp = repo_get(mft->repoid);
+	if (rp == NULL)
+		errx(1, "mft file path: repository %u missing", mft->repoid);
+
+	if (loc == DIR_VALID)
+		repopath = rp->validpath;
+	else
+		repopath = rp->tmppath;
+
+	if (repopath == NULL)
+		return NULL;
+
+	if (asprintf(&fn, "%s/%s%s", repopath, mft->path, file) == -1)
+		err(1, NULL);
+	return fn;
+}
+
+/*
+ * Parse and validate an RFC 9582 ROA object.
+ * Returns a pointer to an internal representation, NULL on failure.
+ * Caller must free the returned object.
  */
 static struct roa *
 proc_parser_roa(char *file, const unsigned char *der, size_t len,
-    const struct entity *entp, X509_STORE_CTX *ctx)
+    const struct entity *ent, X509_STORE_CTX *ctx)
 {
 	struct roa		*roa;
 	struct cert		*cert = NULL;
@@ -211,22 +224,24 @@ proc_parser_roa(char *file, const unsigned char *der, size_t len,
 	struct crl		*crl;
 	const char		*errstr;
 
-	if ((roa = roa_parse(&cert, file, entp->talid, der, len)) == NULL)
+	if ((roa = signed_object_parse(&cert, file, RTYPE_ROA, ent->talid,
+	    der, len)) == NULL)
 		goto out;
 
-	a = find_issuer(file, entp->certid, cert->aki, entp->mftaki);
+	a = find_issuer(file, ent->certid, cert->aki, ent->mftaki);
 	if (a == NULL)
 		goto out;
 	crl = crl_get(&crls, a);
 
-	if (!valid_x509(file, ctx, cert->x509, a, crl, &errstr)) {
+	if (!valid_cert(file, ctx, cert, a, crl, &errstr)) {
 		warnx("%s: %s", file, errstr);
 		goto out;
 	}
 
 	roa->talid = a->cert->talid;
+	roa->issuerid = ent->certid;
 
-	roa->expires = x509_find_expires(cert->notafter, a, &crls);
+	roa->expires = x509_find_expires(cert->notafter, a, crl);
 	cert_free(cert);
 
 	return roa;
@@ -244,7 +259,7 @@ proc_parser_roa(char *file, const unsigned char *der, size_t len,
  */
 static struct spl *
 proc_parser_spl(char *file, const unsigned char *der, size_t len,
-    const struct entity *entp, X509_STORE_CTX *ctx)
+    const struct entity *ent, X509_STORE_CTX *ctx)
 {
 	struct spl		*spl;
 	struct cert		*cert = NULL;
@@ -252,22 +267,24 @@ proc_parser_spl(char *file, const unsigned char *der, size_t len,
 	struct crl		*crl;
 	const char		*errstr;
 
-	if ((spl = spl_parse(&cert, file, entp->talid, der, len)) == NULL)
+	if ((spl = signed_object_parse(&cert, file, RTYPE_SPL, ent->talid,
+	    der, len)) == NULL)
 		goto out;
 
-	a = find_issuer(file, entp->certid, cert->aki, entp->mftaki);
+	a = find_issuer(file, ent->certid, cert->aki, ent->mftaki);
 	if (a == NULL)
 		goto out;
 	crl = crl_get(&crls, a);
 
-	if (!valid_x509(file, ctx, cert->x509, a, crl, &errstr)) {
+	if (!valid_cert(file, ctx, cert, a, crl, &errstr)) {
 		warnx("%s: %s", file, errstr);
 		goto out;
 	}
 
 	spl->talid = a->cert->talid;
+	spl->issuerid = ent->certid;
 
-	spl->expires = x509_find_expires(cert->notafter, a, &crls);
+	spl->expires = x509_find_expires(cert->notafter, a, crl);
 	cert_free(cert);
 
 	return spl;
@@ -284,23 +301,23 @@ proc_parser_spl(char *file, const unsigned char *der, size_t len,
  * Return zero on failure, non-zero on success.
  */
 static int
-proc_parser_mft_check(const char *fn, struct mft *p)
+proc_parser_mft_check(const char *fn, struct mft *mft)
 {
 	const enum location loc[2] = { DIR_TEMP, DIR_VALID };
-	size_t	 i;
+	size_t	 i, items = 0;
 	int	 rc = 1;
 	char	*path;
 
-	if (p == NULL)
+	if (mft == NULL)
 		return 0;
 
-	for (i = 0; i < p->filesz; i++) {
-		struct mftfile *m = &p->files[i];
+	for (i = 0; i < mft->filesz; i++) {
+		struct mftfile *m = &mft->files[i];
 		int try, fd = -1, noent = 0, valid = 0;
 
 		for (try = 0; try < 2 && !valid; try++) {
-			if ((path = parse_filepath(p->repoid, p->path, m->file,
-			    loc[try])) == NULL)
+			path = mft_filepath(mft, m->file, loc[try]);
+			if (path == NULL)
 				continue;
 			fd = open(path, O_RDONLY);
 			if (fd == -1 && errno == ENOENT)
@@ -321,11 +338,18 @@ proc_parser_mft_check(const char *fn, struct mft *p)
 					continue;
 			}
 			warnx("%s#%s: bad message digest for %s", fn,
-			    p->seqnum, m->file);
+			    mft->seqnum, m->file);
 			rc = 0;
 			continue;
 		}
+
+		/* invalid and CRL files do not add more work */
+		if (m->type != RTYPE_INVALID && m->type != RTYPE_CRL)
+			items++;
 	}
+
+	if (rc == 1)
+		mft->work_items = items;
 
 	return rc;
 }
@@ -334,17 +358,14 @@ proc_parser_mft_check(const char *fn, struct mft *p)
  * Load the CRL from loc using the info from the MFT.
  */
 static struct crl *
-parse_load_crl_from_mft(struct entity *entp, struct mft *mft, enum location loc,
-    char **crlfile)
+parse_load_crl_from_mft(struct mft *mft, enum location loc, char **crlfile)
 {
 	struct crl	*crl = NULL;
 	unsigned char	*f = NULL;
 	char		*fn = NULL;
 	size_t		 flen;
 
-	*crlfile = NULL;
-
-	fn = parse_filepath(entp->repoid, entp->path, mft->crl, loc);
+	fn = mft_filepath(mft, mft->crl, loc);
 	if (fn == NULL)
 		goto out;
 
@@ -370,6 +391,9 @@ parse_load_crl_from_mft(struct entity *entp, struct mft *mft, enum location loc,
 	if ((crl->mftpath = strdup(mft->sia)) == NULL)
 		err(1, NULL);
 
+	if ((crl->mftcrldp = strdup(mft->crldp)) == NULL)
+		err(1, NULL);
+
 	*crlfile = fn;
 	free(f);
 
@@ -389,21 +413,18 @@ parse_load_crl_from_mft(struct entity *entp, struct mft *mft, enum location loc,
  * Return the mft on success, or NULL on failure.
  */
 static struct mft *
-proc_parser_mft_pre(struct entity *entp, char *file, struct crl **crl,
+proc_parser_mft_pre(struct entity *ent, char *file, struct crl **crl,
     char **crlfile, struct mft *cached_mft, const char **errstr,
-    X509_STORE_CTX *ctx, BN_CTX *bn_ctx)
+    X509_STORE_CTX *ctx)
 {
 	struct mft	*mft;
 	struct cert	*cert = NULL;
 	struct auth	*a;
 	unsigned char	*der;
+	char		*pathend;
 	size_t		 len;
 	time_t		 now;
 	int		 issued_cmp, seqnum_cmp;
-
-	*crl = NULL;
-	*crlfile = NULL;
-	*errstr = NULL;
 
 	if (file == NULL)
 		return NULL;
@@ -412,45 +433,47 @@ proc_parser_mft_pre(struct entity *entp, char *file, struct crl **crl,
 	if (der == NULL && errno != ENOENT)
 		warn("parse file %s", file);
 
-	if ((mft = mft_parse(&cert, file, entp->talid, der, len)) == NULL) {
+	if ((mft = signed_object_parse(&cert, file, RTYPE_MFT, ent->talid,
+	    der, len)) == NULL) {
 		free(der);
 		return NULL;
 	}
 
-	if (entp->path != NULL) {
-		if ((mft->path = strdup(entp->path)) == NULL)
-			err(1, NULL);
-	}
+	mft->repoid = ent->repoid;
+	pathend = strrchr(ent->file, '/');
+	if (pathend == NULL)
+		mft->path = strdup("");
+	else
+		mft->path = strndup(ent->file, pathend + 1 - ent->file);
+	if (mft->path == NULL)
+		err(1, NULL);
 
 	if (!EVP_Digest(der, len, mft->mfthash, NULL, EVP_sha256(), NULL))
 		errx(1, "EVP_Digest failed");
 
 	free(der);
 
-	*crl = parse_load_crl_from_mft(entp, mft, DIR_TEMP, crlfile);
+	*crl = parse_load_crl_from_mft(mft, DIR_TEMP, crlfile);
 	if (*crl == NULL)
-		*crl = parse_load_crl_from_mft(entp, mft, DIR_VALID, crlfile);
+		*crl = parse_load_crl_from_mft(mft, DIR_VALID, crlfile);
 
-	a = find_issuer(file, entp->certid, mft->aki, NULL);
+	a = find_issuer(file, ent->certid, mft->aki, NULL);
 	if (a == NULL)
 		goto err;
-	if (!valid_x509(file, ctx, cert->x509, a, *crl, errstr))
+	if (!valid_cert(file, ctx, cert, a, *crl, errstr))
 		goto err;
 	cert_free(cert);
 	cert = NULL;
 
-	mft->repoid = entp->repoid;
 	mft->talid = a->cert->talid;
-	mft->certid = entp->certid;
+	mft->issuerid = ent->certid;
 
 	now = get_current_time();
-	/* check that now is not before from */
 	if (now < mft->thisupdate) {
 		warnx("%s: manifest not yet valid %s", file,
 		    time2str(mft->thisupdate));
 		goto err;
 	}
-	/* check that now is not after until */
 	if (now > mft->nextupdate) {
 		warnx("%s: manifest expired on %s", file,
 		    time2str(mft->nextupdate));
@@ -498,10 +521,11 @@ proc_parser_mft_pre(struct entity *entp, char *file, struct crl **crl,
 	}
 
 	if (seqnum_cmp > 0) {
-		if (mft_seqnum_gap_present(mft, cached_mft, bn_ctx)) {
+		if (mft_seqnum_gap_present(mft, cached_mft)) {
 			mft->seqnum_gap = 1;
-			warnx("%s: seqnum gap detected #%s -> #%s", file,
-			    cached_mft->seqnum, mft->seqnum);
+			if (verbose)
+				warnx("%s: seqnum gap detected #%s -> #%s",
+				    file, cached_mft->seqnum, mft->seqnum);
 		}
 	}
 
@@ -521,8 +545,8 @@ proc_parser_mft_pre(struct entity *entp, char *file, struct crl **crl,
  * Load the most recent MFT by opening both options and comparing the two.
  */
 static char *
-proc_parser_mft(struct entity *entp, struct mft **mp, char **crlfile,
-    time_t *crlmtime, X509_STORE_CTX *ctx, BN_CTX *bn_ctx)
+proc_parser_mft(struct entity *ent, struct mft **mp, char **crlfile,
+    time_t *crlmtime, X509_STORE_CTX *ctx)
 {
 	struct mft	*mft1 = NULL, *mft2 = NULL;
 	struct crl	*crl, *crl1 = NULL, *crl2 = NULL;
@@ -531,17 +555,17 @@ proc_parser_mft(struct entity *entp, struct mft **mp, char **crlfile,
 	const char	*err1 = NULL, *err2 = NULL;
 
 	*mp = NULL;
+	*crlfile = NULL;
 	*crlmtime = 0;
 
-	file2 = parse_filepath(entp->repoid, entp->path, entp->file, DIR_VALID);
-	mft2 = proc_parser_mft_pre(entp, file2, &crl2, &crl2file, NULL,
-	    &err2, ctx, bn_ctx);
+	file2 = parse_filepath(ent->repoid, ent->file, DIR_VALID);
+	mft2 = proc_parser_mft_pre(ent, file2, &crl2, &crl2file, NULL,
+	    &err2, ctx);
 
 	if (!noop) {
-		file1 = parse_filepath(entp->repoid, entp->path, entp->file,
-		    DIR_TEMP);
-		mft1 = proc_parser_mft_pre(entp, file1, &crl1, &crl1file, mft2,
-		    &err1, ctx, bn_ctx);
+		file1 = parse_filepath(ent->repoid, ent->file, DIR_TEMP);
+		mft1 = proc_parser_mft_pre(ent, file1, &crl1, &crl1file, mft2,
+		    &err1, ctx);
 	}
 
 	if (proc_parser_mft_check(file1, mft1)) {
@@ -583,13 +607,61 @@ proc_parser_mft(struct entity *entp, struct mft **mp, char **crlfile,
 	}
 
 	if (*mp != NULL) {
+		struct auth *a;
+
 		*crlmtime = crl->thisupdate;
 		if (crl_insert(&crls, crl))
 			crl = NULL;
+
+		a = auth_find(&auths, (*mp)->issuerid);
+		if (a != NULL)
+			carepo_increment(a->cert);
 	}
 	crl_free(crl);
 
 	return file;
+}
+
+static void
+proc_enqueue_mft(struct entityq *mftq, const struct mft *mft, const char *file)
+{
+	const struct mftfile *f;
+	struct entity *new;
+	size_t i, inserted = 0;
+	char *fn;
+
+	for (i = 0; i < mft->filesz; i++) {
+		unsigned char *mfthash = NULL;
+		size_t mfthashsz = 0;
+
+		f = &mft->files[i];
+
+		if (f->type == RTYPE_INVALID || f->type == RTYPE_CRL)
+			continue;
+
+		if (f->type == RTYPE_CER) {
+			if ((mfthash = malloc(sizeof(mft->mfthash))) == NULL)
+				err(1, NULL);
+			memcpy(mfthash, mft->mfthash, sizeof(mft->mfthash));
+			mfthashsz = sizeof(mft->mfthash);
+		}
+
+		if (asprintf(&fn, "%s%s", mft->path, f->file) == -1)
+			err(1, NULL);
+
+		new = entity_new(fn, f->type, f->location,
+		    mft->repoid, mfthash, mfthashsz, mft->talid,
+		    mft->issuerid, mft->aki);
+
+		free(fn);
+
+		TAILQ_INSERT_TAIL(mftq, new, entries);
+		inserted++;
+	}
+
+	if (inserted != mft->work_items)
+		errx(1, "%s#%s: bad count of workitems, %zu vs %zu",
+		    file, mft->seqnum, inserted, mft->work_items);
 }
 
 /*
@@ -601,7 +673,7 @@ proc_parser_mft(struct entity *entp, struct mft **mp, char **crlfile,
  */
 static struct cert *
 proc_parser_cert(char *file, const unsigned char *der, size_t len,
-    const struct entity *entp, X509_STORE_CTX *ctx)
+    const struct entity *ent, X509_STORE_CTX *ctx)
 {
 	struct cert	*cert;
 	struct crl	*crl;
@@ -614,22 +686,21 @@ proc_parser_cert(char *file, const unsigned char *der, size_t len,
 	if (cert == NULL)
 		goto out;
 
-	a = find_issuer(file, entp->certid, cert->aki, entp->mftaki);
+	a = find_issuer(file, ent->certid, cert->aki, ent->mftaki);
 	if (a == NULL)
 		goto out;
 	crl = crl_get(&crls, a);
 
-	if (!valid_x509(file, ctx, cert->x509, a, crl, &errstr) ||
-	    !valid_cert(file, a, cert)) {
+	if (!valid_cert(file, ctx, cert, a, crl, &errstr)) {
 		if (errstr != NULL)
 			warnx("%s: %s", file, errstr);
 		goto out;
 	}
 
 	cert->talid = a->cert->talid;
+	cert->issuerid = a->cert->certid;
 
-	cert->path = parse_filepath(entp->repoid, entp->path, entp->file,
-	    DIR_VALID);
+	cert->path = parse_filepath(ent->repoid, ent->file, DIR_VALID);
 	if (cert->path == NULL) {
 		warnx("%s: failed to create file path", file);
 		goto out;
@@ -638,17 +709,25 @@ proc_parser_cert(char *file, const unsigned char *der, size_t len,
 	if (cert->purpose == CERT_PURPOSE_BGPSEC_ROUTER) {
 		if (!constraints_validate(file, cert))
 			goto out;
+		cert->expires = x509_find_expires(cert->notafter, a, crl);
 	}
 
 	/*
 	 * Add validated CA certs to the RPKI auth tree.
 	 */
 	if (cert->purpose == CERT_PURPOSE_CA) {
-		if (sizeof(cert->mfthash) != entp->datasz)
+		if (sizeof(cert->mfthash) != ent->datasz)
 			errx(1, "%s: corrupted entity", file);
 
-		memcpy(cert->mfthash, entp->data, entp->datasz);
-		auth_insert(file, &auths, cert, a);
+		if (carepo_get_count(cert) >= MAX_CA_PER_CAREPO) {
+			warnx("%s: ca repository overflowed %s", file,
+			    cert->repo);
+			goto out;
+		}
+
+		memcpy(cert->mfthash, ent->data, ent->datasz);
+		if (auth_insert(file, &auths, cert, a, crl) == NULL)
+			goto out;
 	}
 
 	return cert;
@@ -668,12 +747,11 @@ proc_parser_ta_cmp(const struct cert *cert1, const struct cert *cert2)
 		return 1;
 
 	/*
-	 * The standards don't specify tiebreakers. While RFC 6487 and other
-	 * sources advise against backdating, it's explicitly allowed and some
-	 * TAs do. Some TAs have also re-issued with new dates and old
-	 * serialNumber.
-	 * Our tiebreaker logic: a more recent notBefore is taken to mean a
-	 * more recent issuance, and thus preferable. Given equal notBefore
+	 * While RFC 6487 and other sources advise against backdating, it's
+	 * explicitly allowed and some TAs do. Some TAs have also re-issued
+	 * with new dates and old serialNumber.
+	 * RFC 10097 tiebreaker logic: a more recent notBefore is taken to mean
+	 * a more recent issuance, and thus preferable. Given equal notBefore
 	 * values, prefer the TA cert with the narrower validity window. This
 	 * hopefully encourages TA operators to reduce egregiously long TA
 	 * validity periods.
@@ -706,24 +784,23 @@ proc_parser_ta_cmp(const struct cert *cert1, const struct cert *cert2)
  * name of the chosen TA.
  */
 static char *
-proc_parser_root_cert(struct entity *entp, struct cert **out_cert)
+proc_parser_root_cert(struct entity *ent, struct cert **out_cert)
 {
 	struct cert		*cert1 = NULL, *cert2 = NULL;
 	char			*file1 = NULL, *file2 = NULL;
-	unsigned char		*der = NULL, *spki = entp->data;
-	size_t			 der_len = 0, spkisz = entp->datasz;
+	unsigned char		*der = NULL, *spki = ent->data;
+	size_t			 der_len = 0, spkisz = ent->datasz;
 	int			 cmp;
 
 	*out_cert = NULL;
 
-	file2 = parse_filepath(entp->repoid, entp->path, entp->file, DIR_VALID);
+	file2 = parse_filepath(ent->repoid, ent->file, DIR_VALID);
 	der = load_file(file2, &der_len);
 	cert2 = cert_parse_ta(file2, der, der_len, spki, spkisz);
 	free(der);
 
 	if (!noop) {
-		file1 = parse_filepath(entp->repoid, entp->path, entp->file,
-		    DIR_TEMP);
+		file1 = parse_filepath(ent->repoid, ent->file, DIR_TEMP);
 		der = load_file(file1, &der_len);
 		cert1 = cert_parse_ta(file1, der, der_len, spki, spkisz);
 		free(der);
@@ -736,22 +813,34 @@ proc_parser_root_cert(struct entity *entp, struct cert **out_cert)
 		cert_free(cert2);
 		free(file2);
 
-		cert1->talid = entp->talid;
-		auth_insert(file1, &auths, cert1, NULL);
+		cert1->talid = ent->talid;
+		cert1->issuerid = ent->talid;
+		if (auth_insert(file1, &auths, cert1, NULL, NULL) == NULL) {
+			warnx("%s: insertion into auth tree failed", ent->file);
+			cert_free(cert1);
+			cert1 = NULL;
+		}
 
 		*out_cert = cert1;
 		return file1;
 	} else {
 		if (cmp < 0 && cert1 != NULL && cert2 != NULL)
-			warnx("%s: cached TA is newer", entp->file);
+			warnx("%s: cached TA is newer", ent->file);
 		cert_free(cert1);
 		free(file1);
 
 		if (cert2 != NULL) {
-			cert2->talid = entp->talid;
+			cert2->talid = ent->talid;
+			cert2->issuerid = ent->talid;
 			if ((cert2->path = strdup(file2)) == NULL)
 				err(1, NULL);
-			auth_insert(file2, &auths, cert2, NULL);
+			if (auth_insert(file2, &auths, cert2, NULL,
+			    NULL) == NULL) {
+				warnx("%s: insertion into auth tree failed",
+				    ent->file);
+				cert_free(cert2);
+				cert2 = NULL;
+			}
 		}
 
 		*out_cert = cert2;
@@ -764,7 +853,7 @@ proc_parser_root_cert(struct entity *entp, struct cert **out_cert)
  */
 static struct aspa *
 proc_parser_aspa(char *file, const unsigned char *der, size_t len,
-    const struct entity *entp, X509_STORE_CTX *ctx)
+    const struct entity *ent, X509_STORE_CTX *ctx)
 {
 	struct aspa	*aspa;
 	struct cert	*cert = NULL;
@@ -772,22 +861,24 @@ proc_parser_aspa(char *file, const unsigned char *der, size_t len,
 	struct crl	*crl;
 	const char	*errstr;
 
-	if ((aspa = aspa_parse(&cert, file, entp->talid, der, len)) == NULL)
+	if ((aspa = signed_object_parse(&cert, file, RTYPE_ASPA, ent->talid,
+	    der, len)) == NULL)
 		goto out;
 
-	a = find_issuer(file, entp->certid, cert->aki, entp->mftaki);
+	a = find_issuer(file, ent->certid, cert->aki, ent->mftaki);
 	if (a == NULL)
 		goto out;
 	crl = crl_get(&crls, a);
 
-	if (!valid_x509(file, ctx, cert->x509, a, crl, &errstr)) {
+	if (!valid_cert(file, ctx, cert, a, crl, &errstr)) {
 		warnx("%s: %s", file, errstr);
 		goto out;
 	}
 
 	aspa->talid = a->cert->talid;
+	aspa->issuerid = ent->certid;
 
-	aspa->expires = x509_find_expires(cert->notafter, a, &crls);
+	aspa->expires = x509_find_expires(cert->notafter, a, crl);
 	cert_free(cert);
 
 	return aspa;
@@ -804,7 +895,7 @@ proc_parser_aspa(char *file, const unsigned char *der, size_t len,
  */
 static struct tak *
 proc_parser_tak(char *file, const unsigned char *der, size_t len,
-    const struct entity *entp, X509_STORE_CTX *ctx)
+    const struct entity *ent, X509_STORE_CTX *ctx)
 {
 	struct tak	*tak;
 	struct cert	*cert = NULL;
@@ -812,15 +903,16 @@ proc_parser_tak(char *file, const unsigned char *der, size_t len,
 	struct auth	*a;
 	const char	*errstr;
 
-	if ((tak = tak_parse(&cert, file, entp->talid, der, len)) == NULL)
+	if ((tak = signed_object_parse(&cert, file, RTYPE_TAK, ent->talid,
+	    der, len)) == NULL)
 		goto out;
 
-	a = find_issuer(file, entp->certid, cert->aki, entp->mftaki);
+	a = find_issuer(file, ent->certid, cert->aki, ent->mftaki);
 	if (a == NULL)
 		goto out;
 	crl = crl_get(&crls, a);
 
-	if (!valid_x509(file, ctx, cert->x509, a, crl, &errstr)) {
+	if (!valid_cert(file, ctx, cert, a, crl, &errstr)) {
 		warnx("%s: %s", file, errstr);
 		goto out;
 	}
@@ -831,7 +923,7 @@ proc_parser_tak(char *file, const unsigned char *der, size_t len,
 
 	tak->talid = a->cert->talid;
 
-	tak->expires = x509_find_expires(cert->notafter, a, &crls);
+	tak->expires = x509_find_expires(cert->notafter, a, crl);
 	cert_free(cert);
 
 	return tak;
@@ -847,12 +939,11 @@ proc_parser_tak(char *file, const unsigned char *der, size_t len,
  * Load the file specified by the entity information.
  */
 static char *
-parse_load_file(struct entity *entp, unsigned char **f, size_t *flen)
+parse_load_file(struct entity *ent, unsigned char **f, size_t *flen)
 {
 	char *file;
 
-	file = parse_filepath(entp->repoid, entp->path, entp->file,
-	    entp->location);
+	file = parse_filepath(ent->repoid, ent->file, ent->location);
 	if (file == NULL)
 		errx(1, "no path to file");
 
@@ -867,10 +958,10 @@ parse_load_file(struct entity *entp, unsigned char **f, size_t *flen)
  * Process an entity and respond to parent process.
  */
 static void
-parse_entity(struct entityq *q, struct ibufqueue *msgq, X509_STORE_CTX *ctx,
-    BN_CTX *bn_ctx)
+parse_entity(struct entityq *q, struct ibufqueue *msgq, struct entityq *mftq,
+    X509_STORE_CTX *ctx)
 {
-	struct entity	*entp;
+	struct entity	*ent;
 	struct tal	*tal;
 	struct cert	*cert;
 	struct mft	*mft;
@@ -885,44 +976,44 @@ parse_entity(struct entityq *q, struct ibufqueue *msgq, X509_STORE_CTX *ctx,
 	char		*file, *crlfile;
 	int		 c;
 
-	while ((entp = TAILQ_FIRST(q)) != NULL) {
-		TAILQ_REMOVE(q, entp, entries);
+	while ((ent = TAILQ_FIRST(q)) != NULL) {
+		TAILQ_REMOVE(q, ent, entries);
 
 		/* pass back at least type, repoid and filename */
 		b = io_new_buffer();
-		io_simple_buffer(b, &entp->type, sizeof(entp->type));
-		io_simple_buffer(b, &entp->repoid, sizeof(entp->repoid));
-		io_simple_buffer(b, &entp->talid, sizeof(entp->talid));
+		io_simple_buffer(b, &ent->type, sizeof(ent->type));
+		io_simple_buffer(b, &ent->repoid, sizeof(ent->repoid));
+		io_simple_buffer(b, &ent->talid, sizeof(ent->talid));
 
 		file = NULL;
 		f = NULL;
 		mtime = 0;
 		crlmtime = 0;
 
-		switch (entp->type) {
+		switch (ent->type) {
 		case RTYPE_TAL:
-			io_str_buffer(b, entp->file);
+			io_str_buffer(b, ent->file);
 			io_simple_buffer(b, &mtime, sizeof(mtime));
-			if ((tal = tal_parse(entp->file, entp->data,
-			    entp->datasz)) == NULL)
+			if ((tal = tal_parse(ent->file, ent->data,
+			    ent->datasz)) == NULL)
 				errx(1, "%s: could not parse tal file",
-				    entp->file);
-			tal->id = entp->talid;
+				    ent->file);
+			tal->id = ent->talid;
 			tal_buffer(b, tal);
 			tal_free(tal);
 			break;
 		case RTYPE_CER:
 			/*
-			 * If entp->datasz == SHA256_DIGEST_LENGTH, we have a
+			 * If ent->datasz == SHA256_DIGEST_LENGTH, we have a
 			 * cert added from a manifest, so it is not a root cert.
 			 * proc_parser_cert() will also make sure of this.
 			 */
-			if (entp->data != NULL &&
-			    entp->datasz != SHA256_DIGEST_LENGTH) {
-				file = proc_parser_root_cert(entp, &cert);
+			if (ent->data != NULL &&
+			    ent->datasz != SHA256_DIGEST_LENGTH) {
+				file = proc_parser_root_cert(ent, &cert);
 			} else {
-				file = parse_load_file(entp, &f, &flen);
-				cert = proc_parser_cert(file, f, flen, entp,
+				file = parse_load_file(ent, &f, &flen);
+				cert = proc_parser_cert(file, f, flen, ent,
 				    ctx);
 			}
 			io_str_buffer(b, file);
@@ -932,26 +1023,30 @@ parse_entity(struct entityq *q, struct ibufqueue *msgq, X509_STORE_CTX *ctx,
 			c = (cert != NULL);
 			io_simple_buffer(b, &c, sizeof(int));
 			if (cert != NULL) {
-				cert->repoid = entp->repoid;
+				cert->repoid = ent->repoid;
 				cert_buffer(b, cert);
+
+				/*
+				 * The auth_tree owns TA and CA certs.
+				 * BGPsec certs need to be freed.
+				 */
+				if (cert->purpose == CERT_PURPOSE_BGPSEC_ROUTER)
+					cert_free(cert);
 			}
-			/*
-			 * The parsed certificate data "cert" is now
-			 * managed in the "auths" table, so don't free
-			 * it here.
-			 */
 			break;
 		case RTYPE_MFT:
-			file = proc_parser_mft(entp, &mft, &crlfile, &crlmtime,
-			    ctx, bn_ctx);
+			file = proc_parser_mft(ent, &mft, &crlfile, &crlmtime,
+			    ctx);
 			io_str_buffer(b, file);
 			if (mft != NULL)
 				mtime = mft->signtime;
 			io_simple_buffer(b, &mtime, sizeof(mtime));
 			c = (mft != NULL);
 			io_simple_buffer(b, &c, sizeof(int));
-			if (mft != NULL)
+			if (mft != NULL) {
+				proc_enqueue_mft(mftq, mft, file);
 				mft_buffer(b, mft);
+			}
 
 			/* Push valid CRL together with the MFT. */
 			if (crlfile != NULL) {
@@ -961,10 +1056,10 @@ parse_entity(struct entityq *q, struct ibufqueue *msgq, X509_STORE_CTX *ctx,
 				b2 = io_new_buffer();
 				type = RTYPE_CRL;
 				io_simple_buffer(b2, &type, sizeof(type));
-				io_simple_buffer(b2, &entp->repoid,
-				    sizeof(entp->repoid));
-				io_simple_buffer(b2, &entp->talid,
-				    sizeof(entp->talid));
+				io_simple_buffer(b2, &ent->repoid,
+				    sizeof(ent->repoid));
+				io_simple_buffer(b2, &ent->talid,
+				    sizeof(ent->talid));
 				io_str_buffer(b2, crlfile);
 				io_simple_buffer(b2, &crlmtime,
 				    sizeof(crlmtime));
@@ -975,9 +1070,9 @@ parse_entity(struct entityq *q, struct ibufqueue *msgq, X509_STORE_CTX *ctx,
 			mft_free(mft);
 			break;
 		case RTYPE_ROA:
-			file = parse_load_file(entp, &f, &flen);
+			file = parse_load_file(ent, &f, &flen);
 			io_str_buffer(b, file);
-			roa = proc_parser_roa(file, f, flen, entp, ctx);
+			roa = proc_parser_roa(file, f, flen, ent, ctx);
 			if (roa != NULL)
 				mtime = roa->signtime;
 			io_simple_buffer(b, &mtime, sizeof(mtime));
@@ -988,9 +1083,9 @@ parse_entity(struct entityq *q, struct ibufqueue *msgq, X509_STORE_CTX *ctx,
 			roa_free(roa);
 			break;
 		case RTYPE_ASPA:
-			file = parse_load_file(entp, &f, &flen);
+			file = parse_load_file(ent, &f, &flen);
 			io_str_buffer(b, file);
-			aspa = proc_parser_aspa(file, f, flen, entp, ctx);
+			aspa = proc_parser_aspa(file, f, flen, ent, ctx);
 			if (aspa != NULL)
 				mtime = aspa->signtime;
 			io_simple_buffer(b, &mtime, sizeof(mtime));
@@ -1001,23 +1096,23 @@ parse_entity(struct entityq *q, struct ibufqueue *msgq, X509_STORE_CTX *ctx,
 			aspa_free(aspa);
 			break;
 		case RTYPE_TAK:
-			file = parse_load_file(entp, &f, &flen);
+			file = parse_load_file(ent, &f, &flen);
 			io_str_buffer(b, file);
-			tak = proc_parser_tak(file, f, flen, entp, ctx);
+			tak = proc_parser_tak(file, f, flen, ent, ctx);
 			if (tak != NULL)
 				mtime = tak->signtime;
 			io_simple_buffer(b, &mtime, sizeof(mtime));
 			tak_free(tak);
 			break;
 		case RTYPE_SPL:
-			file = parse_load_file(entp, &f, &flen);
+			file = parse_load_file(ent, &f, &flen);
 			io_str_buffer(b, file);
 			if (experimental) {
-				spl = proc_parser_spl(file, f, flen, entp, ctx);
+				spl = proc_parser_spl(file, f, flen, ent, ctx);
 				if (spl != NULL)
 					mtime = spl->signtime;
 			} else {
-				if (verbose > 0)
+				if (verbose)
 					warnx("%s: skipped", file);
 				spl = NULL;
 			}
@@ -1030,18 +1125,18 @@ parse_entity(struct entityq *q, struct ibufqueue *msgq, X509_STORE_CTX *ctx,
 			break;
 		case RTYPE_CRL:
 		default:
-			file = parse_filepath(entp->repoid, entp->path,
-			    entp->file, entp->location);
+			file = parse_filepath(ent->repoid, ent->file,
+			    ent->location);
 			io_str_buffer(b, file);
 			io_simple_buffer(b, &mtime, sizeof(mtime));
-			warnx("%s: unhandled type %d", file, entp->type);
+			warnx("%s: unhandled type %d", file, ent->type);
 			break;
 		}
 
 		free(f);
 		free(file);
 		io_close_queue(msgq, b);
-		entity_free(entp);
+		entity_free(ent);
 	}
 
 }
@@ -1050,64 +1145,55 @@ static void *
 parse_worker(void *arg)
 {
 	struct entityq q = TAILQ_HEAD_INITIALIZER(q);
-	struct entity *entp;
+	struct entityq mftq = TAILQ_HEAD_INITIALIZER(mftq);
+	struct entity *ent;
 	struct ibufqueue *myq;
 	X509_STORE_CTX *ctx;
-	BN_CTX *bn_ctx;
-	int error, n;
+	int n;
 
 	if ((ctx = X509_STORE_CTX_new()) == NULL)
 		err(1, "X509_STORE_CTX_new");
-	if ((bn_ctx = BN_CTX_new()) == NULL)
-		err(1, "BN_CTX_new");
 	if ((myq = ibufq_new()) == NULL)
 		err(1, "ibufqueue_new");
 
 	while (!quit) {
-		if ((error = pthread_mutex_lock(&globalq_mtx)) != 0)
-			errx(1, "pthread_mutex_lock: %s", strerror(error));
-		while (TAILQ_EMPTY(&globalq) && !quit) {
-			error = pthread_cond_wait(&globalq_cond, &globalq_mtx);
-			if (error != 0)
-				errx(1, "pthread_cond_wait: %s",
-				    strerror(error));
+		mtx_enter(&globalq_mtx);
+		while (TAILQ_EMPTY(&globalq) && !quit)
+			cond_wait(&globalq_cond, &globalq_mtx);
+
+		if (quit) {
+			mtx_leave(&globalq_mtx);
+			break;
 		}
 		n = 0;
-		while ((entp = TAILQ_FIRST(&globalq)) != NULL) {
-			TAILQ_REMOVE(&globalq, entp, entries);
-			TAILQ_INSERT_TAIL(&q, entp, entries);
+		while ((ent = TAILQ_FIRST(&globalq)) != NULL) {
+			TAILQ_REMOVE(&globalq, ent, entries);
+			TAILQ_INSERT_TAIL(&q, ent, entries);
 			if (++n > 16)
 				break;
 		}
-		if (n > 16) {
-			if ((error = pthread_cond_signal(&globalq_cond)) != 0)
-				errx(1, "pthread_cond_signal: %s",
-				    strerror(error));
-		}
-		if ((error = pthread_mutex_unlock(&globalq_mtx)) != 0)
-			errx(1, "pthread_mutex_unlock: %s",
-			    strerror(error));
+		if (n > 16)
+			cond_signal(&globalq_cond);
+		mtx_leave(&globalq_mtx);
 
-		parse_entity(&q, myq, ctx, bn_ctx);
+		parse_entity(&q, myq, &mftq, ctx);
 
 		if (ibufq_queuelen(myq) > 0) {
-			if ((error = pthread_mutex_lock(&globalmsgq_mtx)) != 0)
-				errx(1, "pthread_mutex_lock: %s",
-				    strerror(error));
+			mtx_enter(&globalmsgq_mtx);
 			ibufq_concat(globalmsgq, myq);
-			error = pthread_cond_signal(&globalmsgq_cond);
-			if (error != 0)
-				errx(1, "pthread_cond_signal: %s",
-				    strerror(error));
-			error = pthread_mutex_unlock(&globalmsgq_mtx);
-			if (error != 0)
-				errx(1, "pthread_mutex_unlock: %s",
-				    strerror(error));
+			cond_signal(&globalmsgq_cond);
+			mtx_leave(&globalmsgq_mtx);
+		}
+
+		if (!TAILQ_EMPTY(&mftq)) {
+			mtx_enter(&globalq_mtx);
+			TAILQ_CONCAT(&globalq, &mftq, entries);
+			cond_signal(&globalq_cond);
+			mtx_leave(&globalq_mtx);
 		}
 	}
 
 	X509_STORE_CTX_free(ctx);
-	BN_CTX_free(bn_ctx);
 	ibufq_free(myq);
 	return NULL;
 }
@@ -1117,30 +1203,22 @@ parse_writer(void *arg)
 {
 	struct msgbuf *myq;
 	struct pollfd pfd;
-	int error;
 
 	if ((myq = msgbuf_new()) == NULL)
 		err(1, NULL);
 	pfd.fd = *(int *)arg;
 	while (!quit) {
 		if (msgbuf_queuelen(myq) == 0) {
-			error = pthread_mutex_lock(&globalmsgq_mtx);
-			if (error != 0)
-				errx(1, "pthread_mutex_lock: %s",
-				    strerror(error));
-			while (ibufq_queuelen(globalmsgq) == 0 && !quit) {
-				error = pthread_cond_wait(&globalmsgq_cond,
+			mtx_enter(&globalmsgq_mtx);
+			while (ibufq_queuelen(globalmsgq) == 0 && !quit)
+				cond_wait(&globalmsgq_cond,
 				    &globalmsgq_mtx);
-				if (error != 0)
-					errx(1, "pthread_cond_wait: %s",
-					    strerror(error));
-			}
+
 			/* enqueue messages to local msgbuf */
 			msgbuf_concat(myq, globalmsgq);
-			error = pthread_mutex_unlock(&globalmsgq_mtx);
-			if (error != 0)
-				errx(1, "pthread_mutex_lock: %s",
-				    strerror(error));
+			mtx_leave(&globalmsgq_mtx);
+			if (quit)
+				break;
 		}
 
 		if (msgbuf_queuelen(myq) > 0) {
@@ -1189,7 +1267,7 @@ proc_parser(int fd, int nthreads)
 	struct entityq	 myq = TAILQ_HEAD_INITIALIZER(myq);
 	struct pollfd	 pfd;
 	struct msgbuf	*inbufq;
-	struct entity	*entp;
+	struct entity	*ent;
 	struct ibuf	*b;
 	pthread_t	 writer, *workers;
 	int		 error, i;
@@ -1244,54 +1322,45 @@ proc_parser(int fd, int nthreads)
 				errx(1, "ibuf_read: connection closed");
 			}
 			while ((b = io_buf_get(inbufq)) != NULL) {
-				entp = calloc(1, sizeof(struct entity));
-				if (entp == NULL)
+				ent = calloc(1, sizeof(*ent));
+				if (ent == NULL)
 					err(1, NULL);
-				entity_read_req(b, entp);
+				entity_read_req(b, ent);
 				ibuf_free(b);
 
 				/* handle RTYPE_REPO first */
-				if (entp->type == RTYPE_REPO) {
-					repo_add(entp->repoid, entp->path,
-					    entp->file);
-					entity_free(entp);
+				if (ent->type == RTYPE_REPO) {
+					repo_add(ent->repoid, ent->validpath,
+					    ent->tmppath);
+					entity_free(ent);
 					continue;
 				}
 
-				TAILQ_INSERT_TAIL(&myq, entp, entries);
+				TAILQ_INSERT_TAIL(&myq, ent, entries);
 			}
 			if (!TAILQ_EMPTY(&myq)) {
-				error = pthread_mutex_lock(&globalq_mtx);
-				if (error != 0)
-					errx(1, "pthread_mutex_lock: %s",
-					    strerror(error));
+				mtx_enter(&globalq_mtx);
 				TAILQ_CONCAT(&globalq, &myq, entries);
-				error = pthread_cond_signal(&globalq_cond);
-				if (error != 0)
-					errx(1, "pthread_cond_signal: %s",
-					    strerror(error));
-				error = pthread_mutex_unlock(&globalq_mtx);
-				if (error != 0)
-					errx(1, "pthread_mutex_unlock: %s",
-					    strerror(error));
+				cond_signal(&globalq_cond);
+				mtx_leave(&globalq_mtx);
 			}
 		}
 	}
 
 	/* signal all threads */
-	if ((error = pthread_cond_broadcast(&globalq_cond)) != 0)
-		errx(1, "pthread_cond_broadcast: %s", strerror(error));
-	if ((error = pthread_cond_broadcast(&globalmsgq_cond)) != 0)
-		errx(1, "pthread_cond_broadcast: %s", strerror(error));
+	mtx_enter(&globalq_mtx);
+	mtx_enter(&globalmsgq_mtx);
 
-	if ((error = pthread_mutex_lock(&globalq_mtx)) != 0)
-		errx(1, "pthread_mutex_lock: %s", strerror(error));
-	while ((entp = TAILQ_FIRST(&globalq)) != NULL) {
-		TAILQ_REMOVE(&globalq, entp, entries);
-		entity_free(entp);
+	cond_signal_all(&globalq_cond);
+	cond_signal_all(&globalmsgq_cond);
+
+	mtx_leave(&globalmsgq_mtx);
+
+	while ((ent = TAILQ_FIRST(&globalq)) != NULL) {
+		TAILQ_REMOVE(&globalq, ent, entries);
+		entity_free(ent);
 	}
-	if ((error = pthread_mutex_unlock(&globalq_mtx)) != 0)
-		errx(1, "pthread_mutex_unlock: %s", strerror(error));
+	mtx_leave(&globalq_mtx);
 
 	if ((error = pthread_join(writer, NULL)) != 0)
 		errx(1, "pthread_join writer: %s", strerror(error));
@@ -1302,18 +1371,15 @@ proc_parser(int fd, int nthreads)
 	}
 	free(workers);	/* karl marx */
 
-	if ((error = pthread_cond_destroy(&globalq_cond)) != 0)
-		errx(1, "pthread_cond_destroy: %s", strerror(error));
-	if ((error = pthread_mutex_destroy(&globalq_mtx)) != 0)
-		errx(1, "pthread_mutex_destroy: %s", strerror(error));
-	if ((error = pthread_cond_destroy(&globalmsgq_cond)) != 0)
-		errx(1, "pthread_cond_destroy: %s", strerror(error));
-	if ((error = pthread_mutex_destroy(&globalmsgq_mtx)) != 0)
-		errx(1, "pthread_mutex_destroy: %s", strerror(error));
+	cond_destroy(&globalq_cond);
+	mtx_destroy(&globalq_mtx);
+	cond_destroy(&globalmsgq_cond);
+	mtx_destroy(&globalmsgq_mtx);
 
 	auth_tree_free(&auths);
 	crl_tree_free(&crls);
 	repo_tree_free(&repos);
+	carepo_tree_free();
 
 	msgbuf_free(inbufq);
 	ibufq_free(globalmsgq);

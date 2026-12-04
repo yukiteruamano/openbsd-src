@@ -1,4 +1,4 @@
-/*	$OpenBSD: neighbor.c,v 1.51 2023/03/08 04:43:14 guenther Exp $ */
+/*	$OpenBSD: neighbor.c,v 1.54 2026/10/22 04:38:16 bket Exp $ */
 
 /*
  * Copyright (c) 2005 Claudio Jeker <claudio@openbsd.org>
@@ -239,7 +239,7 @@ nbr_init(u_int32_t hashsize)
 {
 	struct nbr_head	*head;
 	struct nbr	*nbr;
-	u_int32_t        hs, i;
+	u_int32_t	 hs, i;
 
 	for (hs = 1; hs < hashsize; hs <<= 1)
 		;
@@ -330,16 +330,11 @@ nbr_del(struct nbr *nbr)
 {
 	ospfe_imsg_compose_rde(IMSG_NEIGHBOR_DOWN, nbr->peerid, 0, NULL, 0);
 
-	if (evtimer_pending(&nbr->inactivity_timer, NULL))
-		evtimer_del(&nbr->inactivity_timer);
-	if (evtimer_pending(&nbr->db_tx_timer, NULL))
-		evtimer_del(&nbr->db_tx_timer);
-	if (evtimer_pending(&nbr->lsreq_tx_timer, NULL))
-		evtimer_del(&nbr->lsreq_tx_timer);
-	if (evtimer_pending(&nbr->ls_retrans_timer, NULL))
-		evtimer_del(&nbr->ls_retrans_timer);
-	if (evtimer_pending(&nbr->adj_timer, NULL))
-		evtimer_del(&nbr->adj_timer);
+	evtimer_del(&nbr->inactivity_timer);
+	evtimer_del(&nbr->db_tx_timer);
+	evtimer_del(&nbr->lsreq_tx_timer);
+	evtimer_del(&nbr->ls_retrans_timer);
+	evtimer_del(&nbr->adj_timer);
 
 	/* clear lists */
 	ls_retrans_list_clr(nbr);
@@ -610,7 +605,13 @@ nbr_act_delete(struct nbr *nbr)
 	/* stop timers */
 	nbr_stop_itimer(nbr);
 
-	/* XXX reset crypt_seq_num will allow replay attacks. */
+	/*
+	 * Reset the crypt_seq_num even though this will allow
+	 * replay attacks.
+	 * This is acceptable because the neighbor can end up with
+	 * a lower initial crypt_seq_num after a restart, preventing
+	 * the neighbor to reconnect for up to 24h (DEFAULT_NBR_TMOUT).
+	 */
 	nbr->crypt_seq_num = 0;
 
 	/* schedule kill timer */

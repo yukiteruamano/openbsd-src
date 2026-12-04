@@ -1,4 +1,4 @@
-/*	$OpenBSD: vioscsi.c,v 1.30 2026/05/28 17:13:17 deraadt Exp $  */
+/*	$OpenBSD: vioscsi.c,v 1.37 2026/10/07 23:06:26 mlarkin Exp $  */
 
 /*
  * Copyright (c) 2017 Carlos Cardenas <ccardenas@openbsd.org>
@@ -57,7 +57,7 @@ static uint32_t vioscsi_read(struct virtio_dev *, struct viodev_msg *, int *);
 static int vioscsi_write(struct virtio_dev *, struct viodev_msg *);
 
 __dead void
-vioscsi_main(int fd, int fd_vmm)
+vioscsi_main(int fd, int vm_fd)
 {
 	struct virtio_dev	 dev;
 	struct vioscsi_dev	*vioscsi = NULL;
@@ -90,8 +90,8 @@ vioscsi_main(int fd, int fd_vmm)
 	vioscsi = &dev.vioscsi;
 
 	log_debug("%s: got vioscsi dev. cdrom fd = %d, syncfd = %d, "
-	    "asyncfd = %d, vmm fd = %d", __func__, vioscsi->cdrom_fd,
-	    dev.sync_fd, dev.async_fd, fd_vmm);
+	    "asyncfd = %d, vm fd = %d", __func__, vioscsi->cdrom_fd,
+	    dev.sync_fd, dev.async_fd, vm_fd);
 
 	/* Receive our vm information from the vm process. */
 	memset(&vm, 0, sizeof(vm));
@@ -107,16 +107,16 @@ vioscsi_main(int fd, int fd_vmm)
 	log_procinit("vm/%s/vioscsi", vm.vm_params.vmc_name);
 
 	/* Now that we have our vm information, we can remap memory. */
-	ret = remap_guest_mem(&vm, fd_vmm);
+	ret = remap_guest_mem(&vm, vm_fd);
 	if (ret) {
 		log_warnx("failed to remap guest memory");
 		goto fail;
 	}
 
 	/*
-	 * We no longer need /dev/vmm access.
+	 * We no longer need VM fd access.
 	 */
-	close_fd(fd_vmm);
+	close_fd(vm_fd);
 	if (pledge("stdio", NULL) == -1)
 		fatal("pledge2");
 
@@ -426,9 +426,8 @@ dev_dispatch_vm(int fd, short event, void *arg)
 	struct imsgev		*iev = &dev->async_iev;
 	struct imsgbuf		*ibuf = &iev->ibuf;
 	struct imsg		 imsg;
-	ssize_t			 n = 0;
+	int			 n, verbose;
 	uint32_t		 type;
-	int			 verbose;
 
 	if (event & EV_READ) {
 		if ((n = imsgbuf_read(ibuf)) == -1)
@@ -456,8 +455,8 @@ dev_dispatch_vm(int fd, short event, void *arg)
 	}
 
 	for (;;) {
-		if ((n = imsg_get(ibuf, &imsg)) == -1)
-			fatal("%s: imsg_get", __func__);
+		if ((n = imsgbuf_get(ibuf, &imsg)) == -1)
+			fatal("%s: imsgbuf_get", __func__);
 		if (n == 0)
 			break;
 
@@ -493,8 +492,7 @@ handle_sync_io(int fd, short event, void *arg)
 	struct imsgbuf *ibuf = &iev->ibuf;
 	struct viodev_msg msg;
 	struct imsg imsg;
-	ssize_t n;
-	int deassert = 0;
+	int n, deassert = 0;
 
 	if (event & EV_READ) {
 		if ((n = imsgbuf_read(ibuf)) == -1)
@@ -522,8 +520,8 @@ handle_sync_io(int fd, short event, void *arg)
 	}
 
 	for (;;) {
-		if ((n = imsg_get(ibuf, &imsg)) == -1)
-			fatalx("%s: imsg_get (n=%ld)", __func__, n);
+		if ((n = imsgbuf_get(ibuf, &imsg)) == -1)
+			fatal("%s: imsgbuf_get", __func__);
 		if (n == 0)
 			break;
 
@@ -546,7 +544,9 @@ handle_sync_io(int fd, short event, void *arg)
 		case VIODEV_MSG_IO_WRITE:
 			/* Write IO: no reply needed, but maybe an irq assert */
 			if (vioscsi_write(dev, &msg))
-				virtio_assert_irq(dev, 0);
+				virtio_assert_irq(dev, 0,
+				    (dev->isr & VIRTIO_CONFIG_ISR_CONFIG_CHANGE) ?
+				    VIODEV_QUEUE_CONFIG : (uint16_t)msg.data);
 			break;
 		case VIODEV_MSG_SHUTDOWN:
 			event_del(&dev->sync_iev.ev);
@@ -1514,6 +1514,11 @@ vioscsi_handle_read_10(struct virtio_dev *dev,
 		} else
 			chunk_len = acct->resp_desc->len;
 
+		if (chunk_len == 0 && chunk_offset < info->len) {
+			log_warnx("%s: zero-length read_buf descriptor", __func__);
+			goto free_read_10;
+		}
+
 		if (write_mem(acct->resp_desc->addr, read_buf + chunk_offset,
 			chunk_len)) {
 			log_warnx("%s: unable to write read_buf"
@@ -2206,13 +2211,14 @@ vioscsi_notifyq(struct virtio_dev *dev, uint16_t vq_idx)
 	}
 
 	vr = vq_info->q_hva;
-	if (vr == NULL)
+	if (vr == NULL || vq_info->q_avail_hva == NULL ||
+	    vq_info->q_used_hva == NULL)
 		fatalx("%s: null vring", __func__);
 
-	/* Compute offsets in ring of descriptors, avail ring, and used ring */
+	/* Locate the independently mapped split virtqueue areas. */
 	acct.desc = (struct vring_desc *)(vr);
-	acct.avail = (struct vring_avail *)(vr + vq_info->vq_availoffset);
-	acct.used = (struct vring_used *)(vr + vq_info->vq_usedoffset);
+	acct.avail = vq_info->q_avail_hva;
+	acct.used = vq_info->q_used_hva;
 
 	acct.idx = vq_info->last_avail & vq_info->mask;
 
@@ -2230,7 +2236,12 @@ vioscsi_notifyq(struct virtio_dev *dev, uint16_t vq_idx)
 			goto out;
 		}
 
-		acct.req_idx = acct.avail->ring[acct.idx] & vq_info->mask;
+		acct.req_idx = acct.avail->ring[acct.idx];
+		if (!virtio_desc_chain_valid(vq_info, acct.desc,
+		    acct.req_idx)) {
+			log_warnx("%s: invalid descriptor chain", __func__);
+			goto out;
+		}
 		acct.req_desc = &(acct.desc[acct.req_idx]);
 
 		/* Clear resp for next message */

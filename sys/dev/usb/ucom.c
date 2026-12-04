@@ -1,4 +1,4 @@
-/*	$OpenBSD: ucom.c,v 1.79 2024/05/23 03:21:09 jsg Exp $ */
+/*	$OpenBSD: ucom.c,v 1.81 2026/11/19 16:58:09 miod Exp $ */
 /*	$NetBSD: ucom.c,v 1.49 2003/01/01 00:10:25 thorpej Exp $	*/
 
 /*
@@ -281,12 +281,7 @@ ucom_detach(struct device *self, int flags)
 
 	/* Detach and free the tty. */
 	if (tp != NULL) {
-		(*LINESW(tp, l_close))(tp, FNONBLOCK, curproc);
-		s = spltty();
-		CLR(tp->t_state, TS_BUSY | TS_FLUSH);
-		ttyclose(tp);
-		splx(s);
-		ttyfree(tp);
+		ttydetach(tp);
 		sc->sc_tty = NULL;
 	}
 
@@ -1263,7 +1258,8 @@ sysctl_ucominit(void)
 
 	if (ucoms == NULL || ucom_change) {
 		free(ucoms, M_SYSCTL, ucomslen);
-		ucomslen = ucom_cd.cd_ndevs * sizeof(name);
+		/* +1 entry so the allocation is never zero-sized */
+		ucomslen = (ucom_cd.cd_ndevs + 1) * sizeof(name);
 		ucoms = malloc(ucomslen, M_SYSCTL, M_WAITOK | M_ZERO);
 		for (unit = 0; unit < ucom_cd.cd_ndevs; unit++) {
 			sc = ucom_cd.cd_devs[unit];

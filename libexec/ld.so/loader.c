@@ -1,4 +1,4 @@
-/*	$OpenBSD: loader.c,v 1.223 2024/01/22 02:08:31 deraadt Exp $ */
+/*	$OpenBSD: loader.c,v 1.230 2026/11/19 17:09:48 brynet Exp $ */
 
 /*
  * Copyright (c) 1998 Per Fogelstrom, Opsycon AB
@@ -32,6 +32,7 @@
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/exec.h>
+#include <sys/stat.h>
 #ifdef __i386__
 # include <machine/vmparam.h>
 #endif
@@ -64,18 +65,17 @@ static inline void reprotect_if_textrel(elf_object_t *_object);
 static void _dl_rreloc(elf_object_t *_object);
 
 int _dl_pagesz __relro = 4096;
+char *_dl_execpath __relro = NULL;
 int _dl_bindnow __relro = 0;
 int _dl_debug __relro = 0;
 int _dl_trust __relro = 0;
+int _dl_unreadable __relro = 0;
 char **_dl_libpath __relro = NULL;
 const char **_dl_argv __relro = NULL;
 int _dl_argc __relro = 0;
 const char *_dl_libcname;
 
 char *_dl_preload __boot_data = NULL;
-char *_dl_tracefmt1 __boot_data = NULL;
-char *_dl_tracefmt2 __boot_data = NULL;
-char *_dl_traceprog __boot_data = NULL;
 void *_dl_exec_hint __boot_data = NULL;
 
 char **environ = NULL;
@@ -275,7 +275,8 @@ _dl_setup_env(const char *argv0, char **envp)
 	 * Don't allow someone to change the search paths if he runs
 	 * a suid program without credentials high enough.
 	 */
-	_dl_trust = !_dl_issetugid();
+	if (_dl_issetugid() == 0 && _dl_unreadable == 0)
+		_dl_trust = 1;
 	if (!_dl_trust) {	/* Zap paths if s[ug]id... */
 		_dl_unsetenv("LD_DEBUG", envp);
 		_dl_unsetenv("LD_LIBRARY_PATH", envp);
@@ -285,18 +286,21 @@ _dl_setup_env(const char *argv0, char **envp)
 		/*
 		 * Get paths to various things we are going to use.
 		 */
+#ifdef DL_DEBUG
 		_dl_debug = _dl_getenv("LD_DEBUG", envp) != NULL;
+#endif
 		_dl_libpath = _dl_split_path(_dl_getenv("LD_LIBRARY_PATH",
 		    envp));
 		_dl_preload = _dl_getenv("LD_PRELOAD", envp);
 		_dl_bindnow = _dl_getenv("LD_BIND_NOW", envp) != NULL;
 	}
 
-	/* these are usable even in setugid processes */
-	_dl_traceld = _dl_getenv("LD_TRACE_LOADED_OBJECTS", envp) != NULL;
-	_dl_tracefmt1 = _dl_getenv("LD_TRACE_LOADED_OBJECTS_FMT1", envp);
-	_dl_tracefmt2 = _dl_getenv("LD_TRACE_LOADED_OBJECTS_FMT2", envp);
-	_dl_traceprog = _dl_getenv("LD_TRACE_LOADED_OBJECTS_PROGNAME", envp);
+	/*
+	 * these are usable even in setugid processes, however if the
+	 * binary is unreadable, we want to avoid address information leaks.
+	 */
+	if (_dl_unreadable == 0)
+		_dl_traceld = _dl_getenv("LD_TRACE_LOADED_OBJECTS", envp) != NULL;
 
 	environ = envp;
 
@@ -517,25 +521,48 @@ _dl_boot(const char **argv, char **envp, const long dyn_loff, long *dl_data)
 	struct r_debug *debug_map;
 	struct load_list *next_load, *load_list = NULL;
 	Elf_Dyn *dynp;
-	Elf_Phdr *phdp;
+	Elf_Phdr *phdp, *ptls = NULL;
 	Elf_Ehdr *ehdr;
 	char *us = NULL;
 	unsigned int loop;
-	int failed;
+	int failed, align;
 	struct dep_node *n;
 	Elf_Addr minva, maxva, exe_loff, exec_end, cur_exec_end;
 	Elf_Addr relro_addr = 0, relro_size = 0;
-	Elf_Phdr *ptls = NULL;
-	int align;
+	AuxInfo		*auxstack;
 
 	if (dl_data[AUX_pagesz] != 0)
 		_dl_pagesz = dl_data[AUX_pagesz];
 	_dl_malloc_init();
 
+	/*
+	 * dl_data[] index 0 points at the on-stack auxinfo.  Indexes
+	 * 1 to 9 are a copy of the on-stack AUX_* values up to AUX_entry.
+	 * Scan for additional interesting values.
+	 */
+	for (auxstack = (AuxInfo *)dl_data[0]; auxstack->au_id != AUX_null;
+	    auxstack++) {
+		if (auxstack->au_id == AUX_openbsd_execpath &&
+		    auxstack->au_v && _dl_execpath == NULL) {
+			/*
+			 * Allocate new memory to avoid ld.so pointing at
+			 * a string on the stack which could be damaged
+			 * before later use.
+			 */
+			_dl_execpath = _dl_strdup((char *)auxstack->au_v);
+		} else if (auxstack->au_id == AUX_openbsd_execmode &&
+		    (auxstack->au_v & S_IRUSR) == 0) {
+			_dl_unreadable = 1;	/* executable not readable */
+		}
+	}
+
 	_dl_argv = argv;
 	while (_dl_argv[_dl_argc] != NULL)
 		_dl_argc++;
 	_dl_setup_env(argv[0], envp);
+
+	if (_dl_traceld)
+		_dl_pledge("stdio rpath", NULL);
 
 	/*
 	 * Make read-only the GOT and PLT and variables initialized
@@ -734,11 +761,10 @@ _dl_boot(const char **argv, char **envp, const long dyn_loff, long *dl_data)
 	if (!_dl_traceld)
 		failed = _dl_rtld(_dl_objects);
 
-	if (_dl_debug || _dl_traceld) {
-		if (_dl_traceld)
-			_dl_pledge("stdio rpath", NULL);
+	if (_dl_traceld)
+		_dl_pledge("stdio", NULL);
+	if (_dl_debug || _dl_traceld)
 		_dl_show_objects(NULL);
-	}
 
 	DL_DEB(("dynamic loading done, %s.\n",
 	    (failed == 0) ? "success":"failed"));
@@ -1105,7 +1131,12 @@ _dl_apply_immutable(elf_object_t *object)
 	struct addr_range *m, *im;
 	int i, j, imut, in, out;
 
-	if (object->obj_type != OBJTYPE_LIB)
+	/* kernel and ld.so bootstrap handle these objects */
+	if (object->obj_type == OBJTYPE_LDR || object->obj_type == OBJTYPE_EXE)
+		return;
+
+	/* dlopen() without RTLD_NODELETE cannot be locked */
+	if (object->obj_type == OBJTYPE_DLO && object->nodelete == 0)
 		return;
 
 	for (imut = 0; imut < object->imut.count; imut++) {

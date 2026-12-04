@@ -1,4 +1,4 @@
-/* $OpenBSD: ssh.c,v 1.633 2026/06/14 03:59:34 djm Exp $ */
+/* $OpenBSD: ssh.c,v 1.651 2026/11/29 05:26:03 djm Exp $ */
 /*
  * Author: Tatu Ylonen <ylo@cs.hut.fi>
  * Copyright (c) 1995 Tatu Ylonen <ylo@cs.hut.fi>, Espoo, Finland
@@ -156,7 +156,7 @@ static void
 usage(void)
 {
 	fprintf(stderr,
-"usage: ssh [-46AaCfGgKkMNnqsTtVvXxYy] [-B bind_interface] [-b bind_address]\n"
+"usage: ssh [-46AaCfGgKkMNnqsTtVvXxYyZ] [-B bind_interface] [-b bind_address]\n"
 "           [-c cipher_spec] [-D [bind_address:]port] [-E log_file]\n"
 "           [-e escape_char] [-F configfile] [-I pkcs11] [-i identity_file]\n"
 "           [-J destination] [-L address] [-l login_name] [-m mac_spec]\n"
@@ -255,7 +255,12 @@ resolve_host(const char *name, int port, int logerr, char *cname, size_t clen)
 		return NULL;
 	}
 	if (cname != NULL && res->ai_canonname != NULL) {
-		if (!valid_domain(res->ai_canonname, 0, &errstr)) {
+		/*
+		 * Force the name returned by the resolver to lowercase before
+		 * it is matched against CanonicalizePermittedCNAMEs, so that
+		 * case in the answer (e.g. DNS0x20) cannot slip past a pattern.
+		 */
+		if (!valid_domain(res->ai_canonname, 1, &errstr)) {
 			error("ignoring bad CNAME \"%s\" for host \"%s\": %s",
 			    res->ai_canonname, name, errstr);
 		} else if (strlcpy(cname, res->ai_canonname, clen) >= clen) {
@@ -380,14 +385,18 @@ check_follow_cname(int direct, char **namep, const char *cname)
 	debug3_f("check \"%s\" CNAME \"%s\"", *namep, cname);
 	for (i = 0; i < options.num_permitted_cnames; i++) {
 		rule = options.permitted_cnames + i;
+		/*
+		 * The CNAME comes from the resolver and may be in any case
+		 * (e.g. DNS0x20); match it lowercased so that a negated
+		 * target pattern cannot be evaded by capitalisation.
+		 */
 		if (match_pattern_list(*namep, rule->source_list, 1) != 1 ||
-		    match_pattern_list(cname, rule->target_list, 1) != 1)
+		    match_hostname(cname, rule->target_list) != 1)
 			continue;
 		verbose("Canonicalized DNS aliased hostname "
 		    "\"%s\" => \"%s\"", *namep, cname);
 		free(*namep);
 		*namep = xstrdup(cname);
-		lowercase(*namep);
 		return 1;
 	}
 	return 0;
@@ -601,24 +610,34 @@ set_addrinfo_port(struct addrinfo *addrs, int port)
 	}
 }
 
+/* Optionally set the SSH_AUTHSOCKET_ENV_NAME variable from IdentityAgent */
 static void
-ssh_conn_info_free(struct ssh_conn_info *cinfo)
+set_identity_agent(void)
 {
-	if (cinfo == NULL)
+	const char *cp, *p;
+
+	if (options.identity_agent == NULL ||
+	    strcmp(options.identity_agent, SSH_AUTHSOCKET_ENV_NAME) == 0)
 		return;
-	free(cinfo->conn_hash_hex);
-	free(cinfo->shorthost);
-	free(cinfo->uidstr);
-	free(cinfo->keyalias);
-	free(cinfo->thishost);
-	free(cinfo->host_arg);
-	free(cinfo->portstr);
-	free(cinfo->remhost);
-	free(cinfo->remuser);
-	free(cinfo->homedir);
-	free(cinfo->locuser);
-	free(cinfo->jmphost);
-	free(cinfo);
+	if (strcmp(options.identity_agent, "none") == 0) {
+		unsetenv(SSH_AUTHSOCKET_ENV_NAME);
+		return;
+	}
+	cp = options.identity_agent;
+	/* legacy (limited) format */
+	if (cp[0] == '$' && cp[1] != '{') {
+		if (!valid_env_name(cp + 1)) {
+			fatal("Invalid IdentityAgent "
+			    "environment variable name %s", cp);
+		}
+		if ((p = getenv(cp + 1)) == NULL)
+			unsetenv(SSH_AUTHSOCKET_ENV_NAME);
+		else
+			setenv(SSH_AUTHSOCKET_ENV_NAME, p, 1);
+	} else {
+		/* identity_agent specifies a path directly */
+		setenv(SSH_AUTHSOCKET_ENV_NAME, cp, 1);
+	}
 }
 
 /*
@@ -629,7 +648,7 @@ main(int ac, char **av)
 {
 	struct ssh *ssh = NULL;
 	int i, r, opt, exit_status, use_syslog, direct, timeout_ms;
-	int was_addr, config_test = 0, opt_terminated = 0, want_final_pass = 0;
+	int was_addr, config_test = 0, dump_pubkeys = 0, opt_terminated = 0, want_final_pass = 0;
 	int user_on_commandline = 0, user_was_default = 0, user_expanded = 0;
 	char *p, *cp, *line, *argv0, *logfile, *args;
 	char cname[NI_MAXHOST], thishost[NI_MAXHOST];
@@ -698,8 +717,9 @@ main(int ac, char **av)
 	argv0 = av[0];
 
  again:
-	while ((opt = getopt(ac, av, "1246ab:c:e:fgi:kl:m:no:p:qstvx"
-	    "AB:CD:E:F:GI:J:KL:MNO:P:Q:R:S:TVw:W:XYy")) != -1) { /* HUZdhjruz */
+	/* remaining: HUdhjruz */
+	while ((opt = getopt(ac, av, "1246ACGKMNTVXYZafgknqstvxy"
+	    "B:D:E:F:I:J:L:O:P:Q:R:S:W:b:c:e:i:l:m:o:p:w:")) != -1) {
 		switch (opt) {
 		case '1':
 			fatal("SSH protocol v.1 is no longer supported");
@@ -738,6 +758,9 @@ main(int ac, char **av)
 		case 'Y':
 			options.forward_x11 = 1;
 			options.forward_x11_trusted = 1;
+			break;
+		case 'Z':
+			dump_pubkeys = 1;
 			break;
 		case 'g':
 			options.fwd_opts.gateway_ports = 1;
@@ -805,6 +828,8 @@ main(int ac, char **av)
 				cp = sshkey_alg_list(0, 1, 1, '\n');
 			else if (strcmp(optarg, "protocol-version") == 0)
 				cp = xstrdup("2");
+			else if (strcasecmp(optarg, "addressfamily") == 0)
+				cp = supported_address_family();
 			else if (strcmp(optarg, "compression") == 0) {
 				cp = xstrdup(compression_alg_list(0));
 				len = strlen(cp);
@@ -813,13 +838,16 @@ main(int ac, char **av)
 						cp[n] = '\n';
 			} else if (strcmp(optarg, "help") == 0) {
 				cp = xstrdup(
+				    "addressfamily\n"
 				    "cipher\ncipher-auth\ncompression\nkex\n"
 				    "key\nkey-cert\nkey-plain\nkey-sig\nmac\n"
 				    "protocol-version\nsig");
 			}
 			if (cp == NULL)
 				fatal("Unsupported query \"%s\"", optarg);
-			printf("%s\n", cp);
+			printf("%s", cp);
+			if ((len = strlen(cp)) == 0 || cp[len-1] != '\n')
+				printf("\n");
 			free(cp);
 			exit(0);
 			break;
@@ -1410,8 +1438,7 @@ main(int ac, char **av)
 	cinfo->remhost = xstrdup(host);
 	cinfo->homedir = xstrdup(pw->pw_dir);
 	cinfo->locuser = xstrdup(pw->pw_name);
-	cinfo->jmphost = xstrdup(options.jump_host == NULL ?
-	    "" : options.jump_host);
+	cinfo->jmphost = ssh_jump_spec(&options);
 
 	/*
 	 * If the user was specified via a configuration directive then attempt
@@ -1624,9 +1651,32 @@ main(int ac, char **av)
 		}
 	}
 
+	/*
+	 * Apply channels timeouts, if set. NB. this must happen before
+	 * muxclient() as a mux proxy client (-O proxy) returns from it and
+	 * skips connection setup, but still manages its own channels.
+	 */
+	channel_clear_timeouts(ssh);
+	for (j = 0; j < options.num_channel_timeouts; j++) {
+		double timeout;
+
+		debug3("applying channel timeout %s",
+		    options.channel_timeouts[j]);
+		if (parse_pattern_interval(options.channel_timeouts[j],
+		    &cp, &timeout) != 0) {
+			fatal_f("internal error: bad timeout %s",
+			    options.channel_timeouts[j]);
+		}
+		channel_add_timeout(ssh, cp, timeout);
+		free(cp);
+	}
+	channel_set_tcp_keepalives(ssh,
+	    options.tcp_keep_alive == SSH_KEEPALIVES_ALL);
+
 	if (muxclient_command != 0 && options.control_path == NULL)
 		fatal("No ControlPath specified for \"-O\" command");
-	if (options.control_path != NULL) {
+	/* NB. -Z only lists keys; it must not start a session via a master */
+	if (options.control_path != NULL && !dump_pubkeys) {
 		int sock;
 		if ((sock = muxclient(options.control_path)) >= 0) {
 			if (ssh_packet_set_connection(ssh, sock, sock) == NULL)
@@ -1634,6 +1684,15 @@ main(int ac, char **av)
 			ssh_packet_set_mux(ssh);
 			goto skip_connect;
 		}
+	}
+
+	/* load options.identity_files */
+	load_public_identity_files(cinfo);
+
+	if (dump_pubkeys) {
+		set_identity_agent();
+		pubkey_dump(ssh);
+		exit(0);
 	}
 
 	/*
@@ -1652,26 +1711,19 @@ main(int ac, char **av)
 	else
 		timeout_ms = options.connection_timeout * 1000;
 
-	/* Apply channels timeouts, if set */
-	channel_clear_timeouts(ssh);
-	for (j = 0; j < options.num_channel_timeouts; j++) {
-		debug3("applying channel timeout %s",
-		    options.channel_timeouts[j]);
-		if (parse_pattern_interval(options.channel_timeouts[j],
-		    &cp, &i) != 0) {
-			fatal_f("internal error: bad timeout %s",
-			    options.channel_timeouts[j]);
-		}
-		channel_add_timeout(ssh, cp, i);
-		free(cp);
-	}
-
 	/* Open a connection to the remote host. */
 	if (ssh_connect(ssh, host, options.host_arg, addrs, &hostaddr,
 	    options.port, options.connection_attempts,
 	    &timeout_ms, options.tcp_keep_alive) != 0)
 		exit(255);
 
+	/*
+	 * IdentityAgent applies to this connection only, so don't touch the
+	 * environment until after any ProxyCommand/ProxyJump has been
+	 * started: the proxy (e.g. a ssh to a jump host) must not inherit
+	 * the destination's agent.
+	 */
+	set_identity_agent();
 
 	ssh_packet_set_timeout(ssh, options.server_alive_interval,
 	    options.server_alive_count_max);
@@ -1730,33 +1782,6 @@ main(int ac, char **av)
 		}
 	}
 
-	/* load options.identity_files */
-	load_public_identity_files(cinfo);
-
-	/* optionally set the SSH_AUTHSOCKET_ENV_NAME variable */
-	if (options.identity_agent &&
-	    strcmp(options.identity_agent, SSH_AUTHSOCKET_ENV_NAME) != 0) {
-		if (strcmp(options.identity_agent, "none") == 0) {
-			unsetenv(SSH_AUTHSOCKET_ENV_NAME);
-		} else {
-			cp = options.identity_agent;
-			/* legacy (limited) format */
-			if (cp[0] == '$' && cp[1] != '{') {
-				if (!valid_env_name(cp + 1)) {
-					fatal("Invalid IdentityAgent "
-					    "environment variable name %s", cp);
-				}
-				if ((p = getenv(cp + 1)) == NULL)
-					unsetenv(SSH_AUTHSOCKET_ENV_NAME);
-				else
-					setenv(SSH_AUTHSOCKET_ENV_NAME, p, 1);
-			} else {
-				/* identity_agent specifies a path directly */
-				setenv(SSH_AUTHSOCKET_ENV_NAME, cp, 1);
-			}
-		}
-	}
-
 	if (options.forward_agent && options.forward_agent_sock_path != NULL) {
 		cp = options.forward_agent_sock_path;
 		if (cp[0] == '$') {
@@ -1781,8 +1806,8 @@ main(int ac, char **av)
 	ssh_signal(SIGCHLD, main_sigchld_handler);
 
 	/* Log into the remote system.  Never returns if the login fails. */
-	ssh_login(ssh, &sensitive_data, host, (struct sockaddr *)&hostaddr,
-	    options.port, pw, timeout_ms, cinfo);
+	ssh_login(ssh, &sensitive_data, host, &hostaddr, options.port,
+	    pw, timeout_ms, cinfo);
 
 	/* We no longer need the private host keys.  Clear them now. */
 	if (sensitive_data.nkeys != 0) {
@@ -1837,6 +1862,7 @@ control_persist_detach(void)
 	pid_t pid;
 
 	debug_f("backgrounding master process");
+	ssh_proxy_command_forget();
 
 	/*
 	 * master (current process) into the background, and make the
@@ -1901,13 +1927,23 @@ forwarding_success(void)
 	}
 }
 
+struct rfwd_confirm_ctx {
+	int fid;
+};
+
 /* Callback for remote forward global requests */
 static void
 ssh_confirm_remote_forward(struct ssh *ssh, int type, uint32_t seq, void *ctxt)
 {
-	struct Forward *rfwd = (struct Forward *)ctxt;
+	struct rfwd_confirm_ctx *rctx = (struct rfwd_confirm_ctx *)ctxt;
+	struct Forward *rfwd;
 	u_int port;
 	int r;
+
+	if (rctx->fid < 0 || rctx->fid >= options.num_remote_forwards)
+		fatal_f("invalid forwarding ID %d", rctx->fid);
+	rfwd = &options.remote_forwards[rctx->fid];
+	freezero(rctx, sizeof(*rctx));
 
 	/* XXX verbose() on failure? */
 	debug("remote forward %s for: listen %s%s%d, connect %s:%d",
@@ -2086,6 +2122,8 @@ ssh_init_forwarding(struct ssh *ssh, char **ifname)
 
 	/* Initiate remote TCP/IP port forwardings. */
 	for (i = 0; i < options.num_remote_forwards; i++) {
+		struct rfwd_confirm_ctx *rctx;
+
 		debug("Remote connections from %.200s:%d forwarded to "
 		    "local address %.200s:%d",
 		    (options.remote_forwards[i].listen_path != NULL) ?
@@ -2100,9 +2138,10 @@ ssh_init_forwarding(struct ssh *ssh, char **ifname)
 		if ((options.remote_forwards[i].handle =
 		    channel_request_remote_forwarding(ssh,
 		    &options.remote_forwards[i])) >= 0) {
+			rctx = xcalloc(1, sizeof(*rctx));
+			rctx->fid = i;
 			client_register_global_confirm(
-			    ssh_confirm_remote_forward,
-			    &options.remote_forwards[i]);
+			    ssh_confirm_remote_forward, rctx);
 			forward_confirms_pending++;
 		} else if (options.exit_on_forward_failure)
 			fatal("Could not request remote forwarding.");
@@ -2169,7 +2208,7 @@ ssh_session2_setup(struct ssh *ssh, int id, int success, void *arg)
 
 	check_agent_present();
 	if (options.forward_agent)
-		client_channel_reqest_agent_forwarding(ssh, id);
+		client_channel_request_agent_forwarding(ssh, id);
 
 	if ((term = lookup_env_in_list("TERM", options.setenv,
 	    options.num_setenv)) == NULL || *term == '\0')
@@ -2339,7 +2378,7 @@ load_public_identity_files(const struct ssh_conn_info *cinfo)
 #ifdef ENABLE_PKCS11
 	struct sshkey **keys = NULL;
 	char **comments = NULL;
-	int nkeys;
+	int nkeys, r;
 #endif /* PKCS11 */
 
 	n_ids = n_certs = 0;
@@ -2360,6 +2399,15 @@ load_public_identity_files(const struct ssh_conn_info *cinfo)
 	    &keys, &comments)) > 0) {
 		for (i = 0; i < nkeys; i++) {
 			if (n_ids >= SSH_MAX_IDENTITY_FILES) {
+				sshkey_free(keys[i]);
+				free(comments[i]);
+				continue;
+			}
+			/* Check RSA keys size and discard if undersized */
+			if ((r = sshkey_check_rsa_length(keys[i],
+			    options.required_rsa_size)) != 0) {
+				debug_fr(r, "ignoring %s PKCS#11 key \"%s\"",
+				    sshkey_ssh_name(keys[i]), comments[i]);
 				sshkey_free(keys[i]);
 				free(comments[i]);
 				continue;
@@ -2476,7 +2524,10 @@ main_sigchld_handler(int sig)
 	int status;
 
 	while ((pid = waitpid(-1, &status, WNOHANG)) > 0 ||
-	    (pid == -1 && errno == EINTR))
-		;
+	    (pid == -1 && errno == EINTR)) {
+		/* Once reaped, the ProxyCommand's pid may be reused. */
+		if (pid > 0)
+			ssh_proxy_command_reaped(pid);
+	}
 	errno = save_errno;
 }

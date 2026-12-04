@@ -1,4 +1,4 @@
-/*	$OpenBSD: ofw_misc.h,v 1.31 2023/09/21 20:26:17 kettenis Exp $	*/
+/*	$OpenBSD: ofw_misc.h,v 1.33 2026/11/06 01:39:54 kettenis Exp $	*/
 /*
  * Copyright (c) 2017-2021 Mark Kettenis
  *
@@ -48,6 +48,8 @@ struct ifnet *if_bynode(int);
 struct ifnet *if_byphandle(uint32_t);
 
 /* PHY support */
+
+#define MAX_PHY_CELLS	6
 
 #define PHY_NONE	0
 #define PHY_TYPE_SATA	1
@@ -271,6 +273,7 @@ struct iommu_device {
 	int	id_node;
 	void	*id_cookie;
 	bus_dma_tag_t (*id_map)(void *, uint32_t *, bus_dma_tag_t);
+	bus_dma_tag_t (*id_mirror)(void *, uint32_t *, bus_dma_tag_t);
 	void (*id_reserve)(void *, uint32_t *, bus_addr_t, bus_size_t);
 
 	LIST_ENTRY(iommu_device) id_list;
@@ -281,10 +284,13 @@ void	iommu_device_register(struct iommu_device *);
 int	iommu_device_lookup(int, uint32_t *, uint32_t *);
 int	iommu_device_lookup_pci(int, uint32_t, uint32_t *, uint32_t *);
 bus_dma_tag_t iommu_device_map(int, bus_dma_tag_t);
+bus_dma_tag_t iommu_device_mirror_idx(int, bus_dma_tag_t, int);
 bus_dma_tag_t iommu_device_map_pci(int, uint32_t, bus_dma_tag_t);
 void	iommu_reserve_region_pci(int, uint32_t, bus_addr_t, bus_size_t);
 
 /* Mailbox support */
+
+#define MAX_MBOX_CELLS	4
 
 struct mbox_client {
 	void	(*mc_rx_callback)(void *);
@@ -316,6 +322,8 @@ int	mbox_send(struct mbox_channel *, const void *, size_t);
 int	mbox_recv(struct mbox_channel *, void *, size_t);
 
 /* hwlock support */
+
+#define MAX_HWLOCK_CELLS	2
 
 struct hwlock_device {
 	int	hd_node;

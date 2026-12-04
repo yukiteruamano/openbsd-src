@@ -1,4 +1,4 @@
-.\"	$OpenBSD: relayd.conf.5,v 1.218 2026/05/19 05:06:41 rsadowski Exp $
+.\"	$OpenBSD: relayd.conf.5,v 1.228 2026/11/22 19:10:11 rsadowski Exp $
 .\"
 .\" Copyright (c) 2006 - 2016 Reyk Floeter <reyk@openbsd.org>
 .\" Copyright (c) 2006, 2007 Pierre-Yves Ritschard <pyr@openbsd.org>
@@ -15,7 +15,7 @@
 .\" ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 .\" OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 .\"
-.Dd $Mdocdate: May 19 2026 $
+.Dd $Mdocdate: November 22 2026 $
 .Dt RELAYD.CONF 5
 .Os
 .Sh NAME
@@ -165,6 +165,30 @@ or
 When using relays, log all TCP connections.
 Optionally log only
 .Ic connection errors .
+.It Xo
+.Ic log level
+.Pq Ic warn Ns | Ns Ic info Ns | Ns Ic debug
+.Xc
+Set the log level.
+.Ic warn
+logs only warnings and errors,
+.Ic info
+also logs informational messages and is the default,
+and
+.Ic debug
+also logs debug messages, equivalent to starting
+.Xr relayd 8
+with
+.Fl v .
+The deprecated keywords
+.Ic brief
+and
+.Ic verbose
+are mapped to
+.Ic info
+and
+.Ic debug ,
+respectively.
 .It Ic prefork Ar number
 When using relays, run the specified number of processes to handle
 relayed connections.
@@ -354,16 +378,18 @@ milliseconds.
 .Ic check send
 .Ar data
 .Ic expect
-.Ar pattern
+.Ar response
 .Op Ic tls
 .Xc
 For each host in the table, a TCP connection is established on the
 port specified, then
 .Ar data
 is sent.
-Incoming data is then read and is expected to match against
-.Ar pattern
-using shell globbing rules.
+Incoming data is then read and is expected to match the
+.Ar response
+using shell-style
+.Xr glob 7
+pattern matching.
 If
 .Ar data
 is an empty string or
@@ -514,8 +540,6 @@ If the
 option is not specified, the first port from the
 .Ic listen on
 directive will be used.
-This directive can be specified twice \(en the second entry will be used
-as the backup table if all hosts in the main table are down.
 At least one entry for the main table is mandatory.
 .It Xo
 .Ic listen on Ar address
@@ -531,7 +555,7 @@ and a
 to listen on.
 .Xr pf 4
 will redirect incoming connections for the specified target to the
-hosts in the main or backup table.
+hosts in the main table.
 The
 .Ar port
 argument can optionally specify a port range instead of a single port;
@@ -691,9 +715,7 @@ Like the previous directive, but connect to a host from the specified
 table; see the
 .Sx Tables
 section above for information about table options.
-This directive can be specified multiple times \(en subsequent entries
-will be used as the backup table if all hosts in the previous table
-are down.
+This directive can be specified multiple times.
 At least one entry for the main table is mandatory.
 As above, use the
 .Ic with tls
@@ -708,10 +730,6 @@ When redirecting connections with a divert-to rule in
 to a relay listening on localhost, this directive will
 look up the real destination address of the intended target host,
 allowing the relay to be run as a transparent proxy.
-If an additional
-.Ic forward to
-directive to a specified address or table is present,
-it will be used as a backup if the lookup failed.
 As above, use the
 .Ic with tls
 directive to enable client-side TLS mode when connecting to the remote host.
@@ -970,14 +988,15 @@ The
 .Ic ca key
 option is specified.
 .El
-.It Ic ciphers Ar string
-Set the string defining the TLS cipher suite.
+.It Cm ciphers Ar cipherstr
+Define the list of ciphers that may be used for TLS sessions.
+Refer to the
+.Xr tls_config_set_ciphers 3
+manpage for the format of
+.Ar cipherstr .
 If not specified, the default value
-.Ql HIGH:!aNULL
-will be used (strong crypto cipher suites without anonymous DH).
-See the CIPHERS section of
-.Xr openssl 1
-for information about TLS cipher suites and preference lists.
+.Ql secure
+will be used.
 .It Ic client ca Ar path
 Require TLS client certificates that can be verified against the CA
 certificates in the specified file.
@@ -1003,12 +1022,15 @@ In
 .Ic legacy
 mode, a 1024 bit ephemeral key is used.
 If
-.Ic params
-is omitted,
-.Ic auto
+.Ic edh
+is given without
+.Ic params ,
+.Dq auto
 is used.
 The default is
-.Ic no edh .
+.Ic no edh
+and is equivalent to
+.Ic edh params none .
 .It Ic keypair Ar name
 .It Ic keypair Ar name Op Ic cert Ar "path"
 .It Ic keypair Ar name Op Ic key Ar "path"
@@ -1144,6 +1166,15 @@ The connection is passed;
 will continue to process the relay session normally.
 .El
 .Pp
+If the action is directly followed by the
+.Ic log
+keyword, the decision of a
+.Ic pass
+or
+.Ic block
+rule is logged for every request or response
+for which it is the deciding rule.
+.Pp
 These filter parameters can be used in the rules:
 .Bl -tag -width Ds
 .It Ic request No or Ic response
@@ -1208,8 +1239,9 @@ Add a "sticky" tag to connections matching this filter rule.
 Tags can be used to filter the connection by further rules using the
 .Ic tagged
 option.
-Only one tag is assigned per connection;
-the tag will be replaced if the connection is already tagged.
+Only one tag is assigned per connection.
+The tag will be replaced if the connection is already tagged.
+It is kept for later requests on a persistent connection.
 .It Ic tagged Ar string
 Match the connection if it is already tagged with a given tag by a
 previous rule.
@@ -1260,9 +1292,9 @@ or
 .Ic VERSION-CONTROL .
 .It Xo
 .Ar type option
-.Oo Oo Ic digest Oc
+.Oo Oo Ar matching Oc Oo Ic digest Oc
 .Pq Ar key Ns | Ns Ic file Ar path
-.Oo Ic value Ar value Oc Oc
+.Oo Ic value Oo Ar matching Oc Ar value Oc Oc
 .Xc
 Match a specified HTTP header entity and an optional
 .Ic key
@@ -1292,6 +1324,14 @@ Lines will be stripped at the first whitespace or newline character
 and any empty lines or lines beginning with a hash mark
 .Pq Ql #
 will be ignored.
+A
+.Ar matching
+keyword before
+.Ic file
+applies to every key read from it, for example:
+.Bd -literal -offset indent
+block request header glob ignorecase file "/etc/relayd.badheaders"
+.Ed
 .Pp
 If the
 .Ic digest
@@ -1312,16 +1352,54 @@ $ echo -n "example.com/path/?args" | sha1
 .Bq Ar type
 may be one of:
 .Bl -tag -width Ds
-.It Ic cookie Ar option Oo Ar key Oo Ic value Ar value Oc Oc
+.It Xo Ic cookie Ar option
+.Oo Oo Ar matching Oc Ar key
+.Oo Ic value Oo Ar matching Oc Ar value Oc Oc
+.Xc
 Look up the entity as a value in the Cookie header.
 This type is only available with the direction
-.Ic request .
-.It Ic header Ar option Oo Ar key Oo Ic value Ar value Oc Oc
+.Ic request ,
+for example:
+.Bd -literal -offset indent
+# Block requests carrying an admin session cookie
+block request quick cookie "session" value pattern "^admin_"
+
+# Only accept two-letter language cookies
+pass  request cookie "lang" value pattern "^%a%a$"
+.Ed
+.It Xo Ic header Ar option
+.Oo Oo Ar matching Oc Ar key
+.Oo Ic value Oo Ar matching Oc Ar value Oc Oc
+.Xc
 Look up the entity in the application protocol headers, like HTTP
 headers in
 .Ic http
-mode.
-.It Ic path Ar option Oo Ar key Oo Ic value Ar value Oc Oc
+mode,
+for example:
+.Bd -literal -offset indent
+# Block crawlers whose User-Agent contains a "bot" word
+# ([Bb]ot at the end of a word, using a frontier pattern)
+block request quick header "User-Agent" \e
+    value pattern "[Bb]ot%f[^%a]"
+
+# Require JSON requests on the API
+pass  request header "Content-Type" \e
+    value glob ignorecase "application/json*"
+
+# Strip any custom debug header
+pass request header remove glob ignorecase "X-Debug-*"
+.Ed
+.Pp
+.Ic glob
+on a header name is treated as
+.Ic glob ignorecase ,
+as header names are case-insensitive (RFC 9110).
+.Ic pattern
+stays case-sensitive.
+.It Xo Ic path Ar option
+.Oo Oo Ar matching Oc Ar key
+.Oo Ic value Oo Ar matching Oc Ar value Oc Oc
+.Xc
 Look up the entity as a value in the URL path when using the
 .Ic http
 protocol.
@@ -1334,7 +1412,17 @@ and query and the value will match the complete query,
 for example:
 .Bd -literal -offset indent
 block path "/index.html"
+block path pattern "^/index%.html$"
 block path "/cgi-bin/t.cgi" value "foo=bar*"
+
+# Block direct access to the admin tree, in any case
+block request quick path glob ignorecase "/admin/*"
+
+# Only versioned API paths (v1, v2, ...)
+pass request path pattern "^/api/v%d+/"
+
+# Match image extensions
+pass request path pattern "%.jpe?g$"
 .Ed
 .It Ic path  strip Ar number
 Strip
@@ -1345,7 +1433,10 @@ when using the
 protocol.
 This type is only available with the direction
 .Ic request .
-.It Ic query Ar option Oo Ar key Oo Ic value Ar value Oc Oc
+.It Xo Ic query Ar option
+.Oo Oo Ar matching Oc Ar key
+.Oo Ic value Oo Ar matching Oc Ar value Oc Oc
+.Xc
 Look up the entity as a query variable in the URL when using the
 .Ic http
 protocol.
@@ -1355,8 +1446,17 @@ for example:
 .Bd -literal -offset indent
 # Will match /cgi-bin/example.pl?foo=bar&ok=yes
 pass request query "foo" value "bar"
+
+# Only allow numeric IDs
+pass request query "id" value pattern "^%d+$"
+
+# Reject requests that carry a debug flag on any query key
+block request quick query glob ignorecase "debug*"
 .Ed
-.It Ic url Ar option Oo Oo Ic digest Oc Ar key Oo Ic value Ar value Oc Oc
+.It Xo Ic url Ar option
+.Oo Oo Ar matching Oc Oo Ic digest Oc Ar key
+.Oo Ic value Oo Ar matching Oc Ar value Oc Oc
+.Xc
 Look up the entity as a URL suffix/prefix expression consisting of a
 canonicalized hostname without port or suffix and a path name or
 prefix when using the
@@ -1367,8 +1467,21 @@ This type is only available with the direction
 for example:
 .Bd -literal -offset indent
 block url "example.com/index.html"
-block url "example.com/test.cgi?val=1"
+block url pattern "^example%.com/index%.html$"
+
+# Any subdomain of example.com, path under /api/
+pass request url pattern "^[%w%-]+%.example%.com/api/"
 .Ed
+.Pp
+The
+.Ar value
+is not used for
+.Ic url
+lookups, so
+.Ic glob
+and
+.Ic glob ignorecase
+may not be given on it.
 .Pp
 .Xr relayd 8
 will match the full URL and different possible suffix/prefix
@@ -1393,6 +1506,96 @@ example.com/1/2/3/
 .Ed
 .El
 .Pp
+An optional
+.Ar matching
+keyword, see
+.Sx Matching options ,
+can appear before any matchable string, for example:
+.Bd -literal -offset indent
+pass request path pattern "^/api/v%d+/" \e
+    value pattern "^id=%d+$"
+
+pass request header "User-Agent" \e
+    value glob ignorecase "*mozilla*"
+.Ed
+.Pp
+Note that macro expansion is disabled on a
+.Ar value
+that uses
+.Ic pattern ,
+because
+.Sq $
+in
+.Xr patterns 7
+is the end-of-string anchor, not a macro prefix.
+Use a plain
+.Ar value
+if macro expansion is required.
+.Pp
+When porting existing rules to
+.Ic pattern ,
+add character classes such as
+.Dq [Uu]ser%-[Aa]gent
+where the previous
+.Xr glob 7
+match was case-insensitive.
+.Pp
+If
+.Ar value
+is omitted, it defaults to
+.Sq *
+and matches any value using
+.Xr glob 7
+rules regardless of which
+.Ar matching
+keyword the key uses.
+.Pp
+For
+.Ic url ,
+a
+.Ar matching
+keyword on the
+.Ar key
+is tested against every candidate form listed above.
+Anchor
+.Xr patterns 7
+expressions carefully.
+When combined with
+.Ic digest ,
+the match applies to the digest string, not to the URL.
+.Pp
+A
+.Ar matching
+keyword on the
+.Ar key
+is most useful with the
+.Ic remove
+and
+.Ic log
+options.
+.Pp
+A single rule may contain at most one clause of each lookup type.
+A second
+.Ic cookie ,
+.Ic header ,
+.Ic path ,
+.Ic query ,
+or
+.Ic url
+clause in the same rule is rejected.
+Use
+.Ic tag
+and
+.Ic tagged
+on separate rules to combine such conditions, for example:
+.Bd -literal -offset indent
+match request header glob ignorecase "X-*" tag "XHDR"
+block request quick tagged "XHDR" header "Host"
+.Ed
+.Pp
+Note that a tag stays on the connection, see
+.Ic tag .
+.Pp
 .Bq Ar option
 may be one of:
 .Bl -tag -width Ds
@@ -1403,6 +1606,18 @@ to a protocol entity with the selected
 .Ar key
 name.
 If it does not exist, it will be created with the new value.
+.Pp
+The
+.Ar key
+and
+.Ar value
+are written rather than matched, so
+.Ic glob
+and
+.Ic glob ignorecase
+may not be given, except on a
+.Ic path
+.Ar key .
 .Pp
 The value string may contain predefined macros that will be expanded
 at runtime:
@@ -1440,6 +1655,20 @@ Log the
 name and the
 .Ar value
 of the entity.
+Without a
+.Ar key
+or
+.Ic file ,
+the
+.Ar key
+is
+.Sq * ,
+so
+.Ic pattern
+may not be given; for
+.Ic cookie
+it only matches with
+.Ic glob .
 .It Ic remove
 Remove the entity with the selected
 .Ar key
@@ -1460,7 +1689,80 @@ may contain predefined macros that will be expanded at runtime,
 as detailed for the
 .Ic append
 directive above.
+.Pp
+As with
+.Ic append ,
+no
+.Ic glob
+keyword may be given, except on a
+.Ic path
+.Ar key .
 .El
+.Ss Matching options
+An optional
+.Ar matching
+keyword before a
+.Ar key
+or
+.Ar value
+string selects how the following string is interpreted.
+It may be one of:
+.Bl -tag -width Ds
+.It Ic pattern
+Treat the following string as a
+.Xr patterns 7
+expression.
+Matching is always case-sensitive.
+.It Ic glob
+Treat the following string as a case-sensitive
+.Xr glob 7
+pattern,
+except for
+.Ic header
+names, see
+.Ic header
+above.
+.It Ic glob Ic ignorecase
+Like
+.Ic glob ,
+but match case-insensitively.
+.El
+.Pp
+Without a keyword, the defaults are:
+.Bl -column "header" "literal, case-insensitive" "value" -offset indent
+.It Em type Ta Em key Ta Em value
+.It Ic cookie Ta literal, case-insensitive Ta Ic glob ignorecase
+.It Ic header Ta literal, case-insensitive Ta Ic glob
+.It Ic path Ta Ic glob Ta Ic glob ignorecase
+.It Ic query Ta Ic glob Ta Ic glob
+.It Ic url Ta literal, case-insensitive Ta not used
+.El
+.Pp
+A
+.Ic header
+key containing
+.Ql * ,
+.Ql \&?
+or
+.Ql \&[
+is matched as
+.Ic glob ignorecase ,
+except when read from a
+.Ic file .
+With the
+.Ic log
+option,
+.Ic url
+keys default to
+.Ic glob ignorecase .
+A
+.Ar matching
+keyword without a
+.Ar key
+is only allowed with
+.Ic file
+or
+.Ic log .
 .Ss Routers
 Routers represent routing table entries in the kernel forwarding
 database, see
@@ -1712,6 +2014,8 @@ router "uplinks" {
 }
 .Ed
 .Sh SEE ALSO
+.Xr glob 7 ,
+.Xr patterns 7 ,
 .Xr ocspcheck 8 ,
 .Xr relayctl 8 ,
 .Xr relayd 8 ,

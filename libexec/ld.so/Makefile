@@ -1,4 +1,4 @@
-#	$OpenBSD: Makefile,v 1.89 2025/05/08 13:57:20 deraadt Exp $
+#	$OpenBSD: Makefile,v 1.92 2026/11/09 18:27:45 deraadt Exp $
 
 SUBDIR=ldconfig ldd
 MAN=	ld.so.1
@@ -38,6 +38,8 @@ syscall+=sendsyslog
 CFLAGS+=-DSTACK_PROTECTOR
 .endif
 
+#CFLAGS+=-DDL_DEBUG	# to enable unsafe LD_DEBUG environment variable
+
 .if (${MACHINE_ARCH} == "i386")
 syscall+=mquery
 SRCS+=	library_mquery.c
@@ -67,6 +69,7 @@ CFLAGS += -fno-builtin
 CFLAGS += -Wall -Werror
 CFLAGS += -I${.CURDIR} -I${.CURDIR}/${MACHINE_CPU} \
 	-D'DEF_WEAK(x)=asm("")' -D'DEF_STRONG(x)=asm("")' \
+	-D'DEF_BUILTIN(x)=asm("")' \
 	-Dstrsep=_dl_strsep -Dstrlcat=_dl_strlcat -Dstrlen=_dl_strlen
 CDIAGFLAGS=
 INSTALL_STRIP=

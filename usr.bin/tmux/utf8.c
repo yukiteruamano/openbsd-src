@@ -1,4 +1,4 @@
-/* $OpenBSD: utf8.c,v 1.71 2026/05/12 09:37:25 nicm Exp $ */
+/* $OpenBSD: utf8.c,v 1.82 2026/11/26 15:18:00 nicm Exp $ */
 
 /*
  * Copyright (c) 2008 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -27,7 +27,7 @@
 #include "tmux.h"
 
 struct utf8_width_item {
-	wchar_t				wc;
+	int				wc;
 	u_int				width;
 	int				allocated;
 
@@ -50,12 +50,8 @@ static struct utf8_width_cache utf8_width_cache =
     RB_INITIALIZER(utf8_width_cache);
 
 static struct utf8_width_item utf8_default_width_cache[] = {
-	{ .wc = 0x0261D, .width = 2 },
-	{ .wc = 0x026F9, .width = 2 },
 	{ .wc = 0x0270A, .width = 2 },
 	{ .wc = 0x0270B, .width = 2 },
-	{ .wc = 0x0270C, .width = 2 },
-	{ .wc = 0x0270D, .width = 2 },
 	{ .wc = 0x1F1E6, .width = 1 },
 	{ .wc = 0x1F1E7, .width = 1 },
 	{ .wc = 0x1F1E8, .width = 1 },
@@ -88,8 +84,6 @@ static struct utf8_width_item utf8_default_width_cache[] = {
 	{ .wc = 0x1F3C4, .width = 2 },
 	{ .wc = 0x1F3C7, .width = 2 },
 	{ .wc = 0x1F3CA, .width = 2 },
-	{ .wc = 0x1F3CB, .width = 2 },
-	{ .wc = 0x1F3CC, .width = 2 },
 	{ .wc = 0x1F3FB, .width = 2 },
 	{ .wc = 0x1F3FC, .width = 2 },
 	{ .wc = 0x1F3FD, .width = 2 },
@@ -112,10 +106,12 @@ static struct utf8_width_item utf8_default_width_cache[] = {
 	{ .wc = 0x1F467, .width = 2 },
 	{ .wc = 0x1F468, .width = 2 },
 	{ .wc = 0x1F469, .width = 2 },
+	{ .wc = 0x1F46A, .width = 2 },
 	{ .wc = 0x1F46B, .width = 2 },
 	{ .wc = 0x1F46C, .width = 2 },
 	{ .wc = 0x1F46D, .width = 2 },
 	{ .wc = 0x1F46E, .width = 2 },
+	{ .wc = 0x1F46F, .width = 2 },
 	{ .wc = 0x1F470, .width = 2 },
 	{ .wc = 0x1F471, .width = 2 },
 	{ .wc = 0x1F472, .width = 2 },
@@ -135,10 +131,7 @@ static struct utf8_width_item utf8_default_width_cache[] = {
 	{ .wc = 0x1F48F, .width = 2 },
 	{ .wc = 0x1F491, .width = 2 },
 	{ .wc = 0x1F4AA, .width = 2 },
-	{ .wc = 0x1F574, .width = 2 },
-	{ .wc = 0x1F575, .width = 2 },
 	{ .wc = 0x1F57A, .width = 2 },
-	{ .wc = 0x1F590, .width = 2 },
 	{ .wc = 0x1F595, .width = 2 },
 	{ .wc = 0x1F596, .width = 2 },
 	{ .wc = 0x1F645, .width = 2 },
@@ -176,6 +169,7 @@ static struct utf8_width_item utf8_default_width_cache[] = {
 	{ .wc = 0x1F937, .width = 2 },
 	{ .wc = 0x1F938, .width = 2 },
 	{ .wc = 0x1F939, .width = 2 },
+	{ .wc = 0x1F93C, .width = 2 },
 	{ .wc = 0x1F93D, .width = 2 },
 	{ .wc = 0x1F93E, .width = 2 },
 	{ .wc = 0x1F977, .width = 2 },
@@ -211,7 +205,9 @@ static struct utf8_width_item utf8_default_width_cache[] = {
 	{ .wc = 0x1FAF5, .width = 2 },
 	{ .wc = 0x1FAF6, .width = 2 },
 	{ .wc = 0x1FAF7, .width = 2 },
-	{ .wc = 0x1FAF8, .width = 2 }
+	{ .wc = 0x1FAF8, .width = 2 },
+	{ .wc = 0x1FAF9, .width = 2 },
+	{ .wc = 0x1FAFA, .width = 2 }
 };
 
 struct utf8_item {
@@ -283,7 +279,7 @@ utf8_item_by_index(u_int index)
 
 /* Find a codepoint in the cache. */
 static struct utf8_width_item *
-utf8_find_in_width_cache(wchar_t wc)
+utf8_find_in_width_cache(int wc)
 {
 	struct utf8_width_item	uw;
 
@@ -293,7 +289,7 @@ utf8_find_in_width_cache(wchar_t wc)
 
 /* Add to width cache. */
 static void
-utf8_insert_width_cache(wchar_t wc, u_int width)
+utf8_insert_width_cache(int wc, u_int width)
 {
 	struct utf8_width_item	*uw, *old;
 
@@ -321,7 +317,8 @@ utf8_add_to_width_cache(const char *s)
 	u_int			 width;
 	const char		*errstr;
 	struct utf8_data	*ud;
-	wchar_t			 wc, wc_start, wc_end;
+	int			 wc, wc_start, wc_end;
+	wchar_t			 tmp;
 	unsigned long long	 n;
 
 	copy = xstrdup(s);
@@ -342,7 +339,7 @@ utf8_add_to_width_cache(const char *s)
 		n = strtoull(copy + 2, &endptr, 16);
 		if (copy[2] == '\0' ||
 		    n == 0 ||
-		    n > WCHAR_MAX ||
+		    n > INT_MAX ||
 		    (errno == ERANGE && n == ULLONG_MAX)) {
 			free(copy);
 			return;
@@ -358,9 +355,9 @@ utf8_add_to_width_cache(const char *s)
 			n = strtoull(endptr + 2, &endptr, 16);
 			if (*endptr != '\0' ||
 			    n == 0 ||
-			    n > WCHAR_MAX ||
+			    n > INT_MAX ||
 			    (errno == ERANGE && n == ULLONG_MAX) ||
-			    (wchar_t)n < wc_start) {
+			    (int)n < wc_start) {
 				free(copy);
 				return;
 			}
@@ -373,8 +370,13 @@ utf8_add_to_width_cache(const char *s)
 			wc_end = wc_start;
 		}
 
-		for (wc = wc_start; wc <= wc_end; wc++)
+		wc = wc_start;
+		for (;;) {
 			utf8_insert_width_cache(wc, width);
+			if (wc == wc_end)
+				break;
+			wc++;
+		}
 	} else {
 		utf8_no_width = 1;
 		ud = utf8_fromcstr(copy);
@@ -384,15 +386,12 @@ utf8_add_to_width_cache(const char *s)
 			free(copy);
 			return;
 		}
-#ifdef HAVE_UTF8PROC
-		if (utf8proc_mbtowc(&wc, ud[0].data, ud[0].size) <= 0) {
-#else
-		if (mbtowc(&wc, ud[0].data, ud[0].size) <= 0) {
-#endif
+		if (mbtowc(&tmp, ud[0].data, ud[0].size) <= 0) {
 			free(ud);
 			free(copy);
 			return;
 		}
+		wc = tmp;
 		free(ud);
 
 		utf8_insert_width_cache(wc, width);
@@ -525,6 +524,23 @@ utf8_build_one(u_char ch)
 	return (UTF8_SET_SIZE(1)|UTF8_SET_WIDTH(1)|ch);
 }
 
+/* Match a single-byte, single-width character. */
+int
+utf8_is_one(utf8_char uc, u_char ch)
+{
+	/* The middle two bytes are unused for a one-byte character. */
+	return ((uc & 0xff0000ff) == utf8_build_one(ch));
+}
+
+/* Get a single-byte, single-width character, or -1. */
+int
+utf8_get_one(utf8_char uc)
+{
+	if (UTF8_GET_SIZE(uc) != 1 || UTF8_GET_WIDTH(uc) != 1)
+		return (-1);
+	return (uc & 0xff);
+}
+
 /* Set a single character. */
 void
 utf8_set(struct utf8_data *ud, u_char ch)
@@ -552,7 +568,7 @@ static enum utf8_state
 utf8_width(struct utf8_data *ud, int *width)
 {
 	struct utf8_width_item	*uw;
-	wchar_t			 wc;
+	int			 wc;
 
 	if (utf8_towc(ud, &wc) != UTF8_DONE)
 		return (UTF8_ERROR);
@@ -579,9 +595,15 @@ utf8_width(struct utf8_data *ud, int *width)
 
 /* Convert UTF-8 character to wide character. */
 enum utf8_state
-utf8_towc(const struct utf8_data *ud, wchar_t *wc)
+utf8_towc(const struct utf8_data *ud, int *wc)
 {
-	switch (mbtowc(wc, ud->data, ud->size)) {
+	wchar_t	tmp;
+	int	n;
+
+	n = mbtowc(&tmp, ud->data, ud->size);
+	if (n > 0)
+		*wc = tmp;
+	switch (n) {
 	case -1:
 		log_debug("UTF-8 %.*s, mbtowc() %d", (int)ud->size, ud->data,
 		    errno);
@@ -594,12 +616,85 @@ utf8_towc(const struct utf8_data *ud, wchar_t *wc)
 	return (UTF8_DONE);
 }
 
+/* Check for a Unicode whitespace character. */
+int
+utf8_has_whitespace(const struct utf8_data *ud)
+{
+	struct utf8_data tmp;
+	int		 wc;
+	u_int		 offset = 0, size;
+	u_char		 ch;
+
+	while (offset < ud->size) {
+		ch = ud->data[offset];
+		if (ch < 0x80) {
+			wc = ch;
+			size = 1;
+		} else {
+			if (ch >= 0xc2 && ch <= 0xdf)
+				size = 2;
+			else if (ch >= 0xe0 && ch <= 0xef)
+				size = 3;
+			else if (ch >= 0xf0 && ch <= 0xf4)
+				size = 4;
+			else
+				return (0);
+			if (size > ud->size - offset)
+				return (0);
+
+			memset(&tmp, 0, sizeof tmp);
+			memcpy(tmp.data, ud->data + offset, size);
+			tmp.size = tmp.have = size;
+			if (utf8_towc(&tmp, &wc) != UTF8_DONE)
+				return (0);
+		}
+		offset += size;
+
+		switch (wc) {
+		case 0x0009:
+		case 0x000A:
+		case 0x000B:
+		case 0x000C:
+		case 0x000D:
+		case 0x0020:
+		case 0x0085:
+		case 0x00A0:
+		case 0x1680:
+		case 0x2000:
+		case 0x2001:
+		case 0x2002:
+		case 0x2003:
+		case 0x2004:
+		case 0x2005:
+		case 0x2006:
+		case 0x2007:
+		case 0x2008:
+		case 0x2009:
+		case 0x200A:
+		case 0x2028:
+		case 0x2029:
+		case 0x202F:
+		case 0x205F:
+		case 0x3000:
+			return (1);
+		}
+	}
+	return (0);
+}
+
 /* Convert wide character to UTF-8 character. */
 enum utf8_state
-utf8_fromwc(wchar_t wc, struct utf8_data *ud)
+utf8_fromwc(int wc, struct utf8_data *ud)
 {
 	int	size, width;
 
+	memset(ud, 0, sizeof *ud);
+
+	if (wc < 0 || wc > 0x10ffff || (wc >= 0xd800 && wc <= 0xdfff))
+		return (UTF8_ERROR);
+
+	if ((u_int)wc > WCHAR_MAX)
+		return (UTF8_ERROR);
 	size = wctomb(ud->data, wc);
 	if (size < 0) {
 		log_debug("UTF-8 %d, wctomb() %d", wc, errno);
@@ -755,7 +850,7 @@ utf8_isvalid(const char *s)
 				continue;
 			return (0);
 		}
-		if (*s < 0x20 || *s > 0x7e)
+		if (*s != '\t' && *s != '\n' && (*s < 0x20 || *s > 0x7e))
 			return (0);
 		s++;
 	}

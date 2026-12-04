@@ -1,4 +1,4 @@
-/*	$OpenBSD: ipcs.c,v 1.29 2026/04/17 02:01:29 dgl Exp $	*/
+/*	$OpenBSD: ipcs.c,v 1.32 2026/11/10 06:28:27 miod Exp $	*/
 /*	$NetBSD: ipcs.c,v 1.25 2000/06/16 03:58:20 simonb Exp $	*/
 
 /*-
@@ -651,7 +651,7 @@ ipcs_kvm(void)
 {
 	struct msginfo msginfo;
 	struct que msgque;
-	struct msqid_ds *msqids;
+	struct msqid_ds_kern *msqids;
 	struct seminfo seminfo;
 	struct semid_ds sem, **sema;
 	struct shminfo shminfo;
@@ -661,19 +661,19 @@ ipcs_kvm(void)
 	kvm_t *kd;
 	int i;
 	struct nlist symbols[] = {
-		{"_sema"},
+		{"sema"},
 	#define X_SEMA		0
-		{"_seminfo"},
+		{"seminfo"},
 	#define X_SEMINFO	1
-		{"_semu"},
+		{"semu"},
 	#define X_SEMU		2
-		{"_msginfo"},
+		{"msginfo"},
 	#define X_MSGINFO	3
-		{"_msg_queues"},
+		{"msg_queues"},
 	#define X_MSG_QUEUES	4
-		{"_shminfo"},
+		{"shminfo"},
 	#define X_SHMINFO	5
-		{"_shmsegs"},
+		{"shmsegs"},
 	#define X_SHMSEGS	6
 		{NULL}
 	};
@@ -681,6 +681,9 @@ ipcs_kvm(void)
 	if ((kd = kvm_openfiles(namelist, core, NULL, O_RDONLY,
 	    errbuf)) == NULL)
 		errx(1, "can't open kvm: %s", errbuf);
+
+	if (pledge("stdio", NULL) == -1)
+		err(1, "pledge");
 
 	switch (kvm_nlist(kd, symbols)) {
 	case 0:
@@ -713,8 +716,7 @@ ipcs_kvm(void)
 				    symbols[X_MSG_QUEUES].n_name,
 				    kvm_geterr(kd));
 
-			msqids = calloc(sizeof(struct msqid_ds),
-			    msginfo.msgmni);
+			msqids = calloc(sizeof(*msqids), msginfo.msgmni);
 			if (msqids == NULL)
 				err(1, "calloc");
 
@@ -730,7 +732,7 @@ ipcs_kvm(void)
 
 			show_msginfo_hdr();
 			for (i = 0; i < msginfo.msgmni; i++) {
-				struct msqid_ds *msqptr = &msqids[i];
+				struct msqid_ds_kern *msqptr = &msqids[i];
 				if (msqptr->msg_qbytes != 0)
 					show_msginfo(msqptr->msg_stime,
 					    msqptr->msg_rtime,

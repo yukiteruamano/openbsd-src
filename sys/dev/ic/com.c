@@ -1,4 +1,4 @@
-/*	$OpenBSD: com.c,v 1.183 2026/04/26 09:27:15 kettenis Exp $	*/
+/*	$OpenBSD: com.c,v 1.185 2026/11/19 16:58:09 miod Exp $	*/
 /*	$NetBSD: com.c,v 1.82.4.1 1996/06/02 09:08:00 mrg Exp $	*/
 
 /*
@@ -185,7 +185,8 @@ com_detach(struct device *self, int flags)
 
 	/* Detach and free the tty. */
 	if (sc->sc_tty) {
-		ttyfree(sc->sc_tty);
+		ttydetach(sc->sc_tty);
+		sc->sc_tty = NULL;
 	}
 
 	return (0);
@@ -448,7 +449,7 @@ comclose(dev_t dev, int flag, int mode, struct proc *p)
 #ifdef notyet /* XXXX */
 	if (ISSET(sc->sc_hwflags, COM_HW_CONSOLE)) {
 		ttyfree(tp);
-		sc->sc_tty = 0;
+		sc->sc_tty = NULL;
 	}
 #endif
 	return 0;

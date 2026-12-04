@@ -80,7 +80,6 @@ int	readtimes(struct quotause *, int);
 char *	cvtstoa(time_t);
 int	cvtatos(long long, char *, time_t *);
 void	freeprivs(struct quotause *);
-int	alldigits(char *s);
 int	hasquota(struct fstab *, int, char **);
 
 void
@@ -191,28 +190,27 @@ main(int argc, char *argv[])
 int
 getentry(char *name, int quotatype, u_int *idp)
 {
+	const char *errstr;
 	u_int id;
 
 	switch(quotatype) {
 	case USRQUOTA:
-		if (uid_from_user(name, idp) != -1) {
+		if (uid_from_user(name, idp) != -1)
 			return 0;
-		} else if (alldigits(name)) {
-			if ((id = strtoul(name, NULL, 10)) <= UID_MAX) {
-				*idp = id;
-				return 0;
-			}
+		id = strtonum(name, 0, UINT_MAX - 1, &errstr);
+		if (errstr == NULL) {
+			*idp = id;
+			return 0;
 		}
 		warnx("%s: no such user", name);
 		break;
 	case GRPQUOTA:
-		if (gid_from_group(name, idp) != -1) {
+		if (gid_from_group(name, idp) != -1)
 			return 0;
-		} else if (alldigits(name)) {
-			if ((id = strtoul(name, NULL, 10)) <= GID_MAX) {
-				*idp = id;
-				return (0);
-			}
+		id = strtonum(name, 0, UINT_MAX - 1, &errstr);
+		if (errstr == NULL) {
+			*idp = id;
+			return (0);
 		}
 		warnx("%s: no such group", name);
 		break;
@@ -253,7 +251,7 @@ getprivs(u_int id, int quotatype)
 		qupsize = sizeof(*qup) + qfpathnamelen;
 		if ((qup = malloc(qupsize)) == NULL)
 			errx(2, "out of memory");
-		if (quotactl(fs->fs_file, qcmd, id, (char *)&qup->dqblk) != 0) {
+		if (quotactl(fs->fs_file, qcmd, id, &qup->dqblk) != 0) {
 	    		if (errno == EOPNOTSUPP && !warned) {
 				warned++;
 				(void)fprintf(stderr, "Warning: %s\n",
@@ -325,7 +323,7 @@ putprivs(long id, int quotatype, struct quotause *quplist)
 
 	qcmd = QCMD(Q_SETQUOTA, quotatype);
 	for (qup = quplist; qup; qup = qup->next) {
-		if (quotactl(qup->fsname, qcmd, id, (char *)&qup->dqblk) == 0)
+		if (quotactl(qup->fsname, qcmd, id, &qup->dqblk) == 0)
 			continue;
 		if ((fd = open(qup->qfname, O_WRONLY)) == -1) {
 			perror(qup->qfname);
@@ -688,22 +686,6 @@ freeprivs(struct quotause *quplist)
 		nextqup = qup->next;
 		free(qup);
 	}
-}
-
-/*
- * Check whether a string is completely composed of digits.
- */
-int
-alldigits(char *s)
-{
-	int c;
-
-	c = (unsigned char)*s++;
-	do {
-		if (!isdigit(c))
-			return(0);
-	} while ((c = (unsigned char)*s++));
-	return(1);
 }
 
 /*

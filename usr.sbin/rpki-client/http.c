@@ -1,4 +1,4 @@
-/*	$OpenBSD: http.c,v 1.104 2026/06/15 09:20:21 job Exp $ */
+/*	$OpenBSD: http.c,v 1.114 2026/11/26 09:01:52 tb Exp $ */
 /*
  * Copyright (c) 2020 Nils Fisher <nils_fisher@hotmail.com>
  * Copyright (c) 2020 Claudio Jeker <claudio@openbsd.org>
@@ -44,6 +44,7 @@
  * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
  * POSSIBILITY OF SUCH DAMAGE.
  */
+
 #include <sys/types.h>
 #include <sys/queue.h>
 #include <sys/socket.h>
@@ -329,7 +330,7 @@ url_encode(const char *path)
 			*(epathp++) = path[i];
 
 	*epathp = '\0';
-	return (epath);
+	return epath;
 }
 
 static char
@@ -396,10 +397,9 @@ recode_credentials(const char *userinfo)
 	ui = url_decode(userinfo);
 
 	ulen = strlen(ui);
-	if (base64_encode(ui, ulen, &creds) == -1)
-		errx(1, "error in base64 encoding");
+	base64_encode(ui, ulen, &creds);
 	free(ui);
-	return (creds);
+	return creds;
 }
 
 /*
@@ -911,10 +911,22 @@ http_free(struct http_connection *conn)
 static enum res
 http_done(struct http_connection *conn, enum http_result res)
 {
-	assert(conn->bufpos == 0);
-	assert(conn->iosz == 0);
-	assert(conn->chunked == 0);
-	assert(conn->redir_uri == NULL);
+	if (conn->bufpos != 0) {
+		warnx("%s: unexpected trailing data", conn_info(conn));
+		return http_failed(conn);
+	}
+	if (conn->iosz != 0) {
+		warnx("%s: missing data at end of transfer", conn_info(conn));
+		return http_failed(conn);
+	}
+	if (conn->chunked != 0) {
+		warnx("%s: unfinished chunked transfer", conn_info(conn));
+		return http_failed(conn);
+	}
+	if (conn->redir_uri != NULL) {
+		warnx("%s: unfinished redirect", conn_info(conn));
+		return http_failed(conn);
+	}
 
 	if (conn->gzipped) {
 		conn->gzipped = 0;
@@ -1257,7 +1269,7 @@ http_request(struct http_connection *conn)
 
 /*
  * Parse the HTTP status line.
- * Return 0 for status codes 100, 103, 200, 203, 301-304, 307-308.
+ * Return 0 for status codes 200, 203, 301-304, 307-308.
  * The other 1xx and 2xx status codes are explicitly not handled and are
  * considered an error.
  * Failure codes and other errors return -1.
@@ -1304,9 +1316,6 @@ http_parse_status(struct http_connection *conn, char *buf)
 			return -1;
 		}
 		/* FALLTHROUGH */
-	case 100:	/* Informational: continue (ignored) */
-	case 103:	/* Informational: early hints (ignored) */
-		/* FALLTHROUGH */
 	case 200:	/* Success: OK */
 	case 203:	/* Success: non-authoritative information (proxy) */
 	case 304:	/* Redirect: not modified */
@@ -1319,6 +1328,18 @@ http_parse_status(struct http_connection *conn, char *buf)
 		return -1;
 	}
 
+	return 0;
+}
+
+/*
+ * Return true if the response should not contain a message-body.
+ */
+static inline int
+http_isbodyless(struct http_connection *conn)
+{
+	if ((conn->status >= 100 && conn->status <= 199) ||
+	    conn->status == 204 || conn->status == 205 || conn->status == 304)
+		return 1;
 	return 0;
 }
 
@@ -1386,8 +1407,24 @@ http_parse_header(struct http_connection *conn, char *buf)
 	if (*cp == '\0') {
 		/* check consistency of header fields */
 		if (http_isredirect(conn) && conn->redir_uri == NULL) {
-			warnx("%s: redirect with no location", conn->req->uri);
+			warnx("%s: redirect with no location",
+			    http_info(conn->req->uri));
 			return -1;
+		}
+		if (conn->iosz != 0 && conn->chunked) {
+			warnx("%s: mutually exclusive, Content-Length set with"
+			    "Transfer-Encoding: chunked", conn_info(conn));
+			return -1;
+		}
+		if (http_isbodyless(conn)) {
+			if (conn->bufpos != 0) {
+				/* no pipelining so no extra data */
+				warnx("%s: unexpected trailing data",
+				    conn_info(conn));
+				return -1;
+			}
+			conn->chunked = 0;
+			conn->iosz = 0;
 		}
 		return 0;
 	} else if (strncasecmp(cp, CONTENTLEN, sizeof(CONTENTLEN) - 1) == 0) {
@@ -1440,12 +1477,18 @@ http_parse_header(struct http_connection *conn, char *buf)
 		loctail = strchr(redirurl, '#');
 		if (loctail != NULL)
 			*loctail = '\0';
-		conn->redir_uri = redirurl;
 		if (!valid_origin(redirurl, conn->req->uri)) {
-			warnx("%s: cross origin redirect to %s", conn->req->uri,
-			    http_info(redirurl));
+			char redirbuf[200];
+
+			(void)strlcpy(redirbuf, http_info(redirurl),
+			    sizeof(redirbuf));
+			warnx("%s: cross origin redirect to %s",
+			    http_info(conn->req->uri), redirbuf);
+			free(redirurl);
 			return -1;
 		}
+		free(conn->redir_uri);
+		conn->redir_uri = redirurl;
 	} else if (strncasecmp(cp, TRANSFER_ENCODING,
 	    sizeof(TRANSFER_ENCODING) - 1) == 0) {
 		cp += sizeof(TRANSFER_ENCODING) - 1;
@@ -1680,7 +1723,10 @@ again:
 		conn->state = STATE_WRITE_DATA;
 		return WANT_POLLOUT;
 	case STATE_RESPONSE_CHUNKED_HEADER:
-		assert(conn->iosz == 0);
+		if (conn->iosz != 0) {
+			warnx("%s: bad chunk encoding", conn_info(conn));
+			return http_failed(conn);
+		}
 
 		buf = http_get_line(conn);
 		if (buf == NULL)
@@ -1842,7 +1888,10 @@ proxy_write(struct http_connection *conn)
 
 	assert(conn->state == STATE_PROXY_REQUEST);
 
-	assert(conn->bufpos < conn->bufsz);
+	if (conn->bufpos >= conn->bufsz) {
+		warnx("%s: proxy write underflow", conn_info(conn));
+		return http_failed(conn);
+	}
 	s = write(conn->fd, conn->buf + conn->bufpos,
 	    conn->bufsz - conn->bufpos);
 	if (s == -1) {
@@ -1975,7 +2024,8 @@ data_inflate_write(struct http_connection *conn)
 
 	conn->totalsz += s;
 	if (conn->totalsz > MAX_CONTENTLEN) {
-		warn("%s: too much decompressed data offered", conn_info(conn));
+		warnx("%s: too much decompressed data offered",
+		    conn_info(conn));
 		return http_failed(conn);
 	}
 

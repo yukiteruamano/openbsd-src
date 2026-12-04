@@ -1,4 +1,4 @@
-/*	$OpenBSD: _types.h,v 1.26 2023/07/02 19:02:27 cheloha Exp $	*/
+/*	$OpenBSD: _types.h,v 1.28 2026/10/17 21:34:46 kirill Exp $	*/
 
 /*-
  * Copyright (c) 1990, 1993
@@ -52,7 +52,7 @@ typedef struct label_t {
  * (within reasonable limits).
  */
 #define	_ALIGNBYTES		7
-#define	_STACKALIGNBYTES	_ALIGNBYTES
+#define	_STACKALIGNBYTES	15
 #define	_ALIGN(p)		(((unsigned long)(p) + _ALIGNBYTES) & ~_ALIGNBYTES)
 #define	_ALIGNED_POINTER(p,t)	((((unsigned long)(p)) & (sizeof(t) - 1)) == 0)
 #define	_MAX_PAGE_SHIFT		13	/* same as PAGE_SHIFT */
@@ -122,15 +122,7 @@ typedef float			__float_t;
 typedef long			__ptrdiff_t;
 typedef	unsigned long		__size_t;
 typedef	long			__ssize_t;
-#if defined(__GNUC__) && __GNUC__ >= 3
 typedef	__builtin_va_list	__va_list;
-#else
-typedef struct {
-	char *__base;
-	int __offset;
-	int __pad;
-} __va_list;
-#endif
 
 /* Wide character support types */
 #ifndef __cplusplus

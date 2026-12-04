@@ -1,4 +1,4 @@
-/*	$OpenBSD: uvm_map.c,v 1.355 2026/02/22 21:53:54 kettenis Exp $	*/
+/*	$OpenBSD: uvm_map.c,v 1.358 2026/11/25 00:50:46 chris Exp $	*/
 /*	$NetBSD: uvm_map.c,v 1.86 2000/11/27 08:40:03 chs Exp $	*/
 
 /*
@@ -277,7 +277,7 @@ struct pool uvm_map_entry_kmem_pool;
  *
  * Note, this variable is locked by kernel_map's lock.
  */
-vaddr_t uvm_maxkaddr;
+vaddr_t uvm_maxkaddr = VM_MIN_KERNEL_ADDRESS;
 
 /*
  * Locking predicate.
@@ -3503,8 +3503,10 @@ uvm_mapent_clone(struct vm_map *dstmap, vaddr_t dstaddr, vsize_t dstlen,
 	if (UVM_ET_ISOBJ(new_entry) &&
 	    new_entry->object.uvm_obj->pgops->pgo_reference) {
 		new_entry->offset += off;
+		KERNEL_LOCK();
 		new_entry->object.uvm_obj->pgops->pgo_reference
 		    (new_entry->object.uvm_obj);
+		KERNEL_UNLOCK();
 	}
 
 	return new_entry;
@@ -4761,7 +4763,6 @@ uvm_map_kmem_grow(struct vm_map *map, struct uvm_map_deadq *dead,
 	 * Walk forward until a gap large enough for alloc_sz shows up.
 	 *
 	 * We assume the kernel map has no boundaries.
-	 * uvm_maxkaddr may be zero.
 	 */
 	end = MAX(uvm_maxkaddr, map->min_offset);
 	entry = uvm_map_entrybyaddr(&map->addr, end);
@@ -4927,6 +4928,7 @@ uvm_map_fix_space(struct vm_map *map, struct vm_map_entry *entry,
 				entry->guard = PAGE_SIZE;
 				min += PAGE_SIZE;
 			}
+			entfree = uvm_map_uaddr_e(map, entry);
 			continue;
 		}
 
@@ -4938,6 +4940,7 @@ uvm_map_fix_space(struct vm_map *map, struct vm_map_entry *entry,
 		    entry->guard > PAGE_SIZE) {
 			entry->guard = PAGE_SIZE;
 			min = VMMAP_FREE_START(entry);
+			entfree = uvm_map_uaddr_e(map, entry);
 		}
 
 		lmax = uvm_map_boundary(map, min, max);

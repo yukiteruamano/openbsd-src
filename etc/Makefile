@@ -1,4 +1,4 @@
-#	$OpenBSD: Makefile,v 1.492 2025/06/17 01:36:55 dlg Exp $
+#	$OpenBSD: Makefile,v 1.496 2026/11/07 08:59:52 robert Exp $
 
 .include <bsd.own.mk>
 
@@ -62,9 +62,11 @@ RCDAEMONS=amd apmd bgpd bgplgd bootparamd bpflogd cron \
 	dhcpd dhcpleased dhcp6leased dhcrelay dhcrelay6 \
 	dvmrpd eigrpd ftpd ftpproxy ftpproxy6 hostapd \
 	hotplugd httpd identd ifstated iked inetd isakmpd iscsid ldapd \
-	ldattach ldomd ldpd lockd lpd mopd mountd mrouted nfsd npppd nsd ntpd \
+	ldattach ldomd ldpd lldpd lockd lpd mopd mountd mrouted \
+	nfsd npppd nsd ntpd \
 	ospf6d ospfd pflogd portmap rad radiusd rarpd rbootd relayd resolvd \
-	ripd route6d sasyncd sensorsd slowcgi slaacd smtpd sndiod snmpd spamd \
+	ripd route6d rtrd \
+	sasyncd sensorsd slowcgi slaacd smtpd sndiod snmpd spamd \
 	spamlogd sshd statd syslogd tftpd tftpproxy unbound \
 	unwind vmd watchdogd wsmoused xenodm ypbind ypldap ypserv
 
@@ -94,9 +96,6 @@ distribution-etc-root-var: distrib-dirs
 	    ${DESTDIR}/etc/examples/sysctl.conf && \
 	    chown ${BINOWN}:${BINGRP} ${DESTDIR}/etc/examples/sysctl.conf && \
 	    chmod 644 ${DESTDIR}/etc/examples/sysctl.conf
-	cat fbtab.head etc.${MACHINE}/fbtab fbtab.tail > ${DESTDIR}/etc/fbtab && \
-	    chown ${BINOWN}:${BINGRP} ${DESTDIR}/etc/fbtab && \
-	    chmod 644 ${DESTDIR}/etc/fbtab
 	${INSTALL} -c -o ${BINOWN} -g operator -m 664 motd ${DESTDIR}/etc
 	${INSTALL} -c -o root -g crontab -m 600 crontab ${DESTDIR}/var/cron/tabs/root
 	${INSTALL} -c -o root -g wheel -m 600 master.passwd ${DESTDIR}/etc
@@ -310,7 +309,7 @@ distrib:
 	bootblocks do-release ${ALL_KERNELS}
 
 SUBDIR+= etc.alpha etc.amd64 etc.arm64 etc.armv7
-SUBDIR+= etc.hppa etc.i386 etc.landisk etc.loongson etc.luna88k
+SUBDIR+= etc.hppa etc.i386 etc.landisk etc.luna88k
 SUBDIR+= etc.macppc etc.octeon etc.powerpc64 etc.riscv64
 SUBDIR+= etc.sparc64
 

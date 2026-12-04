@@ -3,9 +3,9 @@
 # THIS FILE AUTOMATICALLY GENERATED.  DO NOT EDIT.
 # generated from:
 #
-#	OpenBSD: etc.octeon/MAKEDEV.md,v 1.23 2025/09/29 01:00:14 deraadt Exp 
-#	OpenBSD: MAKEDEV.common,v 1.124 2025/10/15 17:53:36 deraadt Exp 
-#	OpenBSD: MAKEDEV.mi,v 1.91 2025/11/19 17:49:42 deraadt Exp 
+#	OpenBSD: etc.octeon/MAKEDEV.md,v 1.25 2026/10/24 21:01:41 miod Exp 
+#	OpenBSD: MAKEDEV.common,v 1.127 2026/11/24 05:48:13 robert Exp 
+#	OpenBSD: MAKEDEV.mi,v 1.93 2026/11/24 05:48:13 robert Exp 
 #	OpenBSD: MAKEDEV.sub,v 1.14 2005/02/07 06:14:18 david Exp 
 #
 #
@@ -80,6 +80,8 @@
 #	video*	Video V4L2 devices
 #	vscsi*	Virtual SCSI controller
 #	kstat	Kernel Statistics
+#	radio*	FM tuner devices
+#	rmidi*	Raw MIDI devices
 PATH=/sbin:/usr/sbin:/bin:/usr/bin
 UNITMULT=64
 MAKEDEV_PARTITIONS=${MAKEDEV_PARTITIONS:-`sysctl -n kern.maxpartitions`}
@@ -238,6 +240,15 @@ std)
 	M openprom	c 20 0 600
 	;;
 
+rmidi*)
+	M rmidi$U c 80 $U 660 _sndiop
+	;;
+
+radio*)
+	M radio$U	c 79 $U
+	MKlist[${#MKlist[*]}]=";[ -e radio ] || ln -s radio$U radio"
+	;;
+
 kstat)
 	M kstat c 51 0 640
 	;;
@@ -247,7 +258,7 @@ vscsi*)
 	;;
 
 video*)
-	M video$U  c 45 $U 600
+	M video$U  c 45 $U 660 wscons root
 	MKlist[${#MKlist[*]}]=";[ -e video ] || ln -s video$U video"
 	;;
 
@@ -324,7 +335,7 @@ audio*)
 
 ujoy)
 	RMlist[${#RMlist[*]}]=";mkdir -p ujoy;rm -f" n=0
-	while [ $n -lt 4 ];do M ujoy/$n c 78 $n 444;n=$(($n+1));done
+	while [ $n -lt 4 ];do M ujoy/$n c 78 $n 440 wscons root;n=$(($n+1));done
 	MKlist[${#MKlist[*]}]=";chmod 555 ujoy"
 	;;
 
@@ -357,16 +368,16 @@ ttyU[0-9a-zA-Z])
 	;;
 
 wsmouse[0-9]*)
-	M wsmouse$U c 27 $U 600
+	M wsmouse$U c 27 $U 660 wscons root
 	;;
 
 wsmux|wsmouse|wskbd)
-	M wsmouse c 28 0 600
-	M wskbd c 28 1 600
+	M wsmouse c 28 0 660 wscons root
+	M wskbd c 28 1 660 wscons root
 	;;
 
 wskbd[0-9]*)
-	M wskbd$U c 26 $U 600
+	M wskbd$U c 26 $U 660 wscons root
 	;;
 
 wscons)
@@ -468,7 +479,8 @@ all)
 	R sd8 sd9 cd0 cd1 rd0 tap0 tap1 tap2 tap3 tun0 tun1 tun2 tun3
 	R bio pty0 pty1 pty2 diskmap vscsi0 ch0 audio0 audio1 audio2
 	R audio3 kstat dt bpf fuse pppac pppx hotplug ptm local wscons
-	R pci0 pci1 pci2 pci3 uall video0 video1 video2 video3 uk0
+	R pci0 pci1 pci2 pci3 uall rmidi0 rmidi1 rmidi2 rmidi3 rmidi4
+	R rmidi5 rmidi6 rmidi7 radio0 video0 video1 video2 video3 uk0
 	R random tty00 tty01 tty02 tty03 tty04 tty05 tty06 tty07 tty08
 	R tty09 tty0a tty0b pf wd0 wd1 wd2 wd3 std st0 st1 fd
 	;;

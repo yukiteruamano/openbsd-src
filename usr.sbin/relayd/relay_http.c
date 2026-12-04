@@ -1,4 +1,4 @@
-/*	$OpenBSD: relay_http.c,v 1.101 2026/06/15 11:02:13 rsadowski Exp $	*/
+/*	$OpenBSD: relay_http.c,v 1.112 2026/11/23 06:47:57 rsadowski Exp $	*/
 
 /*
  * Copyright (c) 2006 - 2016 Reyk Floeter <reyk@openbsd.org>
@@ -39,6 +39,7 @@
 
 #include "relayd.h"
 #include "http.h"
+#include "patterns.h"
 #include "log.h"
 
 static int	 _relay_lookup_url(struct ctl_relay_event *, char *, char *,
@@ -81,6 +82,14 @@ void		 relay_httpdesc_free(struct http_descriptor *);
 char		*server_root_strip(char *, int);
 int		 relay_http_parse_startline(struct ctl_relay_event *, char *,
     enum httpmethod *);
+static int	 relay_url_log_match(const struct kv *, const char *);
+static void	 relay_log_rule(struct relay_rule *, struct http_descriptor *,
+    struct rsession *, struct ctl_relay_event *, u_int);
+static int	 relay_session_done(struct rsession *, const char *);
+static int	 relay_http_parse_startline_res(struct ctl_relay_event *,
+    char *, enum httpmethod *);
+static int	 relay_http_parse_startline_req(struct ctl_relay_event *,
+    char *);
 
 static struct relayd	*env = NULL;
 
@@ -123,8 +132,7 @@ relay_http_priv_init(struct rsession *con)
 	if ((hs = calloc(1, sizeof(*hs))) == NULL)
 		return (-1);
 	SIMPLEQ_INIT(&hs->hs_methods);
-	DPRINTF("%s: session %d http_session %p", __func__,
-	    con->se_id, hs);
+	log_debug("%s: session %d http_session %p", __func__, con->se_id, hs);
 	con->se_priv = hs;
 	return (relay_httpdesc_init(&con->se_in));
 }
@@ -197,13 +205,12 @@ relay_read_http(struct bufferevent *bev, void *arg)
 	struct kv		*connection_close = NULL;
 	int			 ws_response = 0;
 	int			 headers_only = 0;
-	enum httpmethod		 request_method = HTTP_METHOD_NONE;
 
 	getmonotime(&con->se_tv_last);
 	cre->timedout = 0;
 
 	size = EVBUFFER_LENGTH(src);
-	DPRINTF("%s: session %d: size %lu, to read %lld",
+	log_debug("%s: session %d: size %lu, to read %lld",
 	    __func__, con->se_id, size, cre->toread);
 	if (size == 0) {
 		if (cre->dir == RELAY_DIR_RESPONSE)
@@ -215,6 +222,16 @@ relay_read_http(struct bufferevent *bev, void *arg)
 	for (;;) {
 		line = evbuffer_readln(src, &linelen, EVBUFFER_EOL_CRLF);
 		if (line == NULL) {
+			/*
+			 * Do not buffer an unterminated line beyond
+			 * the header limit.
+			 */
+			if (EVBUFFER_LENGTH(src) >
+			    proto->httpheaderlen - cre->headerlen) {
+				relay_abort_http(con, 413,
+				    "request headers too large", 0);
+				goto abort;
+			}
 			/*
 			 * We do not process the last header on premature
 			 * EOF as it may not be complete.
@@ -253,7 +270,7 @@ relay_read_http(struct bufferevent *bev, void *arg)
 		/* Process the HTTP start-line (request or response status) */
 		if (++cre->line == 1) {
 			if (relay_http_parse_startline(cre, line,
-			    &request_method) == -1) {
+			    &desc->http_request_method) == -1) {
 				free(line);
 				return;
 			}
@@ -280,7 +297,7 @@ relay_read_http(struct bufferevent *bev, void *arg)
 			key = desc->http_lastheader->kv_key;
 			value = desc->http_lastheader->kv_value;
 
-			DPRINTF("%s: session %d: header '%s: %s'", __func__,
+			log_debug("%s: session %d: header '%s: %s'", __func__,
 			    con->se_id, key, value);
 
 			if (desc->http_method != HTTP_METHOD_NONE &&
@@ -308,7 +325,8 @@ relay_read_http(struct bufferevent *bev, void *arg)
 					    desc->http_lastheader);
 					break;
 				case HTTP_METHOD_RESPONSE:
-					if (request_method == HTTP_METHOD_HEAD)
+					if (desc->http_request_method ==
+					    HTTP_METHOD_HEAD)
 						break;
 					/* FALLTHROUGH */
 				default:
@@ -402,8 +420,9 @@ relay_read_http(struct bufferevent *bev, void *arg)
 			goto abort;
 		}
 
-		/* The "Host" header must only occur once. */
-		unique = strcasecmp("Host", key) == 0;
+		/* The following headers must only occur once. */
+		unique = strcasecmp("Host", key) == 0 ||
+		    strcasecmp("Content-Length", key) == 0;
 
 		if ((hdr = kv_add(&desc->http_headers, key,
 		    value, unique)) == NULL) {
@@ -496,7 +515,7 @@ relay_read_http(struct bufferevent *bev, void *arg)
 		 * line after the header section. 101 upgrades become streams.
 		 */
 		headers_only = cre->dir == RELAY_DIR_RESPONSE && !ws_response &&
-		    (request_method == HTTP_METHOD_HEAD ||
+		    (desc->http_request_method == HTTP_METHOD_HEAD ||
 		     (desc->http_status >= 100 && desc->http_status < 200) ||
 		     desc->http_status == 204 || desc->http_status == 304);
 		if (headers_only)
@@ -605,10 +624,8 @@ relay_read_http(struct bufferevent *bev, void *arg)
 			}
 		}
 	}
-	if (con->se_done) {
-		relay_close(con, "last http read (done)", 0);
+	if (relay_session_done(con, "last http read (done)"))
 		return;
-	}
 	switch (relay_splice(cre)) {
 	case -1:
 		relay_close(con, strerror(errno), 1);
@@ -643,7 +660,7 @@ relay_read_httpcontent(struct bufferevent *bev, void *arg)
 	cre->timedout = 0;
 
 	size = EVBUFFER_LENGTH(src);
-	DPRINTF("%s: session %d: size %lu, to read %lld", __func__,
+	log_debug("%s: session %d: size %lu, to read %lld", __func__,
 	    con->se_id, size, cre->toread);
 	if (!size)
 		return;
@@ -663,15 +680,15 @@ relay_read_httpcontent(struct bufferevent *bev, void *arg)
 				goto fail;
 			cre->toread -= size;
 		}
-		DPRINTF("%s: done, size %lu, to read %lld", __func__,
+		log_debug("%s: done, size %lu, to read %lld", __func__,
 		    size, cre->toread);
 	}
 	if (cre->toread == 0) {
 		cre->toread = TOREAD_HTTP_HEADER;
 		bev->readcb = relay_read_http;
 	}
-	if (con->se_done)
-		goto done;
+	if (relay_session_done(con, "last http content read"))
+		return;
 	bufferevent_enable(bev, EV_READ);
 
 	if (cre->dst->bev && EVBUFFER_LENGTH(EVBUFFER_OUTPUT(cre->dst->bev)) >
@@ -681,9 +698,6 @@ relay_read_httpcontent(struct bufferevent *bev, void *arg)
 	if (bev->readcb != relay_read_httpcontent)
 		bev->readcb(bev, arg);
 	/* The callback readcb() might have freed the session. */
-	return;
- done:
-	relay_close(con, "last http content read", 0);
 	return;
  fail:
 	relay_close(con, strerror(errno), 1);
@@ -704,7 +718,7 @@ relay_read_httpchunks(struct bufferevent *bev, void *arg)
 	cre->timedout = 0;
 
 	size = EVBUFFER_LENGTH(src);
-	DPRINTF("%s: session %d: size %lu, to read %lld", __func__,
+	log_debug("%s: session %d: size %lu, to read %lld", __func__,
 	    con->se_id, size, cre->toread);
 	if (!size)
 		return;
@@ -724,15 +738,24 @@ relay_read_httpchunks(struct bufferevent *bev, void *arg)
 				goto fail;
 			cre->toread -= size;
 		}
-		DPRINTF("%s: done, size %lu, to read %lld", __func__,
+		log_debug("%s: done, size %lu, to read %lld", __func__,
 		    size, cre->toread);
 	}
 	switch (cre->toread) {
 	case TOREAD_HTTP_CHUNK_LENGTH:
 		line = evbuffer_readln(src, &linelen, EVBUFFER_EOL_CRLF);
 		if (line == NULL) {
+			if (EVBUFFER_LENGTH(src) > proto->httpheaderlen) {
+				relay_close(con, "chunk size too long", 1);
+				return;
+			}
 			/* Ignore empty line, continue */
 			bufferevent_enable(bev, EV_READ);
+			return;
+		}
+		if (linelen > proto->httpheaderlen) {
+			free(line);
+			relay_close(con, "chunk size too long", 1);
 			return;
 		}
 		if (linelen == 0) {
@@ -767,7 +790,7 @@ relay_read_httpchunks(struct bufferevent *bev, void *arg)
 		free(line);
 
 		if ((cre->toread = llval) == 0) {
-			DPRINTF("%s: last chunk", __func__);
+			log_debug("%s: last chunk", __func__);
 			cre->toread = TOREAD_HTTP_CHUNK_TRAILER;
 		}
 		break;
@@ -775,10 +798,21 @@ relay_read_httpchunks(struct bufferevent *bev, void *arg)
 		/* Last chunk is 0 bytes followed by trailer and empty line */
 		line = evbuffer_readln(src, &linelen, EVBUFFER_EOL_CRLF);
 		if (line == NULL) {
+			if (EVBUFFER_LENGTH(src) >
+			    proto->httpheaderlen - cre->headerlen) {
+				relay_close(con, "chunk trailer too long", 1);
+				return;
+			}
 			/* Ignore empty line, continue */
 			bufferevent_enable(bev, EV_READ);
 			return;
 		}
+		if (linelen > proto->httpheaderlen - cre->headerlen) {
+			free(line);
+			relay_close(con, "chunk trailer too long", 1);
+			return;
+		}
+		cre->headerlen += linelen;
 		if (relay_bufferevent_print(cre->dst, line) == -1 ||
 		    relay_bufferevent_print(cre->dst, "\r\n") == -1) {
 			free(line);
@@ -786,6 +820,7 @@ relay_read_httpchunks(struct bufferevent *bev, void *arg)
 		}
 		if (linelen == 0) {
 			/* Switch to HTTP header mode */
+			cre->headerlen = 0;
 			cre->toread = TOREAD_HTTP_HEADER;
 			bev->readcb = relay_read_http;
 		}
@@ -802,8 +837,8 @@ relay_read_httpchunks(struct bufferevent *bev, void *arg)
 	}
 
  next:
-	if (con->se_done)
-		goto done;
+	if (relay_session_done(con, "last http chunk read (done)"))
+		return;
 	bufferevent_enable(bev, EV_READ);
 
 	if (cre->dst->bev && EVBUFFER_LENGTH(EVBUFFER_OUTPUT(cre->dst->bev)) >
@@ -815,9 +850,6 @@ relay_read_httpchunks(struct bufferevent *bev, void *arg)
 	/* The callback readcb() might have freed the session. */
 	return;
 
- done:
-	relay_close(con, "last http chunk read (done)", 0);
-	return;
  fail:
 	relay_close(con, strerror(errno), 1);
 }
@@ -829,6 +861,7 @@ relay_reset_http(struct ctl_relay_event *cre)
 
 	relay_httpdesc_free(desc);
 	desc->http_method = 0;
+	desc->http_request_method = 0;
 	desc->http_chunked = 0;
 	desc->http_cl = NULL;
 	cre->headerlen = 0;
@@ -836,6 +869,12 @@ relay_reset_http(struct ctl_relay_event *cre)
 	cre->done = 0;
 }
 
+/*
+ * Match a single URL candidate (host+path[?query], or its digest) against
+ * the rule key. Default matches literally, ignoring case. With pattern
+ * the key is a patterns(7) expression.
+ * Return RES_DROP on match, RES_PASS on miss.
+ */
 static int
 _relay_lookup_url(struct ctl_relay_event *cre, char *host, char *path,
     char *query, struct kv *kv)
@@ -860,7 +899,7 @@ _relay_lookup_url(struct ctl_relay_event *cre, char *host, char *path,
 		    val, strlen(val), NULL)) == NULL) {
 			relay_abort_http(con, 500,
 			    "failed to allocate digest", 0);
-			goto fail;
+			goto done;
 		}
 		str = md;
 		break;
@@ -869,21 +908,31 @@ _relay_lookup_url(struct ctl_relay_event *cre, char *host, char *path,
 		break;
 	}
 
-	DPRINTF("%s: session %d: %s, %s: %d", __func__, con->se_id,
-	    str, kv->kv_key, strcasecmp(kv->kv_key, str));
+	log_debug("%s: session %d: %s, %s", __func__, con->se_id,
+	    str, kv->kv_key);
 
-	if (strcasecmp(kv->kv_key, str) == 0) {
+	if (kv_match_key(kv, str)) {
+		log_debug("%s: session %d: %s key \"%s\" matched url \"%s\"",
+		    __func__, con->se_id, kv_key_flag_str(kv->kv_flags),
+		    kv->kv_key, str);
 		ret = RES_DROP;
-		goto fail;
+		goto done;
 	}
 
 	ret = RES_PASS;
- fail:
+ done:
 	free(md);
 	free(val);
 	return (ret);
 }
 
+/*
+ * URL lookup algorithm inspired by an old version of
+ * https://developers.google.com/safe-browsing/reference/URLs.and.Hashing
+ * Enumerate URL candidates by stripping subdomains and path components
+ * and probe each with _relay_lookup_url.
+ * Return RES_DROP on the first match, RES_PASS if none match.
+ */
 int
 relay_lookup_url(struct ctl_relay_event *cre, const char *host, struct kv *kv)
 {
@@ -896,13 +945,7 @@ relay_lookup_url(struct ctl_relay_event *cre, const char *host, struct kv *kv)
 	if (desc->http_path == NULL)
 		return (RES_PASS);
 
-	/*
-	 * This is an URL lookup algorithm inspired by
-	 * http://code.google.com/apis/safebrowsing/
-	 *     developers_guide.html#PerformingLookups
-	 */
-
-	DPRINTF("%s: host '%s', path '%s', query '%s'",
+	log_debug("%s: host '%s', path '%s', query '%s'",
 	    __func__, host, desc->http_path,
 	    desc->http_query == NULL ? "" : desc->http_query);
 
@@ -960,6 +1003,11 @@ relay_lookup_url(struct ctl_relay_event *cre, const char *host, struct kv *kv)
 	return (ret);
 }
 
+/*
+ * Devide the cookie "str" into key/value pairs.
+ * If key match search case-senstive and value by pattern matching
+ * we return RES_DROP otherwise RES_PASS
+ */
 int
 relay_lookup_cookie(struct ctl_relay_event *cre, const char *str,
     struct kv *kv)
@@ -971,22 +1019,22 @@ relay_lookup_cookie(struct ctl_relay_event *cre, const char *str,
 		return (RES_INTERNAL);
 	}
 
+	/* split the whole cookie string into pairs of key/value */
 	for (ptr = val; ptr != NULL && strlen(ptr);) {
 		if (*ptr == ' ')
 			*ptr++ = '\0';
 		key = ptr;
 		if ((ptr = strchr(ptr, ';')) != NULL)
 			*ptr++ = '\0';
+
 		/*
-		 * XXX We do not handle attributes
-		 * ($Path, $Domain, or $Port)
+		 * Skip RFC 2965 attributes ($Path, $Domain, $Port);
+		 * obsolete per RFC 6265.
 		 */
 		if (*key == '$')
 			continue;
 
-		if ((value =
-		    strchr(key, '=')) == NULL ||
-		    strlen(value) < 1)
+		if ((value = strchr(key, '=')) == NULL || strlen(value) < 1)
 			continue;
 		*value++ = '\0';
 		if (*value == '"')
@@ -994,19 +1042,16 @@ relay_lookup_cookie(struct ctl_relay_event *cre, const char *str,
 		if (value[strlen(value) - 1] == '"')
 			value[strlen(value) - 1] = '\0';
 
-		DPRINTF("%s: key %s = %s, %s = %s : %d",
-		    __func__, key, value, kv->kv_key, kv->kv_value,
-		    strcasecmp(kv->kv_key, key));
-
-		if (strcasecmp(kv->kv_key, key) == 0 &&
-		    ((kv->kv_value == NULL) ||
-		     (fnmatch(kv->kv_value, value,
-		      FNM_CASEFOLD) != FNM_NOMATCH))) {
+		if ((kv_match_key(kv, key)) &&
+		    (kv->kv_value == NULL || kv_match_val(kv, value))) {
+			log_debug("%s: matched cookie \"%s\" value \"%s\" "
+			    "(rule value \"%s\")",
+			    __func__, key, value,
+			    kv->kv_value ? kv->kv_value : "(any)");
 			ret = RES_DROP;
 			goto done;
 		}
 	}
-
 	ret = RES_PASS;
 
  done:
@@ -1014,16 +1059,21 @@ relay_lookup_cookie(struct ctl_relay_event *cre, const char *str,
 	return (ret);
 }
 
+/*
+ * Devide the http query string by "&" and the key/value pairs by "=".
+ * Search key/value pair pattern matching, of seccessful match return RES_DROP
+ * otherwise RES_FAIL.
+ */
 int
 relay_lookup_query(struct ctl_relay_event *cre, struct kv *kv)
 {
 	struct http_descriptor	*desc = cre->desc;
 	struct kv		*match = &desc->http_matchquery;
 	char			*val, *ptr, *tmpkey = NULL, *tmpval = NULL;
-	int			 ret = -1;
+	int			 ret = RES_FAIL;
 
 	if (desc->http_query == NULL)
-		return (-1);
+		return (ret);
 	if ((val = strdup(desc->http_query)) == NULL) {
 		return (RES_INTERNAL);
 	}
@@ -1038,11 +1088,14 @@ relay_lookup_query(struct ctl_relay_event *cre, struct kv *kv)
 			continue;
 		*tmpval++ = '\0';
 
-		if (fnmatch(kv->kv_key, tmpkey, 0) != FNM_NOMATCH &&
-		    (kv->kv_value == NULL || fnmatch(kv->kv_value, tmpval, 0) !=
-		     FNM_NOMATCH))
+		if (kv_match_key(kv, tmpkey) &&
+		    (kv->kv_value == NULL || kv_match_val(kv, tmpval))) {
+			log_debug("%s: matched query key \"%s\" value \"%s\" "
+			    "(rule key \"%s\" value \"%s\")",
+			    __func__, tmpkey, tmpval, kv->kv_key,
+			    kv->kv_value ? kv->kv_value : "(any)");
 			break;
-		else
+		} else
 			tmpkey = NULL;
 	}
 
@@ -1055,7 +1108,7 @@ relay_lookup_query(struct ctl_relay_event *cre, struct kv *kv)
 	match->kv_value = strdup(tmpval);
 	if (match->kv_value == NULL)
 		goto done;
-	ret = 0;
+	ret = RES_DROP;
 
  done:
 	free(val);
@@ -1177,13 +1230,13 @@ relay_close_http(struct rsession *con)
 	struct http_session	*hs = con->se_priv;
 	struct http_method_node	*hmn;
 
-	DPRINTF("%s: session %d http_session %p", __func__,
+	log_debug("%s: session %d http_session %p", __func__,
 	    con->se_id, hs);
 	if (hs != NULL)
 		while (!SIMPLEQ_EMPTY(&hs->hs_methods)) {
 			hmn = SIMPLEQ_FIRST(&hs->hs_methods);
 			SIMPLEQ_REMOVE_HEAD(&hs->hs_methods, hmn_entry);
-			DPRINTF("%s: session %d freeing %s", __func__,
+			log_debug("%s: session %d freeing %s", __func__,
 			    con->se_id, relay_httpmethod_byid(hmn->hmn_method));
 			free(hmn);
 		}
@@ -1207,7 +1260,9 @@ relay_expand_http(struct ctl_relay_event *cre, char *val, char *buf,
 		return (NULL);
 
 	if (strstr(val, "$HOST") != NULL) {
+		memset(&key, 0, sizeof(key));
 		key.kv_key = "Host";
+		/* look up the Host header for $HOST expansion */
 		host = kv_find(&desc->http_headers, &key);
 		if (host) {
 			if (host->kv_value == NULL)
@@ -1297,7 +1352,7 @@ relay_writeresponse_http(struct ctl_relay_event *dst,
 {
 	struct http_descriptor	*desc = (struct http_descriptor *)cre->desc;
 
-	DPRINTF("version: %s rescode: %s resmsg: %s", desc->http_version,
+	log_debug("version: %s rescode: %s resmsg: %s", desc->http_version,
 	    desc->http_rescode, desc->http_resmesg);
 
 	if (relay_bufferevent_print(dst, desc->http_version) == -1 ||
@@ -1439,7 +1494,7 @@ relay_httpquery_test(struct ctl_relay_event *cre, struct relay_rule *rule,
 		return (0);
 	else if (kv->kv_key == NULL)
 		return (0);
-	else if ((res = relay_lookup_query(cre, kv)) != 0)
+	else if ((res = relay_lookup_query(cre, kv)) != RES_DROP)
 		return (res);
 
 	relay_match(actions, kv, match, NULL);
@@ -1447,6 +1502,13 @@ relay_httpquery_test(struct ctl_relay_event *cre, struct relay_rule *rule,
 	return (0);
 }
 
+/*
+ * Match the rule against request or response headers.
+ * When the rule has a value, it is compared against the header value
+ * (default glob(7), or patterns(7) when pattern is set).
+ * Return 0 on match or when the header will be appended or set later,
+ * or a negative value on mismatch or missing header.
+ */
 int
 relay_httpheader_test(struct ctl_relay_event *cre, struct relay_rule *rule,
     struct kvlist *actions)
@@ -1458,6 +1520,7 @@ relay_httpheader_test(struct ctl_relay_event *cre, struct relay_rule *rule,
 	if (kv->kv_type != KEY_TYPE_HEADER)
 		return (0);
 
+	/* find a header matching the rule key (pattern/glob aware) */
 	match = kv_find(&desc->http_headers, kv);
 
 	if (kv->kv_option == KEY_OPTION_APPEND ||
@@ -1467,13 +1530,14 @@ relay_httpheader_test(struct ctl_relay_event *cre, struct relay_rule *rule,
 		/* Fail if header doesn't exist */
 		return (-1);
 	} else {
-		if (fnmatch(kv->kv_key, match->kv_key,
-		    FNM_CASEFOLD) == FNM_NOMATCH)
+		if (kv->kv_value != NULL && match->kv_value != NULL &&
+		    !kv_match_val(kv, match->kv_value)) {
+			log_debug("%s: rule %d: header \"%s\" value mismatch: "
+			    "rule \"%s\" vs. actual \"%s\"",
+			    __func__, rule->rule_id, kv->kv_key,
+			    kv->kv_value, match->kv_value);
 			return (-1);
-		if (kv->kv_value != NULL &&
-		    match->kv_value != NULL &&
-		    fnmatch(kv->kv_value, match->kv_value, 0) == FNM_NOMATCH)
-			return (-1);
+		}
 	}
 
 	relay_match(actions, kv, match, &desc->http_headers);
@@ -1481,6 +1545,12 @@ relay_httpheader_test(struct ctl_relay_event *cre, struct relay_rule *rule,
 	return (0);
 }
 
+/*
+ * Match the rule against the request path, and when a rule value is set
+ * also against the query string.
+ * Return 0 on match or when the path is only being stripped,
+ * or a negative value on mismatch.
+ */
 int
 relay_httppath_test(struct ctl_relay_event *cre, struct relay_rule *rule,
     struct kvlist *actions)
@@ -1495,15 +1565,23 @@ relay_httppath_test(struct ctl_relay_event *cre, struct relay_rule *rule,
 	else if (kv->kv_option != KEY_OPTION_STRIP) {
 		if (kv->kv_key == NULL)
 			return (0);
-		else if (fnmatch(kv->kv_key, desc->http_path, 0) == FNM_NOMATCH)
+		else if (!kv_match_key(kv, desc->http_path)) {
+			log_debug("%s: rule %d: path \"%s\" does not match "
+			    "rule key \"%s\"",
+			    __func__, rule->rule_id, desc->http_path,
+			    kv->kv_key);
 			return (-1);
-		else if (kv->kv_value != NULL &&
+		} else if (kv->kv_value != NULL &&
 		    kv->kv_option == KEY_OPTION_NONE) {
 			query = desc->http_query == NULL ? "" :
 			    desc->http_query;
-			if (fnmatch(kv->kv_value, query, FNM_CASEFOLD) ==
-			    FNM_NOMATCH)
+			if (!kv_match_val(kv, query)) {
+				log_debug("%s: rule %d: query \"%s\" does not "
+				    "match rule value \"%s\"",
+				    __func__, rule->rule_id, query,
+				    kv->kv_value);
 				return (-1);
+			}
 		}
 	}
 
@@ -1512,6 +1590,10 @@ relay_httppath_test(struct ctl_relay_event *cre, struct relay_rule *rule,
 	return (0);
 }
 
+/*
+ * Match the rule against the full URL (Host header + path[?query]) via
+ * relay_lookup_url.
+ */
 int
 relay_httpurl_test(struct ctl_relay_event *cre, struct relay_rule *rule,
     struct kvlist *actions)
@@ -1526,15 +1608,19 @@ relay_httpurl_test(struct ctl_relay_event *cre, struct relay_rule *rule,
 	    kv->kv_key == NULL)
 		return (0);
 
+	memset(&key, 0, sizeof(key));
 	key.kv_key = "Host";
 	host = kv_find(&desc->http_headers, &key);
 
 	if (host == NULL || host->kv_value == NULL)
-		return (0);
+		return (RES_BAD);
 	else if (rule->rule_action != RULE_ACTION_BLOCK &&
 	    kv->kv_option == KEY_OPTION_LOG &&
-	    fnmatch(kv->kv_key, match->kv_key, FNM_CASEFOLD) != FNM_NOMATCH) {
-		/* fnmatch url only for logging */
+	    relay_url_log_match(kv, match->kv_key)) {
+		log_info("%s: rule %d: url \"%s\" matched", __func__,
+		    rule->rule_id,
+		    match->kv_key ? match->kv_key : "");
+		/* match url only for logging */
 	} else if ((res = relay_lookup_url(cre, host->kv_value, kv)) != 0)
 		return (res);
 	relay_match(actions, kv, match, NULL);
@@ -1554,6 +1640,7 @@ relay_httpcookie_test(struct ctl_relay_event *cre, struct relay_rule *rule,
 	if (kv->kv_type != KEY_TYPE_COOKIE)
 		return (0);
 
+	memset(&key, 0, sizeof(key));
 	switch (cre->dir) {
 	case RELAY_DIR_REQUEST:
 		key.kv_key = "Cookie";
@@ -1577,7 +1664,7 @@ relay_httpcookie_test(struct ctl_relay_event *cre, struct relay_rule *rule,
 		if (kv->kv_key == NULL || match->kv_value == NULL)
 			return (0);
 		else if ((res = relay_lookup_cookie(cre, match->kv_value,
-		    kv)) != 0)
+		    kv)) != RES_DROP)
 			return (res);
 	}
 
@@ -1637,6 +1724,7 @@ relay_apply_actions(struct ctl_relay_event *cre, struct kvlist *actions,
 
 	memset(&kvcopy, 0, sizeof(kvcopy));
 	memset(&matchcopy, 0, sizeof(matchcopy));
+	memset(&key, 0, sizeof(key));
 
 	ret = -1;
 	kp = mp = NULL;
@@ -1851,12 +1939,12 @@ relay_apply_actions(struct ctl_relay_event *cre, struct kvlist *actions,
 #define	RELAY_GET_SKIP_STEP(i)						\
 	do {								\
 		r = r->rule_skip[i];					\
-		DPRINTF("%s:%d: skip %d rules", __func__, __LINE__, i);	\
+		log_debug("%s:%d: skip %d rules", __func__, __LINE__, i);\
 	} while (0)
 
 #define	RELAY_GET_NEXT_STEP						\
 	do {								\
-		DPRINTF("%s:%d: next rule", __func__, __LINE__);	\
+		log_debug("%s:%d: next rule", __func__, __LINE__);	\
 		goto nextrule;						\
 	} while (0)
 
@@ -1908,7 +1996,7 @@ relay_test(struct protocol *proto, struct ctl_relay_event *cre)
 		else if ((res = relay_httpcookie_test(cre, r, &matches)) != 0)
 			RELAY_GET_NEXT_STEP;
 		else {
-			DPRINTF("%s: session %d: matched rule %d",
+			log_debug("%s: session %d: matched rule %d",
 			    __func__, con->se_id, r->rule_id);
 
 			if (r->rule_action == RULE_ACTION_MATCH) {
@@ -1938,7 +2026,7 @@ relay_test(struct protocol *proto, struct ctl_relay_event *cre)
 
  nextrule:
 			/* Continue to find last matching policy */
-			DPRINTF("%s: session %d, res %d", __func__,
+			log_debug("%s: session %d, res %d", __func__,
 			    con->se_id, res);
 			if (res == RES_BAD || res == RES_INTERNAL)
 				return (res);
@@ -1958,7 +2046,9 @@ relay_test(struct protocol *proto, struct ctl_relay_event *cre)
 		action = RES_DROP;
 	}
 
-	DPRINTF("%s: session %d: action %d", __func__,
+	relay_log_rule(rule, desc, con, cre, action);
+
+	log_debug("%s: session %d: action %d", __func__,
 	    con->se_id, action);
 
 	return (action);
@@ -2031,10 +2121,24 @@ server_root_strip(char *path, int n)
 }
 
 /*
- * Handle the first line of an HTTP message (Request- or Status-Line).
+ * Handle the first line of an HTTP message
  */
 int
 relay_http_parse_startline(struct ctl_relay_event *cre, char *line,
+    enum httpmethod *method)
+{
+	if (cre->dir == RELAY_DIR_RESPONSE)
+		return (relay_http_parse_startline_res(cre, line, method));
+	else if (cre->dir == RELAY_DIR_REQUEST)
+		return (relay_http_parse_startline_req(cre, line));
+	return (-1);
+}
+
+/*
+ * Handle the first line of an HTTP message (Response- or Status-Line).
+ */
+static int
+relay_http_parse_startline_res(struct ctl_relay_event *cre, char *line,
     enum httpmethod *request_method)
 {
 	struct rsession		*con = cre->con;
@@ -2044,7 +2148,8 @@ relay_http_parse_startline(struct ctl_relay_event *cre, char *line,
 	char			*key, *value;
 	const char		*errstr;
 
-	DPRINTF("%s: session %d http_session %p", __func__, con->se_id, hs);
+	log_debug("%s: session %d http response session %p", __func__,
+	    con->se_id, hs);
 
 	key = line;
 	if ((value = strchr(key, ' ')) == NULL) {
@@ -2053,101 +2158,166 @@ relay_http_parse_startline(struct ctl_relay_event *cre, char *line,
 	}
 	*value++ = '\0';
 
-	if (cre->dir == RELAY_DIR_RESPONSE) {
-		desc->http_method = HTTP_METHOD_RESPONSE;
-		hmn = SIMPLEQ_FIRST(&hs->hs_methods);
+	desc->http_method = HTTP_METHOD_RESPONSE;
+	hmn = SIMPLEQ_FIRST(&hs->hs_methods);
 
-		/*
-		 * There is nothing preventing the relay from
-		 * sending an unbalanced response.  Be prepared.
-		 */
-		if (hmn == NULL) {
-			*request_method = HTTP_METHOD_NONE;
-			DPRINTF("%s: session %d unbalanced response",
-			    __func__, con->se_id);
-		} else {
-			SIMPLEQ_REMOVE_HEAD(&hs->hs_methods, hmn_entry);
-			*request_method = hmn->hmn_method;
-			DPRINTF("%s: session %d dequeuing %s",
-			    __func__, con->se_id,
-			    relay_httpmethod_byid(*request_method));
-			free(hmn);
-		}
+	/*
+	 * There is nothing preventing the relay from
+	 * sending an unbalanced response.  Be prepared.
+	 */
+	if (hmn == NULL) {
+		*request_method = HTTP_METHOD_NONE;
+		log_debug("%s: session %d unbalanced response",
+		    __func__, con->se_id);
+	} else {
+		*request_method = hmn->hmn_method;
+	}
 
-		/*
-		 * Decode response path and query
-		 */
-		desc->http_version = strdup(key);
-		if (desc->http_version == NULL)
-			goto fail;
+	/*
+	 * Decode response path and query
+	 */
+	if ((desc->http_version = strdup(key)) == NULL)
+		goto fail;
 
-		desc->http_rescode = strdup(value);
-		if (desc->http_rescode == NULL)
-			goto fail;
+	if ((desc->http_rescode = strdup(value)) == NULL)
+		goto fail;
 
-		desc->http_resmesg = strchr(desc->http_rescode, ' ');
-		if (desc->http_resmesg == NULL)
-			goto fail;
+	if ((desc->http_resmesg = strchr(desc->http_rescode, ' ')) == NULL)
+		goto fail;
 
-		*desc->http_resmesg++ = '\0';
-		desc->http_resmesg = strdup(desc->http_resmesg);
-		if (desc->http_resmesg == NULL)
-			goto fail;
+	*desc->http_resmesg++ = '\0';
+	if ((desc->http_resmesg = strdup(desc->http_resmesg)) == NULL)
+		goto fail;
 
-		desc->http_status = strtonum(desc->http_rescode, 100, 599,
-		    &errstr);
-		if (errstr) {
-			DPRINTF(
-			    "%s: http_status %s: errno %d, %s",
-			    __func__, desc->http_rescode, errno,
-			    errstr);
-			goto fail;
-		}
-		DPRINTF("http_version %s http_rescode %s http_resmesg %s",
-		    desc->http_version, desc->http_rescode,
-		    desc->http_resmesg);
-	} else if (cre->dir == RELAY_DIR_REQUEST) {
-		desc->http_method = relay_httpmethod_byname(key);
-
-		if (desc->http_method == HTTP_METHOD_NONE)
-			goto fail;
-
-		if ((hmn = calloc(1, sizeof *hmn)) == NULL)
-			goto fail;
-		hmn->hmn_method = desc->http_method;
-		DPRINTF("%s: session %d enqueuing %s", __func__, con->se_id,
-		    relay_httpmethod_byid(hmn->hmn_method));
-		SIMPLEQ_INSERT_TAIL(&hs->hs_methods, hmn, hmn_entry);
-		/*
-		 * Decode request path and query
-		 */
-		desc->http_path = strdup(value);
-		if (desc->http_path == NULL)
-			goto fail;
-
-		desc->http_version = strchr(desc->http_path, ' ');
-		if (desc->http_version == NULL)
-			goto fail;
-
-		*desc->http_version++ = '\0';
-		desc->http_query = strchr(desc->http_path, '?');
-		if (desc->http_query != NULL)
-			*desc->http_query++ = '\0';
-
-		/*
-		 * Have to allocate the strings because they
-		 * could be changed independently by the
-		 * filters later.
-		 */
-		if ((desc->http_version = strdup(desc->http_version)) == NULL)
-			goto fail;
-
-		if (desc->http_query != NULL && (desc->http_query =
-		    strdup(desc->http_query)) == NULL)
-			goto fail;
+	desc->http_status = strtonum(desc->http_rescode, 100, 599, &errstr);
+	if (errstr) {
+		log_debug("%s: http_status %s: errno %d, %s",
+		    __func__, desc->http_rescode, errno, errstr);
+		goto fail;
+	}
+	log_debug("http_version %s http_rescode %s http_resmesg %s",
+	    desc->http_version, desc->http_rescode,
+	    desc->http_resmesg);
+	if (hmn != NULL &&
+	    (desc->http_status == 101 || desc->http_status >= 200)) {
+		SIMPLEQ_REMOVE_HEAD(&hs->hs_methods, hmn_entry);
+		log_debug("%s: session %d dequeuing %s", __func__, con->se_id,
+		    relay_httpmethod_byid(*request_method));
+		free(hmn);
 	}
 	return (0);
 fail:
 	relay_abort_http(con, 500, strerror(errno), 0);
 	return (-1);
+}
+
+/*
+ * Handle the first line of an HTTP message (Request- or Status-Line).
+ */
+static int
+relay_http_parse_startline_req(struct ctl_relay_event *cre, char *line)
+{
+	struct rsession		*con = cre->con;
+	struct http_descriptor	*desc = cre->desc;
+	struct http_session	*hs = con->se_priv;
+	struct http_method_node	*hmn;
+	char			*key, *value;
+
+	log_debug("%s: session %d http request session %p", __func__,
+	    con->se_id, hs);
+
+	key = line;
+	if ((value = strchr(key, ' ')) == NULL) {
+		relay_abort_http(con, 400, "malformed", 0);
+		return (-1);
+	}
+	*value++ = '\0';
+	desc->http_method = relay_httpmethod_byname(key);
+
+	if (desc->http_method == HTTP_METHOD_NONE)
+		goto fail;
+
+	if ((hmn = calloc(1, sizeof *hmn)) == NULL)
+		goto fail;
+	hmn->hmn_method = desc->http_method;
+	log_debug("%s: session %d enqueuing %s", __func__, con->se_id,
+	    relay_httpmethod_byid(hmn->hmn_method));
+	SIMPLEQ_INSERT_TAIL(&hs->hs_methods, hmn, hmn_entry);
+	/*
+	 * Decode request path and query
+	 */
+	if ((desc->http_path = strdup(value)) == NULL)
+		goto fail;
+
+	if ((desc->http_version = strchr(desc->http_path, ' ')) == NULL)
+		goto fail;
+
+	*desc->http_version++ = '\0';
+	desc->http_query = strchr(desc->http_path, '?');
+	if (desc->http_query != NULL)
+		*desc->http_query++ = '\0';
+
+	/*
+	 * Have to allocate the strings because they
+	 * could be changed independently by the
+	 * filters later.
+	 */
+	if ((desc->http_version = strdup(desc->http_version)) == NULL)
+		goto fail;
+
+	if (desc->http_query != NULL && (desc->http_query =
+	    strdup(desc->http_query)) == NULL)
+		goto fail;
+
+	return (0);
+fail:
+	relay_abort_http(con, 500, strerror(errno), 0);
+	return (-1);
+}
+
+static int
+relay_url_log_match(const struct kv *kv, const char *str)
+{
+	if (kv->kv_flags & (KV_FLAG_KEY_PATTERN | KV_FLAG_KEY_GLOBBING |
+	    KV_FLAG_KEY_GLOBBING_ICASE))
+		return (kv_match_key(kv, str));
+	/* without a keyword, url log keys are case-insensitive glob(7) */
+	return (fnmatch(kv->kv_key, str, FNM_CASEFOLD) != FNM_NOMATCH);
+}
+
+static int
+relay_session_done(struct rsession *con, const char *msg)
+{
+	if (con->se_done) {
+		relay_close(con, msg, 0);
+		return (1);
+	}
+	return (0);
+}
+
+static void
+relay_log_rule(struct relay_rule *rule, struct http_descriptor *desc,
+    struct rsession *con, struct ctl_relay_event *cre, u_int action)
+{
+	struct kv		*host, key;
+	const char		*meth;
+	char			 hbuf[128];
+
+	if (rule == NULL || !(rule->rule_flags & RULE_FLAG_LOG))
+		return;
+
+	memset(&key, 0, sizeof(key));
+	key.kv_key = "Host";
+	host = kv_find(&desc->http_headers, &key);
+	meth = relay_httpmethod_byid(desc->http_method);
+
+	(void)print_host(&con->se_in.ss, hbuf, sizeof(hbuf));
+
+	log_info("relay %s, session %d, rule %d: %s %s from %s: %s %s%s",
+	    con->se_relay->rl_conf.name, con->se_id, rule->rule_id,
+	    action == RES_PASS ? "pass" : "block",
+	    cre->dir == RELAY_DIR_REQUEST ? "request" : "response",
+	    hbuf, meth == NULL ? "-" : meth,
+	    host == NULL || host->kv_value == NULL ? "" : host->kv_value,
+	    desc->http_path == NULL ? "" : desc->http_path);
 }

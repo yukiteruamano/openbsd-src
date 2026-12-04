@@ -1,4 +1,4 @@
-/* $OpenBSD: fuse_vnops.c,v 1.77 2026/06/17 13:29:01 helg Exp $ */
+/* $OpenBSD: fuse_vnops.c,v 1.81 2026/12/03 08:07:12 armani Exp $ */
 /*
  * Copyright (c) 2012-2013 Sylvestre Gallon <ccna.syl@gmail.com>
  *
@@ -27,9 +27,9 @@
 #include <sys/namei.h>
 #include <sys/pool.h>
 #include <sys/proc.h>
-#include <sys/specdev.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/unistd.h>
 #include <sys/vnode.h>
 #include <sys/lock.h>
 #include <sys/fusebuf.h>
@@ -67,6 +67,7 @@ int	fusefs_unlock(void *);
 int	fusefs_islocked(void *);
 int	fusefs_advlock(void *);
 int	fusefs_fsync(void *);
+int	fusefs_pathconf(void *);
 
 /* Prototypes for fusefs kqfilter */
 int	filt_fusefsread(struct knote *, long);
@@ -106,7 +107,7 @@ const struct vops fusefs_vops = {
 	.vop_strategy	= fusefs_strategy,
 	.vop_print	= fusefs_print,
 	.vop_islocked	= fusefs_islocked,
-	.vop_pathconf	= spec_pathconf,
+	.vop_pathconf	= fusefs_pathconf,
 	.vop_advlock	= fusefs_advlock,
 	.vop_bwrite	= NULL,
 };
@@ -131,6 +132,45 @@ const struct filterops fusefsvnode_filtops = {
 	.f_detach	= filt_fusefsdetach,
 	.f_event	= filt_fusefsvnode,
 };
+
+int
+fusefs_pathconf(void *v)
+{
+	struct vop_pathconf_args *ap = v;
+	int error = 0;
+
+	switch (ap->a_name) {
+	case _PC_LINK_MAX:
+		*ap->a_retval = LINK_MAX;
+		break;
+	case _PC_NAME_MAX:
+		*ap->a_retval = NAME_MAX;
+		break;
+	case _PC_CHOWN_RESTRICTED:
+		*ap->a_retval = 1;
+		break;
+	case _PC_NO_TRUNC:
+		*ap->a_retval = 1;
+		break;
+	case _PC_FILESIZEBITS:
+		*ap->a_retval = 64;
+		break;
+	case _PC_SYMLINK_MAX:
+		*ap->a_retval = MAXPATHLEN;
+		break;
+	case _PC_2_SYMLINKS:
+		*ap->a_retval = 1;
+		break;
+	case _PC_TIMESTAMP_RESOLUTION:
+		*ap->a_retval = 1;
+		break;
+	default:
+		error = EINVAL;
+		break;
+	}
+
+	return (error);
+}
 
 int
 fusefs_kqfilter(void *v)
@@ -248,7 +288,7 @@ fusefs_open(void *v)
 	ap = v;
 	vp = ap->a_vp;
 	ip = VTOI(vp);
-	fmp = (struct fusefs_mnt *)ip->i_ump;
+	fmp = ip->i_fmp;
 
 	if (!fmp->sess_init)
 		return (ENXIO);
@@ -299,7 +339,7 @@ fusefs_close(void *v)
 
 	ap = v;
 	ip = VTOI(ap->a_vp);
-	fmp = (struct fusefs_mnt *)ip->i_ump;
+	fmp = ip->i_fmp;
 
 	if (!fmp->sess_init)
 		return (0);
@@ -359,7 +399,7 @@ fusefs_access(void *v)
 	p = ap->a_p;
 	cred = p->p_ucred;
 	ip = VTOI(ap->a_vp);
-	fmp = (struct fusefs_mnt *)ip->i_ump;
+	fmp = ip->i_fmp;
 
 	/* 
 	 * Only user that mounted the file system can access it unless
@@ -410,7 +450,7 @@ fusefs_getattr(void *v)
 	int error = 0;
 
 	ip = VTOI(vp);
-	fmp = (struct fusefs_mnt *)ip->i_ump;
+	fmp = ip->i_fmp;
 
 	/*
 	 * Only user that mounted the file system can access it unless
@@ -498,7 +538,7 @@ fusefs_setattr(void *v)
 	struct fusebuf *fbuf;
 	int error = 0;
 
-	fmp = (struct fusefs_mnt *)ip->i_ump;
+	fmp = ip->i_fmp;
 
 	/*
 	 * Setting of flags is not supported.
@@ -655,7 +695,7 @@ fusefs_link(void *v)
 
 	ip = VTOI(vp);
 	dip = VTOI(dvp);
-	fmp = (struct fusefs_mnt *)ip->i_ump;
+	fmp = ip->i_fmp;
 
 	if (!fmp->sess_init) {
 		VOP_ABORTOP(dvp, cnp);
@@ -719,7 +759,7 @@ fusefs_symlink(void *v)
 	int len;
 
 	dp = VTOI(dvp);
-	fmp = (struct fusefs_mnt *)dp->i_ump;
+	fmp = dp->i_fmp;
 
 	if (!fmp->sess_init) {
 		error = ENXIO;
@@ -797,7 +837,7 @@ fusefs_readdir(void *v)
 	foffset = uio->uio_offset;
 
 	ip = VTOI(vp);
-	fmp = (struct fusefs_mnt *)ip->i_ump;
+	fmp = ip->i_fmp;
 
 	if (!fmp->sess_init)
 		return (ENXIO);
@@ -930,7 +970,7 @@ fusefs_inactive(void *v)
 	struct fusefs_mnt *fmp;
 	int type, flags;
 
-	fmp = (struct fusefs_mnt *)ip->i_ump;
+	fmp = ip->i_fmp;
 
 	/* Close all open file handles. */
 	for (type = 0; type < FUFH_MAXTYPE; type++) {
@@ -977,7 +1017,7 @@ fusefs_readlink(void *v)
 	int error;
 
 	ip = VTOI(vp);
-	fmp = (struct fusefs_mnt *)ip->i_ump;
+	fmp = ip->i_fmp;
 	uio = ap->a_uio;
 	p = uio->uio_procp;
 
@@ -1003,11 +1043,8 @@ fusefs_readlink(void *v)
 	}
 
 	if (strnlen(fbuf->fb_dat, fbuf->fb_len) != fbuf->fb_len) {
-		/*
-		 * TODO
-		 * DPRINTF("fusefs: symbolic link contains embedded NUL: %s\n",
-		 *     fbuf->fb_dat);
-		 */
+		DPRINTF("symbolic link contains embedded NUL: %s\n",
+		    fbuf->fb_dat);
 
 		fb_delete(fbuf);
 		return (EIO);
@@ -1031,13 +1068,13 @@ fusefs_reclaim(void *v)
 	struct fusebuf *fbuf;
 	int type;
 
-	fmp = (struct fusefs_mnt *)ip->i_ump;
+	fmp = ip->i_fmp;
 
 	/* Close opened files. */
 	for (type = 0; type < FUFH_MAXTYPE; type++) {
 		fufh = &(ip->fufh[type]);
 		if (fufh->fh_type != FUFH_INVALID) {
-			printf("fusefs: vnode being reclaimed is valid\n");
+			DPRINTF("vnode being reclaimed is valid\n");
 			fusefs_file_close(fmp, ip, fufh->fh_type, type,
 			    (vp->v_type == VDIR), ap->a_p);
 		}
@@ -1097,7 +1134,7 @@ fusefs_create(void *v)
 	mode_t mode;
 
 	ip = VTOI(dvp);
-	fmp = (struct fusefs_mnt *)ip->i_ump;
+	fmp = ip->i_fmp;
 	mode = MAKEIMODE(vap->va_type, vap->va_mode);
 
 	if (!fmp->sess_init) {
@@ -1163,7 +1200,7 @@ fusefs_mknod(void *v)
 	int error = 0;
 
 	ip = VTOI(dvp);
-	fmp = (struct fusefs_mnt *)ip->i_ump;
+	fmp = ip->i_fmp;
 
 	if (!fmp->sess_init) {
 		VOP_ABORTOP(dvp, cnp);
@@ -1217,9 +1254,10 @@ fusefs_mknod(void *v)
 	 * checked to see if it is an alias of an existing entry in
 	 * the inode cache.
 	 */
-	vput(*vpp);
+	VOP_UNLOCK(*vpp);
 	(*vpp)->v_type = VNON;
 	vgone(*vpp);
+	vrele(*vpp);
 	*vpp = NULL;
 out:
 	fb_delete(fbuf);
@@ -1241,7 +1279,7 @@ fusefs_read(void *v)
 	int error;
 
 	ip = VTOI(vp);
-	fmp = (struct fusefs_mnt *)ip->i_ump;
+	fmp = ip->i_fmp;
 
 	if (!fmp->sess_init)
 		return (ENXIO);
@@ -1295,7 +1333,7 @@ fusefs_write(void *v)
 	int error;
 
 	ip = VTOI(vp);
-	fmp = (struct fusefs_mnt *)ip->i_ump;
+	fmp = ip->i_fmp;
 
 	/*
 	 * XXX
@@ -1327,7 +1365,7 @@ fusefs_write(void *v)
 		fbuf->op.in.write.size = len;
 
 		if ((error = uiomove(fbuf->fb_dat, len, uio))) {
-			printf("fusefs: uio error %i\n", error);
+			DPRINTF("uio error %i\n", error);
 			break;
 		}
 
@@ -1412,7 +1450,7 @@ abortit:
 		goto abortit;
 	dp = VTOI(fdvp);
 	ip = VTOI(fvp);
-	fmp = (struct fusefs_mnt *)ip->i_ump;
+	fmp = ip->i_fmp;
 
 	/*
 	 * Be sure we are not renaming ".", "..", or an alias of ".". This
@@ -1501,7 +1539,7 @@ fusefs_mkdir(void *v)
 	int error = 0;
 
 	ip = VTOI(dvp);
-	fmp = (struct fusefs_mnt *)ip->i_ump;
+	fmp = ip->i_fmp;
 
 
 	if (!fmp->sess_init) {
@@ -1569,7 +1607,7 @@ fusefs_rmdir(void *v)
 
 	ip = VTOI(vp);
 	dp = VTOI(dvp);
-	fmp = (struct fusefs_mnt *)ip->i_ump;
+	fmp = ip->i_fmp;
 
 	if (!fmp->sess_init) {
 		error = ENXIO;
@@ -1636,7 +1674,7 @@ fusefs_remove(void *v)
 
 	ip = VTOI(vp);
 	dp = VTOI(dvp);
-	fmp = (struct fusefs_mnt *)ip->i_ump;
+	fmp = ip->i_fmp;
 
 	if (!fmp->sess_init) {
 		error = ENXIO;
@@ -1733,7 +1771,7 @@ fusefs_fsync(void *v)
 		return (0);
 
 	ip = VTOI(vp);
-	fmp = (struct fusefs_mnt *)ip->i_ump;
+	fmp = ip->i_fmp;
 
 	if (!fmp->sess_init)
 		return (ENXIO);
